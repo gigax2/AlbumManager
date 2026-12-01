@@ -26,6 +26,15 @@
   var PREFS_KEY = 'albummanager.prefs';
   var SIZES = { small: 150, medium: 190, large: 250 };
 
+  // Artist page Filter menu: each hides the album rows it matches (see artistRowHidden).
+  var ARTIST_FILTERS = [
+    { key: 'monitored', label: 'Monitored', tip: 'Hide albums that are monitored.' },
+    { key: 'matching', label: 'On the rules pick', rules: true,
+      tip: 'Hide albums whose selected release is the one your release rules pick (★).' },
+    { key: 'auto', label: 'Auto Release on', rules: true,
+      tip: 'Hide albums whose Auto column is checked (the release rules manage their release).' },
+    { key: 'complete', label: 'All tracks downloaded', tip: 'Hide albums whose tracks are all downloaded.' }
+  ];
   var prefs = loadPrefs();
   var data = {
     albums: null, loadedAt: 0, loading: false, error: null,
@@ -43,12 +52,15 @@
 
   // ---------------------------------------------------------------- prefs
 
+
   function loadPrefs() {
     var d = {
       view: 'artists', layout: 'posters', sortKey: 'artist', sortDir: 'asc', filter: 'all', type: 'any', size: 'medium', search: '',
       tSortKey: 'artist', tSortDir: 'asc', tFilter: 'all',
       // Artist page search behaviour (Options menu); off = Lidarr's own.
-      artistSearchPerAlbum: false, artistInteractivePicker: false
+      artistSearchPerAlbum: false, artistInteractivePicker: false,
+      // Artist page Filter menu: album rows to hide.
+      artistHide: {}
     };
     try {
       var s = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}');
@@ -56,6 +68,9 @@
     } catch (e) { /* ignore */ }
     d.artistSearchPerAlbum = d.artistSearchPerAlbum === true;
     d.artistInteractivePicker = d.artistInteractivePicker === true;
+    var hide = {};
+    ARTIST_FILTERS.forEach(function (f) { if (d.artistHide && d.artistHide[f.key] === true) hide[f.key] = true; });
+    d.artistHide = hide;
     if (!SIZES[d.size]) d.size = 'medium';
     if (d.layout !== 'table') d.layout = 'posters';
     if (['artists', 'albums', 'tracks'].indexOf(d.view) < 0) d.view = 'artists';
@@ -99,9 +114,11 @@
   // them in the loaded stylesheets by their stable "Component-local" prefix.
   var classMap = {};
   var lastScan = 0;
+  var scannedSheets = -1;
 
   function scanStyles() {
     lastScan = Date.now();
+    scannedSheets = document.styleSheets.length;
     var re = /\.([A-Z][A-Za-z0-9]*-[A-Za-z0-9]+)-([A-Za-z0-9_-]{5})(?![A-Za-z0-9_-])/g;
     function walk(rules) {
       for (var i = 0; i < rules.length; i++) {
@@ -121,7 +138,11 @@
   }
 
   function cls(name) {
-    if (!classMap[name] && Date.now() - lastScan > 1000) scanStyles();
+    // Rescan for a missing class when a stylesheet came or went (lazy-loaded pages), else every 10s.
+    if (!classMap[name]) {
+      var age = Date.now() - lastScan;
+      if (age > 10000 || (age > 1000 && document.styleSheets.length !== scannedSheets)) scanStyles();
+    }
     return classMap[name] || '';
   }
 
@@ -242,9 +263,11 @@
     data.loading = true;
     data.error = null;
     render();
+    var startedAt = Date.now();
     albumsPromise = api('GET', '/album')
       .then(function (r) { return r.json(); })
       .then(function (albums) {
+        reapplyHubAlbums(albums, startedAt);
         data.albums = albums;
         data.loadedAt = Date.now();
         return loadReleaseCheck();
@@ -728,7 +751,8 @@
       codec: media.audioCodec || '',
       bitrate: media.audioBitRate || '',
       size: file ? file.size || 0 : 0,
-      path: file ? file.path || '' : ''
+      path: file ? file.path || '' : '',
+      search: fold((t.title || '') + '\n' + (artist.artistName || '') + '\n' + (album ? album.title : ''))
     };
   }
 
@@ -746,7 +770,9 @@
   }
 
   // Natural, case- and accent-insensitive text order.
-  function byText(x, y) { return x.localeCompare(y, undefined, { sensitivity: 'base', numeric: true }); }
+  // One shared collator: localeCompare with options builds a new one on every call.
+  var collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
+  function byText(x, y) { return collator.compare(x, y); }
 
   function fold(s) {
     return String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
@@ -989,6 +1015,8 @@
       '  background:var(--inputBackgroundColor,#333);color:var(--textColor,#ccc);font-size:13px;cursor:pointer;text-overflow:ellipsis}',
       '.av-rel-select:disabled{opacity:.5;cursor:progress}',
       '.av-hide-cell{display:none !important}',
+      '[data-av-hide]{display:none !important}',
+      '.av-afilter.av-afilter-on{color:var(--primaryColor,#5d9cec)}',
       'td.av-artist-rel{max-width:360px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
       'td.av-artist-rel .av-rel-select{width:auto;max-width:280px}',
       'th.av-artist-relh{white-space:nowrap}',
@@ -1985,8 +2013,17 @@
     runAction(action, ids);
   }
 
+  var idIndex = { list: null, len: 0, map: {} };
+
   function byId(id) {
-    return (data.albums || []).filter(function (a) { return a.id === id; })[0];
+    var list = data.albums;
+    if (!list) return undefined;
+    if (idIndex.list !== list || idIndex.len !== list.length) {
+      idIndex = { list: list, len: list.length, map: {} };
+      list.forEach(function (a, i) { idIndex.map[a.id] = i; });
+    }
+    var a = list[idIndex.map[id]];
+    return a && a.id === id ? a : undefined;
   }
 
   function runAction(action, ids, opts) {
@@ -2176,7 +2213,7 @@
         case 'missing': if (t.hasFile || !t.albumMonitored) return false; break;
         case 'missingAll': if (t.hasFile) return false; break;
       }
-      if (term && fold(t.title).indexOf(term) < 0 && fold(t.artistName).indexOf(term) < 0 && fold(t.albumTitle).indexOf(term) < 0) return false;
+      if (term && t.search.indexOf(term) < 0) return false;
       return true;
     });
 
@@ -2581,9 +2618,15 @@
     refreshIcons(root);
   }
 
+  // Runs on every sync outside our views: only does work when our view was shown.
   function unmount() {
     var root = document.getElementById('av-root');
-    if (root) root.remove();
+    if (!root) {
+      // Lidarr may have dropped our view itself; never leave its page hidden.
+      document.querySelectorAll('.av-on').forEach(function (el) { el.classList.remove('av-on'); });
+      return;
+    }
+    root.remove();
     select.on = false;
     select.ids = {};
     closeMenu();
@@ -2651,9 +2694,126 @@
     return /^\/artist\/[^/]+\/?$/.test(relPath());
   }
 
+  // ---- artist page Filter (hide album rows)
+
+  function activeArtistFilters() {
+    return ARTIST_FILTERS.filter(function (f) { return prefs.artistHide[f.key] && (!f.rules || data.rulesActive); });
+  }
+
+  // Selected release is the rules pick (and the server's check of downloaded files agrees).
+  function onRulesPick(a) {
+    var v = data.verdicts[a.id];
+    var r = selectedRelease(a);
+    return !!(v && v.preferredReleaseId && r && r.id === v.preferredReleaseId && !data.mismatch[a.id]);
+  }
+
+  function artistRowHidden(a, filters) {
+    return filters.some(function (f) {
+      switch (f.key) {
+        case 'monitored': return !!a.monitored;
+        case 'matching': return onRulesPick(a);
+        case 'auto': return managed(a);
+        case 'complete': return isComplete(stats(a));
+      }
+      return false;
+    });
+  }
+
+  function setAttr(el, name, on) {
+    if (on && !el.hasAttribute(name)) el.setAttribute(name, '');
+    else if (!on && el.hasAttribute(name)) el.removeAttribute(name);
+  }
+
+  // Hides filtered rows (and a table whose rows are all hidden); unknown albums stay visible.
+  function applyArtistFilter(rows) {
+    var filters = activeArtistFilters();
+    var tables = [];
+    rows.forEach(function (tr) {
+      var a = filters.length ? albumOfRow(tr) : null;
+      var hide = !!(a && artistRowHidden(a, filters));
+      setAttr(tr, 'data-av-hide', hide);
+      var t = tr.closest('table');
+      if (t && tables.indexOf(t) < 0) tables.push(t);
+    });
+    tables.forEach(function (t) {
+      var all = Array.prototype.slice.call(t.querySelectorAll('tbody tr')).filter(function (tr) {
+        return tr.querySelector('td a[href*="/album/"]');
+      });
+      setAttr(t, 'data-av-hide', all.length > 0 && all.every(function (tr) { return tr.hasAttribute('data-av-hide'); }));
+    });
+    artistFilterButton(filters.length, filters.length ? artistHiddenCount() : 0);
+  }
+
+  // The artist's albums the filter hides (also those in collapsed sections).
+  function artistHiddenCount() {
+    var filters = activeArtistFilters();
+    var fid = pathFid('artist');
+    if (!filters.length || !fid || !data.albums) return 0;
+    return artistAlbums(fid).filter(function (a) { return artistRowHidden(a, filters); }).length;
+  }
+
+  var FILTER_ICON = '<path fill="currentColor" d="M3.9 54.9C10.5 40.9 24.5 32 40 32h432c15.5 0 29.5 8.9 36.1 22.9s4.6 30.5-5.2 42.5L320 320.9V448' +
+    'c0 12.1-6.8 23.2-17.7 28.6s-23.8 4.3-33.5-3l-64-48c-8.1-6-12.8-15.5-12.8-25.6v-79.1L9 97.3C-.7 85.4-2.8 68.8 3.9 54.9z"/>';
+
+  // "Filter" in the artist page toolbar (right section, before Expand All), cloned from Lidarr's button.
+  function artistFilterButton(active, hidden) {
+    var section = q('PageToolbarSection-right');
+    if (!section) return;
+    var btn = section.querySelector('.av-afilter');
+    if (!btn) {
+      var tpl = qa('PageToolbarButton-toolbarButton', section).filter(function (b) { return !b.classList.contains('av-afilter'); })[0];
+      if (!tpl) return;
+      btn = tpl.cloneNode(true);
+      btn.classList.add('av-afilter');
+      btn.removeAttribute('disabled');
+      Array.prototype.slice.call(btn.classList).forEach(function (c) { if (/isDisabled/.test(c)) btn.classList.remove(c); });
+      var svg = btn.querySelector('svg');
+      if (svg) {
+        svg.setAttribute('viewBox', '0 0 512 512');
+        svg.setAttribute('data-icon', 'av-filter');
+        svg.innerHTML = FILTER_ICON;
+      }
+      btn.addEventListener('click', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        toggleMenu(btn, artistFilterMenu);
+      });
+      tpl.parentNode.insertBefore(btn, tpl);
+    }
+    var label = active ? 'Filter (' + hidden + ' hidden)' : 'Filter';
+    var key = label;
+    if (btn.getAttribute('data-av-key') !== key) {
+      setFirstText(btn, label);
+      btn.title = active ? 'Hidden: ' + activeArtistFilters().map(function (f) { return f.label; }).join(', ') : 'Hide album rows';
+      btn.classList.toggle('av-afilter-on', !!active);
+      btn.setAttribute('data-av-key', key);
+    }
+  }
+
+  function artistFilterMenu() {
+    var items = ['Hide albums'];
+    ARTIST_FILTERS.forEach(function (f) {
+      if (f.rules && !data.rulesActive) return;
+      items.push(item(f.label, !!prefs.artistHide[f.key], function () {
+        if (prefs.artistHide[f.key]) delete prefs.artistHide[f.key]; else prefs.artistHide[f.key] = true;
+        savePrefs();
+        sync();
+        // Stay open, so several can be toggled in a row.
+        var btn = document.querySelector('.av-afilter');
+        if (btn) toggleMenu(btn, artistFilterMenu);
+      }, '', f.tip));
+    });
+    if (activeArtistFilters().length) {
+      items.push('sep', item('Show all albums', false, function () { prefs.artistHide = {}; savePrefs(); sync(); }));
+    }
+    return items;
+  }
+
   function decorateArtistPage() {
     if (!isArtistPage()) { artistPagePath = null; return; }
     var rows = albumRows();
+    // The Filter button also shows while the album sections are collapsed.
+    if (!rows.length || !data.albums) artistFilterButton(activeArtistFilters().length, artistHiddenCount());
     if (!rows.length) return;
     ensureStyle();
 
@@ -2732,6 +2892,8 @@
       // Auto Release checkbox, left of the Release cell.
       if (data.rulesActive) placeAutoCell(tr, album, td, 'av-artist-auto', head && head.querySelector('th.av-artist-relh'));
     });
+
+    applyArtistFilter(rows);
 
     // An album we don't know yet (e.g. just added): reload, at most every 30s.
     if (missing && !data.loading && Date.now() - artistReloadAt > 30000) {
@@ -2999,14 +3161,23 @@
   var reloadTimer = 0;
   var lastAutoReload = 0;
 
+  // A release dropdown or one of our dialogs is in use: re-rendering now would close it.
+  function uiBusy() {
+    var act = document.activeElement;
+    return !!((act && act.tagName === 'SELECT' && (act.closest('#av-root') || act.classList.contains('av-rel-select'))) ||
+      document.querySelector('.av-modal-bg'));
+  }
+
   function invalidate() {
     data.tracksLoadedAt = 0;
-    if (!data.albums || reloadTimer) return;
+    // During the first load: load again once it ends, since its answer may predate the change.
+    if (!data.albums) {
+      if (data.loading) loadAlbums(true).then(schedule);
+      return;
+    }
+    if (reloadTimer) return;
     reloadTimer = setTimeout(function run() {
-      // Not while a release dropdown or one of our dialogs is in use: the re-render would close it.
-      var act = document.activeElement;
-      if ((act && act.tagName === 'SELECT' && (act.closest('#av-root') || act.classList.contains('av-rel-select'))) ||
-          document.querySelector('.av-modal-bg')) {
+      if (uiBusy()) {
         reloadTimer = setTimeout(run, 5000);
         return;
       }
@@ -3014,6 +3185,47 @@
       lastAutoReload = Date.now();
       loadAlbums(true).then(schedule);
     }, Math.max(2000, lastAutoReload + 10000 - Date.now()));
+  }
+
+  // Lidarr's "album updated" messages carry the album with its releases. Use them right away, so a
+  // release the rules select (e.g. for a just-added artist, while Lidarr is still adding its albums)
+  // shows without waiting for the next reload. Kept for a minute, so a load that was already running
+  // when the message came can't bring back the old release (see loadAlbums).
+  var hubAlbums = {}; // albumId -> { album, at }
+
+  function applyHubAlbum(src, dst) {
+    var i = -1;
+    for (var k = 0; k < dst.length; k++) if (dst[k].id === src.id) { i = k; break; }
+    if (i < 0) {
+      // A new album: only messages built with its artist (album edited/updated) are complete enough.
+      if (src.artist) dst.push(src);
+      return;
+    }
+    var a = dst[i];
+    a.releases = src.releases;
+    if (typeof src.anyReleaseOk === 'boolean') a.anyReleaseOk = src.anyReleaseOk;
+    if (typeof src.monitored === 'boolean') a.monitored = src.monitored;
+    if (src.statistics) a.statistics = src.statistics;
+  }
+
+  function onHubAlbum(action, res) {
+    if (action !== 'updated' || !res || !res.id || !Array.isArray(res.releases) ||
+        res.releases.filter(function (r) { return r.monitored; }).length !== 1) return;
+    hubAlbums[res.id] = { album: res, at: Date.now() };
+    if (!data.albums) return;
+    applyHubAlbum(res, data.albums);
+    if (!uiBusy()) render();
+    schedule();
+  }
+
+  // Called by loadAlbums with the list it got: re-apply messages that came after it started.
+  function reapplyHubAlbums(albums, startedAt) {
+    var now = Date.now();
+    Object.keys(hubAlbums).forEach(function (id) {
+      var u = hubAlbums[id];
+      if (now - u.at > 60000) delete hubAlbums[id];
+      else if (u.at >= startedAt) applyHubAlbum(u.album, albums);
+    });
   }
 
   var HUB_RESOURCES = { album: true, artist: true, track: true, trackfile: true };
@@ -3029,6 +3241,7 @@
       var name = String(msg.name || '').toLowerCase();
       var res = (msg.body && msg.body.resource) || {};
       if (/^queue\b/.test(name)) queueSoon();
+      if (name === 'album') onHubAlbum(msg.body && msg.body.action, msg.body && msg.body.resource);
       if (HUB_RESOURCES[name] ||
           (name === 'command' && res.status === 'completed' && /^(ApplyReleaseRules|ManualImport|DownloadedAlbumsScan)$/.test(res.name || ''))) {
         invalidate();
