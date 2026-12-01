@@ -1,0 +1,4066 @@
+/*
+ * AlbumManager for Lidarr: Albums and Tracks views for the Library, the release rules' markers and
+ * controls in Lidarr's own pages, and download status indicators.
+ *
+ * Injected by Lidarr.Plugin.AlbumManager into Lidarr's index.html. Lidarr's UI is a compiled React
+ * app, so this script works from the outside:
+ *   - adds "Albums" and "Tracks" to the Library > View menu and as sidebar entries below Library;
+ *     when one is chosen, hides the artist index and renders that view in its place
+ *   - decorates Lidarr's pages (artist and album pages, Edit Album, Manual Import, Wanted, the
+ *     artist index, Unmapped Files, the Release Rules settings) on every DOM change (see sync)
+ *   - reuses Lidarr's own CSS module classes (looked up from the loaded stylesheets) and theme
+ *     variables so it follows the active theme
+ * The release rules run on the server (ReleaseRulesService); this script reads their verdicts from
+ * the plugin's /albummanager/api/ endpoints. If a hook point can't be found, that part does nothing,
+ * so Lidarr keeps working.
+ */
+(function () {
+  'use strict';
+
+  if (window.__albumManager) return;
+  window.__albumManager = true;
+
+  var urlBase = (window.Lidarr && window.Lidarr.urlBase) || '';
+  // The plugin's GitHub repository (set by the loader the plugin puts into index.html).
+  var REPO_URL = (document.currentScript && document.currentScript.getAttribute('data-repo')) || '';
+  var PREFS_KEY = 'albummanager.prefs';
+  var SIZES = { small: 150, medium: 190, large: 250 };
+
+  var prefs = loadPrefs();
+  var data = {
+    albums: null, loadedAt: 0, loading: false, error: null,
+    tracks: null, tracksLoadedAt: 0, tracksLoading: false, tracksError: null, tracksProgress: ''
+  };
+  var TRACK_PAGE = 500;
+  var trackLimit = TRACK_PAGE;
+  var savedScroll = 0;
+  var openMenu = null;
+  var viewMenuArmedAt = 0;
+
+  // Select mode (not persisted): ids of selected albums, plus the last clicked id for shift-ranges.
+  var select = { on: false, ids: {}, last: null, busy: false, message: '' };
+  var lastVisible = [];
+
+  // ---------------------------------------------------------------- prefs
+
+  function loadPrefs() {
+    var d = {
+      view: 'artists', layout: 'posters', sortKey: 'artist', sortDir: 'asc', filter: 'all', type: 'any', size: 'medium', search: '',
+      tSortKey: 'artist', tSortDir: 'asc', tFilter: 'all',
+      // Artist page search behaviour (Options menu); off = Lidarr's own.
+      artistSearchPerAlbum: false, artistInteractivePicker: false
+    };
+    try {
+      var s = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}');
+      for (var k in s) if (Object.prototype.hasOwnProperty.call(d, k)) d[k] = s[k];
+    } catch (e) { /* ignore */ }
+    d.artistSearchPerAlbum = d.artistSearchPerAlbum === true;
+    d.artistInteractivePicker = d.artistInteractivePicker === true;
+    if (!SIZES[d.size]) d.size = 'medium';
+    if (d.layout !== 'table') d.layout = 'posters';
+    if (['artists', 'albums', 'tracks'].indexOf(d.view) < 0) d.view = 'artists';
+    return d;
+  }
+
+  function savePrefs() {
+    try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch (e) { /* ignore */ }
+  }
+
+  function setView(view, layout) {
+    var changed = prefs.view !== view;
+    prefs.view = view;
+    if (layout) prefs.layout = layout;
+    savePrefs();
+    if (changed && select.on) setSelectMode(false);
+    sync();
+    if (isOurView() && document.getElementById('av-root')) {
+      if (changed) {
+        var body = document.getElementById('av-body');
+        if (body) body.scrollTop = 0;
+      }
+      ensureData();
+      render();
+    }
+  }
+
+  // True when the Library screen should show one of our views instead of Lidarr's artist index.
+  function isOurView() {
+    return prefs.view === 'albums' || prefs.view === 'tracks';
+  }
+
+  function ensureData() {
+    if (prefs.view === 'tracks') loadTracks(false);
+    else loadAlbums(false);
+  }
+
+  // ---------------------------------------------------------------- Lidarr CSS module classes
+
+  // Lidarr's classes look like "PageToolbar-toolbar-YMl38"; the hash changes per build, so find
+  // them in the loaded stylesheets by their stable "Component-local" prefix.
+  var classMap = {};
+  var lastScan = 0;
+
+  function scanStyles() {
+    lastScan = Date.now();
+    var re = /\.([A-Z][A-Za-z0-9]*-[A-Za-z0-9]+)-([A-Za-z0-9_-]{5})(?![A-Za-z0-9_-])/g;
+    function walk(rules) {
+      for (var i = 0; i < rules.length; i++) {
+        var r = rules[i];
+        if (r.cssRules) walk(r.cssRules);
+        if (!r.selectorText) continue;
+        var m;
+        re.lastIndex = 0;
+        while ((m = re.exec(r.selectorText))) {
+          if (!classMap[m[1]]) classMap[m[1]] = m[1] + '-' + m[2];
+        }
+      }
+    }
+    for (var i = 0; i < document.styleSheets.length; i++) {
+      try { walk(document.styleSheets[i].cssRules); } catch (e) { /* cross-origin sheet */ }
+    }
+  }
+
+  function cls(name) {
+    if (!classMap[name] && Date.now() - lastScan > 1000) scanStyles();
+    return classMap[name] || '';
+  }
+
+  function qa(name, root) {
+    var c = cls(name);
+    return c ? Array.prototype.slice.call((root || document).querySelectorAll('.' + c)) : [];
+  }
+
+  function q(name, root) {
+    return qa(name, root).filter(notOurs)[0] || null;
+  }
+
+  function notOurs(el) {
+    return !(el.closest('#av-root') || el.closest('.av-menu'));
+  }
+
+  // ---------------------------------------------------------------- routing
+
+  function relPath() {
+    var p = location.pathname;
+    if (urlBase && p.indexOf(urlBase) === 0) p = p.slice(urlBase.length);
+    return p || '/';
+  }
+
+  function isLibrary() {
+    return relPath() === '/';
+  }
+
+  // Navigate inside Lidarr's single-page app: push the URL and let React Router pick it up.
+  function navigate(path) {
+    if (isLibrary()) savedScroll = (document.getElementById('av-body') || {}).scrollTop || 0;
+    history.pushState({ key: Math.random().toString(36).slice(2, 8), state: undefined }, '', urlBase + path);
+    window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
+  }
+
+  ['pushState', 'replaceState'].forEach(function (fn) {
+    var orig = history[fn];
+    history[fn] = function () {
+      var r = orig.apply(this, arguments);
+      schedule();
+      return r;
+    };
+  });
+  window.addEventListener('popstate', schedule);
+
+  // ---------------------------------------------------------------- data
+
+  // Fetched once (and again only after a failure, e.g. on the login page).
+  var apiKeyPromise = null;
+
+  function apiKey() {
+    if (window.Lidarr && window.Lidarr.apiKey) return Promise.resolve(window.Lidarr.apiKey);
+    if (!apiKeyPromise) {
+      apiKeyPromise = fetch(urlBase + '/initialize.json', { credentials: 'same-origin' })
+        .then(function (r) {
+          if (!r.ok) throw new Error('initialize.json: HTTP ' + r.status);
+          return r.json();
+        })
+        .then(function (j) { return j.apiKey; });
+      apiKeyPromise.catch(function () { apiKeyPromise = null; });
+    }
+    return apiKeyPromise;
+  }
+
+  // Lidarr's API (/api/v1). Rejects on an HTTP error.
+  function api(method, path, body) {
+    return apiKey().then(function (key) {
+      return fetch(urlBase + '/api/v1' + path, {
+        method: method,
+        headers: { 'X-Api-Key': key, 'Content-Type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body)
+      });
+    }).then(function (r) {
+      if (!r.ok) throw new Error(method + ' ' + path + ': HTTP ' + r.status);
+      return r;
+    });
+  }
+
+  // The plugin's own endpoints (AlbumManagerStartupFilter): GET without a body, POST with one.
+  // keepalive: the request completes even when the page is left or reloaded right after.
+  function pluginApi(name, body, keepalive) {
+    return apiKey().then(function (key) {
+      var post = body !== undefined;
+      return fetch(urlBase + '/albummanager/api/' + name, {
+        method: post ? 'POST' : 'GET',
+        keepalive: !!keepalive,
+        headers: post ? { 'X-Api-Key': key, 'Content-Type': 'application/json' } : { 'X-Api-Key': key },
+        body: post ? JSON.stringify(body) : undefined
+      });
+    });
+  }
+
+  // A plugin response, or an error with the server's message ({ error }) when it failed.
+  function okOrThrow(r) {
+    if (r.ok) return r;
+    return r.json().catch(function () { return {}; }).then(function (j) {
+      throw new Error(j && j.error ? j.error : 'HTTP ' + r.status);
+    });
+  }
+
+  var albumsPromise = null;
+  var reloadQueued = null;
+
+  // Resolves with the album list; shared by the albums view and the tracks view (album titles).
+  // A forced reload during a load runs once that load ends, since it may predate the change.
+  function loadAlbums(force) {
+    if (data.loading) {
+      if (!force) return albumsPromise;
+      if (!reloadQueued) {
+        reloadQueued = albumsPromise.then(function () {
+          reloadQueued = null;
+          return loadAlbums(true);
+        });
+      }
+      return reloadQueued;
+    }
+    if (!force && data.albums && Date.now() - data.loadedAt < 60000) return Promise.resolve(data.albums);
+    data.loading = true;
+    data.error = null;
+    render();
+    albumsPromise = api('GET', '/album')
+      .then(function (r) { return r.json(); })
+      .then(function (albums) {
+        data.albums = albums;
+        data.loadedAt = Date.now();
+        return loadReleaseCheck();
+      })
+      .catch(function (e) { data.error = e.message || String(e); })
+      .then(function () {
+        data.loading = false;
+        render();
+        return data.albums || [];
+      });
+    return albumsPromise;
+  }
+
+  // Downloaded albums whose selected release disagrees with the plugin's release rules
+  // (served by the plugin itself; see AlbumManagerStartupFilter / ReleaseRulesService).
+  data.mismatch = {};
+  data.verdicts = {};
+  data.rulesActive = 0;
+  data.recycleBin = ''; // Lidarr's recycle bin folder ('': deleted files are gone for good)
+
+  function loadReleaseCheck() {
+    return pluginApi('release-check')
+      .then(okOrThrow)
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        var map = {};
+        (j.mismatches || []).forEach(function (m) { map[m.albumId] = m; });
+        data.mismatch = map;
+        data.verdicts = j.albums || {};
+        data.rulesActive = j.rules || 0;
+        data.recycleBin = j.recycleBin || '';
+      })
+      .catch(function (e) { if (window.console) console.warn('[AlbumManager] release check failed', e); });
+  }
+
+  // ---------------------------------------------------------------- download queue
+
+  // Lidarr's download queue per album, for the "downloading" indicators (our views, artist page,
+  // album/artist headers, Wanted, Library). Reloaded when Lidarr announces queue changes over
+  // SignalR, and every 20s while something is queued (progress).
+  data.queue = {};     // albumId -> queue items
+  var queueSig = '';   // what the indicators show; changes trigger a repaint
+  var queueLoading = false, queueAgain = false, queueTimer = 0, queueLoadedAt = 0;
+
+  function loadQueue() {
+    if (queueLoading) { queueAgain = true; return; }
+    queueLoading = true;
+    api('GET', '/queue/details?includeArtist=false&includeAlbum=false')
+      .then(function (r) { return r.json(); })
+      .then(function (items) {
+        var map = {};
+        (items || []).forEach(function (x) { if (x.albumId) (map[x.albumId] = map[x.albumId] || []).push(x); });
+        var before = data.queue;
+        data.queue = map;
+        queueLoadedAt = Date.now();
+        var sig = JSON.stringify(Object.keys(map).sort().map(function (id) { return [id, dlChip(Number(id))]; }));
+        if (sig !== queueSig) {
+          queueSig = sig;
+          onQueueChanged(Object.keys(before).sort().join() !== Object.keys(map).sort().join());
+        }
+      })
+      .catch(function (e) { if (window.console) console.warn('[AlbumManager] queue', e); })
+      .then(function () {
+        queueLoading = false;
+        if (queueAgain) { queueAgain = false; queueSoon(); }
+      });
+  }
+
+  function queueSoon() {
+    if (queueTimer) return;
+    queueTimer = setTimeout(function () { queueTimer = 0; loadQueue(); }, 1500);
+  }
+
+  setInterval(function () {
+    if (document.visibilityState === 'visible' && Object.keys(data.queue).length && Date.now() - queueLoadedAt > 15000) loadQueue();
+  }, 20000);
+
+  // One queue item -> what to show. kind: downloading, queued, importing, importFailed, failed.
+  function dlItem(x) {
+    var st = String(x.status || '').toLowerCase();
+    var tds = String(x.trackedDownloadState || '');
+    var pct = x.size ? Math.max(0, Math.min(100, Math.floor((1 - (x.sizeleft || 0) / x.size) * 100))) : 0;
+    var warn = x.trackedDownloadStatus === 'warning' || st === 'warning' || !!x.errorMessage;
+    var kind, label;
+    if (/^import(Failed|Blocked)$/.test(tds)) { kind = 'importFailed'; label = 'Import failed'; }
+    else if (/fail/i.test(tds) || st === 'failed' || x.trackedDownloadStatus === 'error') { kind = 'failed'; label = 'Download failed'; }
+    else if (/^import(Pending|ing)$/.test(tds) || st === 'completed') { kind = 'importing'; label = 'Importing'; }
+    else if (st === 'paused') { kind = 'queued'; label = 'Paused'; }
+    else if (st === 'delay') { kind = 'queued'; label = 'Pending'; }
+    else if (st === 'downloadclientunavailable') { kind = 'queued'; label = 'Client unavailable'; }
+    else if (st === 'queued' && pct === 0) { kind = 'queued'; label = 'Queued'; }
+    else { kind = 'downloading'; label = 'Downloading'; }
+    return { kind: kind, label: label, pct: pct, warn: warn && !dlFailed(kind), item: x };
+  }
+
+  var DL_RANK = { importing: 5, downloading: 4, queued: 3, importFailed: 2, failed: 1 };
+
+  // Queue state of an album (the most advanced of its queue items), or null.
+  function dlState(albumId) {
+    var items = data.queue[albumId];
+    if (!items || !items.length) return null;
+    var all = items.map(dlItem).sort(function (x, y) { return DL_RANK[y.kind] - DL_RANK[x.kind] || y.pct - x.pct; });
+    return { main: all[0], all: all };
+  }
+
+  // "Downloading 45%", "Queued", "Paused 12%"…: a queue item's state with its progress.
+  function dlText(d) {
+    return d.label + (d.kind === 'downloading' || (d.kind === 'queued' && d.pct) ? ' ' + d.pct + '%' : '');
+  }
+
+  function dlFailed(kind) {
+    return kind === 'importFailed' || kind === 'failed';
+  }
+
+  function timeLeft(s) {
+    var m = /^(?:(\d+)\.)?(\d+):(\d+):(\d+)/.exec(String(s || ''));
+    if (!m) return '';
+    var h = (Number(m[1] || 0) * 24) + Number(m[2]), min = Number(m[3]);
+    if (!h && !min) return 'less than a minute';
+    return h ? h + ' h ' + min + ' min' : min + ' min';
+  }
+
+  function dlTip(st) {
+    var lines = st.all.map(function (d) {
+      var x = d.item;
+      var l = [dlText(d) + ': ' + (x.title || '')];
+      if (x.size && x.sizeleft && !dlFailed(d.kind)) {
+        l.push(formatBytes(x.size - x.sizeleft) + ' of ' + formatBytes(x.size) + (timeLeft(x.timeleft) ? ', about ' + timeLeft(x.timeleft) + ' left' : ''));
+      }
+      if (x.downloadClient) l.push('Download client: ' + x.downloadClient);
+      if (x.errorMessage) l.push('⚠ ' + x.errorMessage);
+      var msgs = (x.statusMessages || []).filter(function (m) { return m && m.title; });
+      msgs.slice(0, 4).forEach(function (m) {
+        l.push('⚠ ' + m.title + (m.messages && m.messages.length ? ': ' + m.messages.join('; ') : ''));
+      });
+      if (msgs.length > 4) l.push('… and ' + (msgs.length - 4) + ' more messages');
+      return l.join('\n');
+    });
+    var hint = (st.main.kind === 'importFailed' ? 'Lidarr couldn\'t import it: import it by hand (Manual Import) or remove it.\n' : '') +
+      'Click to open Activity → Queue.';
+    return lines.join('\n\n') + '\n\n' + hint;
+  }
+
+  // A ring with a gap that turns, like Lidarr's search spinner (which is dots in a circle).
+  var ARC = '<svg class="av-arc" viewBox="0 0 16 16" width="1em" height="1em" aria-hidden="true"><circle cx="8" cy="8" r="6.3" fill="none"' +
+    ' stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="28 11.6"/></svg>';
+
+  function dlIcon(kind) {
+    return dlFailed(kind) ? '⚠' : ARC;
+  }
+
+  // Queued, downloading or importing (not a failed download).
+  function isActiveDl(st) {
+    return !!st && /^(downloading|queued|importing)$/.test(st.main.kind);
+  }
+
+  // The album's download indicator (empty when it isn't in the queue). mini: icon only.
+  function dlChip(albumId, mini) {
+    var st = dlState(albumId);
+    if (!st) return '';
+    var d = st.main;
+    var icon = dlIcon(d.kind);
+    var text = d.kind === 'downloading' ? d.pct + '%' : dlText(d);
+    if (d.warn) text += ' ⚠';
+    if (st.all.length > 1) text += ' (' + st.all.length + ')';
+    return '<span class="av-dl av-dl-' + d.kind + (mini ? ' av-dl-mini' : '') + '" data-av-queue title="' + esc(dlTip(st)) + '">' +
+      '<span class="av-dl-i">' + icon + '</span>' + (mini ? '' : '<span>' + esc(text) + '</span>') + '</span>';
+  }
+
+  // Our own views have slots (.av-dlslot) that are refilled in place; Lidarr's pages are redone
+  // by the decorators. A different set of queued albums re-renders the "In Download Queue" filter.
+  function onQueueChanged(membershipChanged) {
+    paintQueue();
+    schedule();
+    if (membershipChanged && isLibrary() && isOurView() && prefs.view !== 'tracks' && prefs.filter === 'downloading') {
+      var act = document.activeElement;
+      if (!(act && act.tagName === 'SELECT' && act.closest('#av-root')) && !document.querySelector('.av-modal-bg')) keepScroll(renderContent);
+    }
+  }
+
+  function paintQueue() {
+    var root = document.getElementById('av-root');
+    if (!root) return;
+    var count = root.querySelector('.av-dlcount');
+    if (count) count.textContent = String(Object.keys(data.queue).length);
+    Array.prototype.forEach.call(root.querySelectorAll('.av-dlslot'), function (slot) {
+      var html = dlChip(Number(slot.getAttribute('data-av-dl')), slot.hasAttribute('data-av-mini'));
+      if (slot.__avHtml !== html) { slot.__avHtml = html; slot.innerHTML = html; }
+    });
+  }
+
+  function dlSlot(albumId, mini) {
+    return '<span class="av-dlslot" data-av-dl="' + albumId + '"' + (mini ? ' data-av-mini' : '') + '>' + dlChip(albumId, mini) + '</span>';
+  }
+
+  // Puts, updates or removes an album's indicator inside one of Lidarr's elements (at the end, or
+  // before `before`). Only touches the DOM when something changed (the MutationObserver re-syncs).
+  function placeDl(host, albumId, before, mini) {
+    var el = host.querySelector(':scope > .av-dl-ext');
+    var html = albumId ? dlChip(albumId, mini) : '';
+    if (!html) { if (el) el.remove(); return; }
+    if (!el) {
+      el = document.createElement('span');
+      el.className = 'av-dl-ext' + (mini ? ' av-dl-ext-mini' : '');
+    }
+    if (before ? el.nextSibling !== before : el.parentNode !== host) host.insertBefore(el, before || null);
+    if (el.__avHtml !== html) { el.__avHtml = html; el.innerHTML = html; }
+  }
+
+  // Lidarr shows a running search in the album's search button (its magnifier turns into a
+  // spinner). While the album is queued/downloading/importing, that button shows our turning ring
+  // instead and opens Activity → Queue; Lidarr's own spinner wins while it searches. withLabel: the
+  // album page toolbar button, whose label then reads e.g. "Downloading 49%". Returns true when shown.
+  function dlButton(btn, albumId, withLabel) {
+    var st = albumId ? dlState(albumId) : null;
+    var on = isActiveDl(st) && !btn.querySelector(':scope > svg.fa-spin');
+    var ring = btn.querySelector(':scope > .av-arc');
+    var label = btn.querySelector('.av-dlbtn-label');
+    if (!on) {
+      if (btn.hasAttribute('data-av-dlbtn')) {
+        if (ring) ring.remove();
+        if (label) label.remove();
+        btn.title = btn.getAttribute('data-av-title') || '';
+        ['data-av-dlbtn', 'data-av-queue', 'data-av-title'].forEach(function (k) { btn.removeAttribute(k); });
+      }
+      return false;
+    }
+    ensureStyle();
+    var d = st.main;
+    if (!btn.hasAttribute('data-av-dlbtn')) {
+      btn.setAttribute('data-av-title', btn.title || '');
+      btn.setAttribute('data-av-dlbtn', '');
+      btn.setAttribute('data-av-queue', '');
+    }
+    var icon = btn.querySelector(':scope > svg:not(.av-arc)');
+    if (!ring) {
+      var tpl = document.createElement('template');
+      tpl.innerHTML = ARC;
+      ring = tpl.content.firstChild;
+      btn.insertBefore(ring, btn.firstChild);
+    }
+    // Same size and alignment classes as Lidarr's icon, coloured by state.
+    var ringCls = 'av-arc av-arc-' + d.kind + (icon ? ' ' + (icon.getAttribute('class') || '').replace(/\bfa-[\w-]+/g, '').trim() : '');
+    if (ring.getAttribute('class') !== ringCls) ring.setAttribute('class', ringCls);
+    if (icon && ring.style.fontSize !== icon.style.fontSize) ring.style.fontSize = icon.style.fontSize;
+    var tip = dlTip(st);
+    if (btn.title !== tip) btn.title = tip;
+    if (withLabel) {
+      var orig = Array.prototype.slice.call(btn.querySelectorAll('div')).filter(function (el) {
+        return !el.children.length && !el.classList.contains('av-dlbtn-label') && el.textContent.trim();
+      })[0];
+      if (orig) {
+        if (!label) {
+          label = document.createElement('div');
+          label.className = orig.className + ' av-dlbtn-label';
+        }
+        if (label.nextSibling !== orig) orig.parentNode.insertBefore(label, orig);
+        var text = dlText(d);
+        if (label.textContent !== text) label.textContent = text;
+      }
+    }
+    return true;
+  }
+
+  // The search cell of an album row (artist page, Wanted): Search and Interactive Search.
+  function rowSearchCell(tr) {
+    var c = cls('AlbumSearchCell-AlbumSearchCell');
+    return (c && tr.querySelector('td.' + c)) || null;
+  }
+
+  // The row's automatic-search button, if it's there.
+  function rowSearchButton(tr) {
+    var cell = rowSearchCell(tr);
+    var btn = cell && cell.querySelector('button');
+    return btn && (btn.hasAttribute('data-av-dlbtn') || btn.querySelector('svg[data-icon="magnifying-glass"], svg.fa-spin')) ? btn : null;
+  }
+
+  // The row's Interactive Search button, if it's there.
+  function rowInteractiveButton(tr) {
+    var cell = rowSearchCell(tr);
+    return cell ? Array.prototype.slice.call(cell.querySelectorAll('button')).filter(function (b) {
+      return b.hasAttribute('data-av-isearch') || b.querySelector(':scope > svg[data-icon="user"]');
+    })[0] || null : null;
+  }
+
+  var QUEUE_LOCK_TIP = 'Interactive Search is off while this album is in the download queue.';
+
+  // While the album is queued, downloading or importing, its Interactive Search button doesn't search
+  // (like its Search button, see dlButton): it is dimmed and opens Activity → Queue.
+  function queueLock(btn, albumId) {
+    var st = albumId ? dlState(albumId) : null;
+    if (!isActiveDl(st)) {
+      if (btn.hasAttribute('data-av-isearch')) {
+        btn.title = btn.getAttribute('data-av-title') || '';
+        ['data-av-isearch', 'data-av-queue', 'data-av-title'].forEach(function (k) { btn.removeAttribute(k); });
+      }
+      return;
+    }
+    ensureStyle();
+    if (!btn.hasAttribute('data-av-isearch')) {
+      btn.setAttribute('data-av-title', btn.title || '');
+      btn.setAttribute('data-av-isearch', '');
+      btn.setAttribute('data-av-queue', '');
+    }
+    var d = st.main;
+    var tip = QUEUE_LOCK_TIP + '\n' + dlText(d) + ': ' + (d.item.title || '') + '\n\nClick to open Activity → Queue.';
+    if (btn.title !== tip) btn.title = tip;
+  }
+
+  // The indicators open Activity → Queue (also when they sit inside a link, e.g. on a cover).
+  document.addEventListener('click', function (e) {
+    var chip = e.target && e.target.closest && e.target.closest('[data-av-queue]');
+    if (!chip || e.button !== 0) return;
+    if (select.on && chip.closest('#av-root')) return; // select mode: the click selects the album
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (chip.hasAttribute('data-av-isearch')) toast(QUEUE_LOCK_TIP);
+    navigate('/activity/queue');
+  }, true);
+
+  // Lidarr's per-album "Automatically Switch Release" flag decides whether the release rules manage
+  // the album. Off: the selected release is fixed (chosen by hand); the plugin leaves it alone and
+  // Lidarr only imports that release. See ReleaseRulesService.
+  function managed(a) {
+    return !a || a.anyReleaseOk !== false;
+  }
+
+  var AUTO_TIP = 'Auto Release (Lidarr\'s "Automatically Switch Release")\n' +
+    'On: the release rules choose the release.\n' +
+    'Off: the release stays fixed; Lidarr imports only that release.\n' +
+    'Choosing a release other than the rules pick turns it off.';
+
+  // Is the album's selected release different from the one the release rules pick?
+  // Downloaded albums come from the server check; for the rest we compare with the
+  // rules' pick (including the most-common-track-count fallback when nothing matches).
+  // Albums with a fixed release (Auto Release off) are never "wrong".
+  function wrongRelease(a) {
+    if (!managed(a)) return null;
+    var m = data.mismatch[a.id];
+    if (m) {
+      return { reason: m.reason, current: m.currentReleaseId, preferred: m.preferredReleaseId, downloaded: true,
+        canMove: !!m.filesCanMove, unmatched: m.filesUnmatched || 0 };
+    }
+    var v = data.verdicts[a.id];
+    var r = selectedRelease(a);
+    if (!v || !r || !v.preferredReleaseId || r.id === v.preferredReleaseId) return null;
+    var failing = v.failingReleaseIds || [];
+    var reason = failing.indexOf(v.preferredReleaseId) >= 0 ? 'noMatch'
+      : failing.indexOf(r.id) >= 0 ? 'excluded' : 'preferred';
+    return { reason: reason, current: r.id, preferred: v.preferredReleaseId, downloaded: false };
+  }
+
+  // Can the album's downloaded files follow a switch from release cur to next that you make yourself?
+  // With the same track count, yes: each file moves to the track with its song (TrackMatch on the
+  // server), and files whose song the new release lacks become unmapped. Another track count means
+  // removing the files first. (The rules switch an album on their own only when every file's song is
+  // there: release-check's filesCanMove for their pick.)
+  function filesFit(a, cur, next) {
+    return !a || !cur || !next || !(stats(a).have > 0) || cur.trackCount === next.trackCount;
+  }
+
+  function misfitText(cur, next) {
+    return 'has ' + next.trackCount + ' tracks, the files\' release ' + cur.trackCount;
+  }
+
+  // Why the rules' pick is a fallback (no release passes the filters); see ReleaseRulesService.Choose.
+  function fallbackWhy(a) {
+    var v = data.verdicts[a.id] || {};
+    return (v.fallback === 'mustContain'
+      ? 'No release passes Must Contain, so the rules rank those passing Must Not Contain'
+      : 'No release passes the filters, so the rules rank all releases') +
+      ' (by score, then ' + countBasis(a) + ').';
+  }
+
+  // What decided the fallback pick's track count: albums with files go by the track count of the
+  // release their files are on, the others by the most common one.
+  function countBasis(a) {
+    var v = data.verdicts[a.id];
+    var pick = v && relById(a, v.preferredReleaseId);
+    return v && v.filesTrackCount > 0 && pick && pick.trackCount === v.filesTrackCount
+      ? 'the track count of the downloaded files (' + v.filesTrackCount + ')' : 'the most common track count';
+  }
+
+  function mismatchText(a) {
+    var m = wrongRelease(a);
+    if (!m) return '';
+    var cr = relById(a, m.current), pr = relById(a, m.preferred);
+    function rel(r, id) { return r ? releaseOption(a, r) : 'release ' + id; }
+    var cur = (m.downloaded ? 'Downloaded as ' : 'Selected: ') + rel(cr, m.current);
+    var pref = rel(pr, m.preferred);
+    var t;
+    if (m.reason === 'noMatch') t = cur + '. ' + fallbackWhy(a) + ' Their pick: ' + pref + '.';
+    else if (m.reason === 'excluded') t = cur + ' (excluded by your rules). Rules pick: ' + pref + '.';
+    else t = cur + '. Rules pick: ' + pref + '.';
+    t += !m.downloaded
+      ? '\nFix: choose the rules pick, or Select Albums → Apply Release Rules.'
+      : m.canMove
+        ? '\nFix: choose the rules pick, or Select Albums → Apply Release Rules. The files move along (same songs).'
+        : cr && pr && cr.trackCount === pr.trackCount
+          ? '\nThe rules pick lacks the songs of ' + plural(m.unmatched, 'file') + ', so the rules don\'t switch it. ' +
+            'Choosing it yourself moves the other files; ' + (m.unmatched === 1 ? 'that one goes' : 'those go') + ' to Unmapped Files. Or turn Auto Release off to keep this release.'
+          : '\nThe rules pick ' + (cr && pr ? misfitText(cr, pr) : 'has another track count') +
+            ', so the files can\'t move to it: switching removes them first (you\'ll be asked). Or turn Auto Release off to keep this release.';
+    return t;
+  }
+
+  // Lidarr's track API only answers per artist, so fetch tracks + track files for every artist
+  // (a few at a time) and join them with the album list.
+  function loadTracks(force) {
+    if (data.tracksLoading) return;
+    if (!force && data.tracks && Date.now() - data.tracksLoadedAt < 5 * 60000) return;
+    data.tracksLoading = true;
+    data.tracksError = null;
+    data.tracksProgress = 'Loading artists…';
+    render();
+
+    var albumsById = {};
+    var rows = [];
+    loadAlbums(force)
+      .then(function (albums) {
+        (albums || []).forEach(function (a) { albumsById[a.id] = a; });
+        return api('GET', '/artist').then(function (r) { return r.json(); });
+      })
+      .then(function (artists) {
+        var queue = artists.slice();
+        var done = 0;
+        function worker() {
+          var artist = queue.shift();
+          if (!artist) return Promise.resolve();
+          return Promise.all([
+            api('GET', '/track?artistId=' + artist.id).then(function (r) { return r.json(); }),
+            api('GET', '/trackfile?artistId=' + artist.id).then(function (r) { return r.json(); })
+          ]).then(function (res) {
+            var files = {};
+            res[1].forEach(function (f) { files[f.id] = f; });
+            res[0].forEach(function (t) { rows.push(trackRow(t, artist, albumsById[t.albumId], files[t.trackFileId])); });
+            done++;
+            data.tracksProgress = 'Loading tracks… ' + done + ' / ' + artists.length + ' artists';
+            if (prefs.view === 'tracks') renderContent();
+          }).then(worker);
+        }
+        var workers = [];
+        for (var i = 0; i < Math.min(6, artists.length); i++) workers.push(worker());
+        return Promise.all(workers);
+      })
+      .then(function () {
+        data.tracks = rows;
+        data.tracksLoadedAt = Date.now();
+      })
+      .catch(function (e) {
+        data.tracksError = e.message || String(e);
+        if (window.console) console.warn('[AlbumManager]', e);
+      })
+      .then(function () {
+        data.tracksLoading = false;
+        render();
+      });
+  }
+
+  function trackRow(t, artist, album, file) {
+    var media = (file && file.mediaInfo) || {};
+    var quality = file && file.quality && file.quality.quality ? file.quality.quality.name : '';
+    return {
+      id: t.id,
+      title: t.title || '',
+      number: t.trackNumber || String(t.absoluteTrackNumber || ''),
+      abs: t.absoluteTrackNumber || 0,
+      medium: t.mediumNumber || 1,
+      duration: t.duration || 0,
+      hasFile: !!t.hasFile,
+      artistName: artist.artistName || '',
+      artistSort: artist.sortName || artist.artistName || '',
+      artistFid: artist.foreignArtistId || '',
+      albumTitle: album ? album.title : '',
+      albumFid: album ? album.foreignAlbumId : '',
+      albumId: album ? album.id : 0,
+      albumMonitored: album ? !!album.monitored : false,
+      albumDate: album ? releaseTime(album) : null,
+      quality: quality,
+      qualityWeight: file ? file.qualityWeight || 0 : -1,
+      codec: media.audioCodec || '',
+      bitrate: media.audioBitRate || '',
+      size: file ? file.size || 0 : 0,
+      path: file ? file.path || '' : ''
+    };
+  }
+
+  // ---------------------------------------------------------------- helpers
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  // "1 album", "3 albums".
+  function plural(n, word) {
+    return n + ' ' + word + (n === 1 ? '' : 's');
+  }
+
+  // Natural, case- and accent-insensitive text order.
+  function byText(x, y) { return x.localeCompare(y, undefined, { sensitivity: 'base', numeric: true }); }
+
+  function fold(s) {
+    return String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+  }
+
+  function stats(a) {
+    var s = a.statistics || {};
+    var have = s.trackFileCount || 0;
+    var total = s.totalTrackCount || s.trackCount || 0;
+    var pct = total ? Math.min(100, (have / total) * 100) : 0;
+    return { have: have, total: total, pct: pct, size: s.sizeOnDisk || 0 };
+  }
+
+  function isComplete(st) {
+    return st.total > 0 && st.have >= st.total;
+  }
+
+  function statusKind(a, st) {
+    if (isComplete(st)) return 'complete';
+    return a.monitored ? 'missing' : 'unmonitored';
+  }
+
+  function formatBytes(b) {
+    if (!b) return '0 B';
+    var u = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+    var i = Math.min(u.length - 1, Math.floor(Math.log(b) / Math.log(1024)));
+    return (b / Math.pow(1024, i)).toFixed(i > 2 ? 1 : 0) + ' ' + u[i];
+  }
+
+  function coverUrl(a) {
+    var img = (a.images || []).filter(function (i) { return i.coverType === 'cover'; })[0];
+    if (!img) return { local: '', remote: a.remoteCover || '' };
+    return {
+      local: img.url ? img.url.replace('cover.jpg', 'cover-250.jpg') : '',
+      remote: img.remoteUrl || a.remoteCover || ''
+    };
+  }
+
+  function artistName(a) {
+    return (a.artist && a.artist.artistName) || '';
+  }
+
+  function releaseTime(a) {
+    var t = a.releaseDate ? Date.parse(a.releaseDate) : NaN;
+    return isNaN(t) ? null : t;
+  }
+
+  // ---------------------------------------------------------------- filtering & sorting
+
+  var FILTERS = [
+    ['all', 'All'],
+    ['monitored', 'Monitored Only'],
+    ['unmonitored', 'Unmonitored Only'],
+    ['missing', 'Missing Tracks'],
+    ['complete', 'All Tracks Downloaded'],
+    ['wrongRelease', 'Wrong Release'],
+    ['fixed', 'Fixed Release (Auto Release off)'],
+    ['downloading', 'In Download Queue']
+  ];
+
+  var SORTS = [
+    ['artist', 'Artist'],
+    ['title', 'Album Title'],
+    ['type', 'Type'],
+    ['releaseDate', 'Release Date'],
+    ['release', 'Release'],
+    ['progress', 'Tracks'],
+    ['size', 'Size on Disk']
+  ];
+
+  // The release Lidarr is set to use for an album (the monitored entry in album.releases).
+  function selectedRelease(a) {
+    var rs = a.releases || [];
+    for (var i = 0; i < rs.length; i++) if (rs[i].monitored) return rs[i];
+    return null;
+  }
+
+  function relById(a, id) {
+    return (a.releases || []).filter(function (x) { return x.id === id; })[0];
+  }
+
+  function releaseText(r) {
+    if (!r) return '';
+    var parts = [];
+    if (r.format) parts.push(r.format);
+    if (r.trackCount) parts.push(plural(r.trackCount, 'track'));
+    if (r.country && r.country.length) parts.push(r.country[0]);
+    return parts.join(' · ');
+  }
+
+  function releaseTooltip(a, r) {
+    if (!r) return 'No release selected';
+    var lines = [r.title + (r.disambiguation ? ' (' + r.disambiguation + ')' : '')];
+    if (r.format) lines.push('Format: ' + r.format + (r.mediumCount > 1 ? ' (' + r.mediumCount + ' discs)' : ''));
+    if (r.trackCount) lines.push('Tracks: ' + r.trackCount);
+    if (r.country && r.country.length) lines.push('Country: ' + r.country.join(', '));
+    if (r.label && r.label.length) lines.push('Label: ' + r.label.join(', '));
+    if (r.status) lines.push('Status: ' + r.status);
+    var n = (a.releases || []).length;
+    if (n > 1) lines.push(n + ' releases available');
+    return lines.join('\n');
+  }
+
+  function pickSort(key) {
+    if (prefs.view === 'tracks') {
+      if (prefs.tSortKey === key) {
+        prefs.tSortDir = prefs.tSortDir === 'asc' ? 'desc' : 'asc';
+      } else {
+        prefs.tSortKey = key;
+        prefs.tSortDir = key === 'duration' || key === 'size' || key === 'quality' ? 'desc' : 'asc';
+      }
+      savePrefs();
+      renderContent();
+      return;
+    }
+    if (prefs.sortKey === key) {
+      prefs.sortDir = prefs.sortDir === 'asc' ? 'desc' : 'asc';
+    } else {
+      prefs.sortKey = key;
+      prefs.sortDir = key === 'artist' || key === 'title' || key === 'type' || key === 'release' || key === 'auto' ? 'asc' : 'desc';
+    }
+    savePrefs();
+    renderContent();
+  }
+
+  function visibleAlbums() {
+    var term = fold(prefs.search).trim();
+    var list = (data.albums || []).filter(function (a) {
+      var st = stats(a);
+      switch (prefs.filter) {
+        case 'monitored': if (!a.monitored) return false; break;
+        case 'unmonitored': if (a.monitored) return false; break;
+        case 'missing': if (!(a.monitored && !isComplete(st))) return false; break;
+        case 'complete': if (!isComplete(st)) return false; break;
+        case 'wrongRelease': if (!wrongRelease(a)) return false; break;
+        case 'fixed': if (managed(a)) return false; break;
+        case 'downloading': if (!data.queue[a.id]) return false; break;
+      }
+      if (prefs.type !== 'any' && (a.albumType || 'Other') !== prefs.type) return false;
+      if (term && fold(a.title).indexOf(term) < 0 && fold(artistName(a)).indexOf(term) < 0) return false;
+      return true;
+    });
+
+    var dir = prefs.sortDir === 'desc' ? -1 : 1;
+    function byDate(x, y) {
+      var tx = releaseTime(x), ty = releaseTime(y);
+      if (tx === ty) return 0;
+      if (tx === null) return 1;
+      if (ty === null) return -1;
+      return tx - ty;
+    }
+    function artistKey(a) { return (a.artist && a.artist.sortName) || artistName(a); }
+
+    // The Auto column is hidden without release rules; sort by artist then.
+    var sortKey = prefs.sortKey === 'auto' && !data.rulesActive ? 'artist' : prefs.sortKey;
+    list.sort(function (x, y) {
+      var r = 0;
+      switch (sortKey) {
+        case 'title': r = byText(x.title || '', y.title || ''); break;
+        case 'type': r = byText(x.albumType || '', y.albumType || '') || byText(artistKey(x), artistKey(y)) || byDate(x, y); break;
+        case 'releaseDate': r = byDate(x, y); break;
+        case 'release': r = byText(releaseText(selectedRelease(x)), releaseText(selectedRelease(y))); break;
+        case 'auto': r = (managed(x) ? 1 : 0) - (managed(y) ? 1 : 0); break;
+        case 'progress': r = stats(x).pct - stats(y).pct; break;
+        case 'size': r = stats(x).size - stats(y).size; break;
+        default:
+          r = byText(artistKey(x), artistKey(y));
+          if (r === 0) return byDate(x, y); // keep each artist's albums in release order
+      }
+      return r * dir || byText(x.title || '', y.title || '');
+    });
+    return list;
+  }
+
+  // ---------------------------------------------------------------- styles
+
+  function ensureStyle() {
+    if (document.getElementById('av-style')) return;
+    var sidebar = cls('PageSidebar-sidebarContainer');
+    var hide = sidebar ? ':not(.' + sidebar + ')' : ':not(:first-child)';
+    var css = [
+      '.av-on > :not(#av-root)' + hide + '{display:none !important}',
+      // Same sizing trick Lidarr uses (PageContentBody: flex 1 0 1px) so the body scrolls
+      // instead of growing the page.
+      '#av-root{display:flex;flex-direction:column;flex:1 1 auto;min-width:0;min-height:0;overflow:hidden}',
+      '#av-root .av-toolbar{display:flex;justify-content:space-between;align-items:center;flex:0 0 auto}',
+      '#av-root .av-tb-section{display:flex;align-items:center}',
+      '#av-root .av-btn{cursor:pointer;user-select:none}',
+      '#av-root .av-btn.av-disabled{opacity:.5;pointer-events:none}',
+      '#av-root .av-icon{display:flex;justify-content:center;align-items:center;height:21px;font-size:21px}',
+      '#av-root .av-icon svg{height:21px;width:auto}',
+      '#av-root .av-sep{width:1px;height:40px;margin:0 10px;background:currentColor;opacity:.25}',
+      '#av-search{width:220px;height:32px;padding:0 10px;margin:0 10px;border:1px solid var(--inputBorderColor,#555);border-radius:4px;',
+      '  background:var(--inputBackgroundColor,#333);color:var(--textColor,#ccc);font-size:14px;outline:none}',
+      '#av-search:focus{border-color:var(--inputFocusBorderColor,#66afe9)}',
+      '#av-body{flex:1 0 1px;min-height:0;overflow-y:auto;overflow-x:hidden;padding:20px;',
+      '  scrollbar-color:var(--scrollbarBackgroundColor) transparent;scrollbar-width:thin}',
+      '#av-table-wrap{overflow-x:auto}',
+      // select mode
+      '#av-root .av-btn.av-active{color:var(--primaryColor,#5d9cec)}',
+      '.av-card.av-selecting{cursor:pointer}',
+      '.av-card.av-selecting .av-cover,.av-card.av-selecting a{pointer-events:none}',
+      '.av-card.av-selected{outline:3px solid var(--primaryColor,#5d9cec);outline-offset:-3px}',
+      '.av-sel{position:absolute;top:6px;right:6px;z-index:2;display:flex;align-items:center;justify-content:center;width:22px;height:22px;',
+      '  border:2px solid #fff;border-radius:4px;background:rgba(0,0,0,.5);color:#fff;box-shadow:0 0 4px rgba(0,0,0,.6)}',
+      '.av-selected .av-sel{background:var(--primaryColor,#5d9cec);border-color:var(--primaryColor,#5d9cec)}',
+      '.av-cb{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border:1px solid var(--inputBorderColor,#777);',
+      '  border-radius:3px;background:var(--inputBackgroundColor,#333);color:#fff;cursor:pointer;vertical-align:middle}',
+      '.av-cb.av-on-cb{background:var(--primaryColor,#5d9cec);border-color:var(--primaryColor,#5d9cec)}',
+      '#av-table tr[data-id]{cursor:default}',
+      '#av-table tr.av-selected-row{background-color:var(--tableRowHoverBackgroundColor,rgba(255,255,255,.06))}',
+      '#av-actions{display:flex;flex-wrap:wrap;align-items:center;gap:10px 30px;flex:0 0 auto;padding:10px 20px;',
+      '  border-top:1px solid var(--borderColor,#555);background:var(--pageFooterBackground,#262626);color:var(--textColor,#ccc)}',
+      '#av-actions[hidden]{display:none}',
+      '.av-a-group{display:flex;flex-wrap:wrap;align-items:center;gap:8px}',
+      '.av-a-count{font-weight:bold;margin-right:6px}',
+      '.av-a-msg{color:var(--helpTextColor,#909293);font-size:13px}',
+      '.av-abtn{padding:6px 16px;font-size:14px;cursor:pointer}',
+      '.av-abtn[disabled]{opacity:.5;cursor:default}',
+      '.av-modal-bg{position:fixed;inset:0;z-index:10001;display:flex;align-items:center;justify-content:center;padding:16px;',
+      '  background:var(--modalBackdropBackgroundColor,rgba(0,0,0,.6))}',
+      '.av-modal{width:520px;max-width:100%;max-height:90vh;overflow:auto;border-radius:6px;background:var(--modalBackgroundColor,#2a2a2a);',
+      '  color:var(--textColor,#ccc);box-shadow:0 5px 20px rgba(0,0,0,.6)}',
+      '.av-modal-head{padding:15px 20px;font-size:18px;border-bottom:1px solid var(--borderColor,#555)}',
+      '.av-modal-body{padding:15px 20px}.av-modal-body ul{margin:6px 0 14px;padding-left:20px}',
+      '.av-modal-body label{display:flex;align-items:center;gap:8px;margin:6px 0;cursor:pointer}',
+      '.av-del-warn{color:var(--dangerColor,#f05050);font-weight:bold}',
+      '.av-modal-foot{display:flex;justify-content:flex-end;gap:10px;padding:15px 20px;border-top:1px solid var(--borderColor,#555)}',
+      '#av-table{width:100%;border-collapse:collapse;color:var(--textColor,#ccc);font-size:14px}',
+      '#av-table th{padding:8px;text-align:left;font-weight:bold;white-space:nowrap;cursor:pointer;user-select:none}',
+      '#av-table th.av-nosort{cursor:default}',
+      '#av-table th .av-arrow{margin-left:6px;font-size:10px}',
+      '#av-table td{padding:8px;border-top:1px solid var(--borderColor,#555);line-height:1.52857143;white-space:nowrap}',
+      '#av-table tbody tr{transition:background-color 500ms}',
+      '#av-table tbody tr:hover{background-color:var(--tableRowHoverBackgroundColor,rgba(255,255,255,.05))}',
+      '#av-table .av-c-title{max-width:420px;overflow:hidden;text-overflow:ellipsis}',
+      '#av-table .av-c-artist{max-width:260px;overflow:hidden;text-overflow:ellipsis}',
+      '#av-table .av-c-release{max-width:300px;overflow:hidden;text-overflow:ellipsis}',
+      '.av-rel-select{width:100%;max-width:300px;height:28px;padding:0 6px;border:1px solid var(--inputBorderColor,#555);border-radius:4px;',
+      '  background:var(--inputBackgroundColor,#333);color:var(--textColor,#ccc);font-size:13px;cursor:pointer;text-overflow:ellipsis}',
+      '.av-rel-select:disabled{opacity:.5;cursor:progress}',
+      '.av-hide-cell{display:none !important}',
+      'td.av-artist-rel{max-width:360px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+      'td.av-artist-rel .av-rel-select{width:auto;max-width:280px}',
+      'th.av-artist-relh{white-space:nowrap}',
+      '.av-rel-select.av-rel-bad,td.av-rel-bad{color:var(--dangerColor,#f05050)}',
+      '.av-rel-select option{color:var(--textColor,#ccc);background:var(--inputBackgroundColor,#333)}',
+      '.av-rel-select option.av-opt-bad,.av-rel-select optgroup.av-opt-bad{color:var(--dangerColor,#f05050)}',
+      '.av-rel-select option.av-opt-pick{color:var(--successColor,#27c24c);font-weight:600}',
+      '.av-rel-select option.av-opt-fallback{color:#e6c200;font-weight:600}',
+      '.av-rel-select.av-rel-fallback,td.av-rel-fallback{color:#e6c200}',
+      '.av-rel-select optgroup{color:var(--helpTextColor,#909293);font-style:normal}',
+      'select.av-edit-rel option.av-opt-bad{color:var(--dangerColor,#f05050)}',
+      'select.av-edit-rel option.av-opt-pick{color:var(--successColor,#27c24c);font-weight:600}',
+      'select.av-edit-rel option.av-opt-fallback{color:#e6c200;font-weight:600}',
+      'select.av-edit-rel.av-rel-bad{color:var(--dangerColor,#f05050)}',
+      'select.av-edit-rel.av-rel-warn{color:var(--warningColor,#ffa500)}',
+      'select.av-edit-rel.av-rel-pick{color:var(--successColor,#27c24c)}',
+      'select.av-edit-rel.av-rel-fallback{color:#e6c200}',
+      'select.av-edit-rel option:not([class]){color:var(--textColor,#ccc)}',
+      '.av-relnote{margin-top:6px;font-size:13px;line-height:1.45;white-space:pre-line}',
+      '.av-relnote.av-rel-bad{color:var(--dangerColor,#f05050)}',
+      '.av-relnote.av-rel-warn{color:var(--warningColor,#ffa500)}',
+      '.av-relnote.av-rel-pick{color:var(--successColor,#27c24c)}',
+      '.av-relnote.av-rel-fallback{color:#e6c200}',
+      '.av-relnote button{margin-left:8px;padding:1px 8px;border:1px solid currentColor;border-radius:3px;background:transparent;color:inherit;font-size:12px;cursor:pointer}',
+      '#av-table .av-rel-title{font-size:12px;color:var(--helpTextColor,#909293);overflow:hidden;text-overflow:ellipsis}',
+      '#av-table a{color:inherit;text-decoration:none}',
+      '#av-table a:hover{color:var(--linkHoverColor,#5d9cec);text-decoration:underline}',
+      '#av-table .av-c-num{text-align:right}',
+      '#av-table .av-c-album{max-width:300px;overflow:hidden;text-overflow:ellipsis}',
+      '#av-table.av-tracks td{padding:5px 8px}',
+      '#av-table tr.av-t-missing .av-c-title{color:var(--helpTextColor,#909293)}',
+      '.av-t-ok{color:var(--successColor,#27c24c);display:inline-flex}',
+      '.av-t-miss{color:var(--dangerColor,#f05050);font-size:10px}',
+      '#av-table tr.av-t-missing .av-t-miss[title*="not monitored"]{color:var(--warningColor,#ffa500)}',
+      '.av-more{padding:16px}',
+      '.av-mon{display:inline-flex;cursor:pointer;color:var(--textColor,#ccc);opacity:.9}',
+      '.av-mon:hover{opacity:1;color:var(--linkHoverColor,#5d9cec)}',
+      '.av-mon.av-busy{opacity:.4;pointer-events:none}',
+      // Like Lidarr's ProgressBar: the text in the back colour, and again in the front colour
+      // inside the fill (clipped to it), so it reads on light and dark themes.
+      '.av-tpb{position:relative;width:150px;height:18px;border-radius:4px;overflow:hidden;background:var(--progressBarBackgroundColor,#5b5b5b);',
+      '  box-shadow:inset 0 1px 2px rgba(0,0,0,.1)}',
+      '.av-tpb > div{position:absolute;top:0;bottom:0;left:0;overflow:hidden}',
+      '.av-tpb span{position:absolute;top:0;bottom:0;left:0;width:150px;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:bold;',
+      '  color:var(--progressBarBackTextColor,#fff)}',
+      '.av-tpb > div > span{color:var(--progressBarFrontTextColor,#fff)}',
+      '#av-grid{display:grid;gap:20px;justify-content:start}',
+      '.av-card{position:relative;background:var(--cardBackgroundColor,#333);border-radius:4px;overflow:hidden;box-shadow:0 0 10px var(--cardShadowColor,rgba(0,0,0,.4));',
+      '  font-size:13px;color:var(--textColor,#ccc)}',
+      '.av-cover{position:relative;display:block;aspect-ratio:1/1;background:var(--cardAlternateBackgroundColor,#2a2a2a);overflow:hidden}',
+      '.av-cover img{width:100%;height:100%;object-fit:cover;display:block}',
+      '.av-cover .av-ph{position:absolute;inset:0;display:none;align-items:center;justify-content:center;padding:10px;text-align:center;',
+      '  font-size:16px;color:var(--textColor,#eee)}',
+      '.av-cover.av-noimg img{display:none}.av-cover.av-noimg .av-ph{display:flex}',
+      '.av-cover .av-unmon{position:absolute;top:6px;left:6px;padding:1px 6px;border-radius:3px;font-size:11px;',
+      '  background:rgba(0,0,0,.65);color:#fff}',
+      '.av-cover .av-wrongrel{position:absolute;top:6px;right:6px;padding:1px 6px;border-radius:3px;font-size:11px;',
+      '  background:var(--warningColor,#ffa500);color:#000;font-weight:600}',
+      '.av-relwarn{display:inline-block;margin-right:6px;color:var(--warningColor,#ffa500);cursor:help;font-size:14px}',
+      '.av-c-release .av-relwarn + .av-rel-select{width:calc(100% - 22px)}',
+      '.av-rel-wrap{display:flex;align-items:center;gap:6px}',
+      '.av-rel-wrap .av-relwarn{margin-right:0}',
+      '.av-rel-wrap .av-rel-select{flex:1 1 auto;min-width:0;width:auto}',
+      // Two-column grid: every group spans both columns except a paired setting (left) and its
+      // Score (right, same row). The score's own label/help text are replaced by a "Score" caption.
+      '[data-av-rr-form]{display:grid !important;grid-template-columns:minmax(0,1fr) auto;column-gap:16px}',
+      '[data-av-rr-form] > *{grid-column:1 / -1;min-width:0}',
+      '[data-av-rr-form] > [data-av-rr="main"]{grid-column:1}',
+      '[data-av-rr-form] > [data-av-rr="score"]{grid-column:2;display:flex !important;align-items:center;align-self:start;gap:8px;margin-bottom:20px}',
+      '[data-av-rr="score"]::before{content:"Score";font-weight:bold;white-space:nowrap}',
+      '[data-av-rr="score"] > label,[data-av-rr="score"] [class*="FormInputHelpText"]{display:none !important}',
+      '[data-av-rr="score"] > *{flex:0 0 auto !important;width:auto !important;margin:0 !important}',
+      '[data-av-rr="score"] input{width:80px !important;min-width:0 !important}',
+      '@media (max-width:550px){[data-av-rr-form] > [data-av-rr="main"],[data-av-rr-form] > [data-av-rr="score"]{grid-column:1 / -1}}',
+      '.av-rr-info{margin:0 0 20px;padding:10px 14px;border-left:3px solid var(--primaryColor,#5d9cec);border-radius:3px;',
+      '  background:rgba(127,127,127,.08);font-size:13px;line-height:1.5;color:var(--textColor,#ccc)}',
+      '.av-rr-info ol{margin:6px 0 0;padding-left:20px}',
+      '.av-rel-select.av-rel-pending{outline:1px dashed var(--themeBlue,#5d9cec);outline-offset:1px}',
+      '.av-rel-confirm{flex:0 0 auto;width:26px;height:26px;padding:0;border:1px solid var(--inputBorderColor,#555);border-radius:4px;',
+      '  background:var(--successColor,#27c24c);color:#fff;font-size:14px;line-height:24px;cursor:pointer}',
+      '.av-rel-confirm:disabled{background:transparent;color:var(--helpTextColor,#909293);opacity:.45;cursor:default}',
+      '#av-table tr.av-wrong-row td.av-c-release{color:var(--warningColor,#ffa500)}',
+      // notifications, release-rule markers in Lidarr's own pages, wrong-release dialog
+      '#av-toasts{position:fixed;right:20px;bottom:20px;z-index:10002;display:flex;flex-direction:column;gap:8px;max-width:440px}',
+      '.av-toast{padding:10px 14px;border-left:4px solid var(--primaryColor,#5d9cec);border-radius:4px;background:var(--modalBackgroundColor,#2a2a2a);',
+      '  color:var(--textColor,#ccc);box-shadow:0 2px 10px rgba(0,0,0,.5);font-size:14px;white-space:pre-line;cursor:pointer}',
+      '.av-toast-error{border-left-color:var(--dangerColor,#f05050)}',
+      '.av-toast-ok{border-left-color:var(--successColor,#27c24c)}',
+      '.av-toast-warn{border-left-color:var(--warningColor,#ffa500)}',
+      '.av-rel-confirm.av-rel-confirm-warn:not(:disabled){background:var(--warningColor,#ffa500);color:#000;font-weight:bold}',
+      // Same text size/weight as the labels Lidarr puts next to it (their text sits in inner spans).
+      '.av-hdr{display:inline-flex !important;align-items:center;gap:8px;font-size:17px;font-weight:300;cursor:help}',
+      '.av-hdr button{padding:0 8px;border:1px solid currentColor;border-radius:3px;background:transparent;color:inherit;font-size:12px;line-height:18px;cursor:pointer}',
+      '.av-ibadge{display:inline-block;margin-right:6px;padding:0 5px;border-radius:3px;background:var(--warningColor,#ffa500);color:#000;',
+      '  font-size:11px;font-weight:600;line-height:16px;cursor:help;vertical-align:middle}',
+      '.av-ibadge-over{position:absolute;left:4px;bottom:4px;z-index:3;margin:0}',
+      '.av-wmark{margin-right:6px;color:var(--warningColor,#ffa500);cursor:pointer}',
+      // download indicators (see dlChip)
+      '.av-dl{display:inline-flex;align-items:center;gap:4px;padding:0 6px;border-radius:3px;font-size:11px;font-weight:600;line-height:18px;',
+      '  white-space:nowrap;cursor:pointer;vertical-align:middle;color:#fff;background:var(--primaryColor,#5d9cec)}',
+      '.av-dl-i{display:inline-flex}',
+      '.av-dl-queued{background:#7a7a7a}',
+      '.av-dl-importing{background:var(--purple,#7a43b6)}',
+      '.av-dl-importFailed{background:var(--warningColor,#ffa500);color:#000}',
+      '.av-dl-failed{background:var(--dangerColor,#f05050)}',
+      '@keyframes av-spin{to{transform:rotate(360deg)}}',
+      '.av-arc{display:inline-block;flex:0 0 auto;animation:av-spin 1.1s linear infinite}',
+      '@media (prefers-reduced-motion:reduce){.av-arc{animation:none !important}}',
+      // in Lidarr's search buttons while the album downloads (see dlButton)
+      '[data-av-dlbtn] > svg:not(.av-arc){display:none !important}',
+      '[data-av-dlbtn] > .av-arc{width:1em;height:1em}',
+      '.av-arc-downloading{color:var(--primaryColor,#5d9cec) !important}',
+      '.av-arc-importing{color:var(--purple,#7a43b6) !important}',
+      '.av-dlbtn-label + *{display:none !important}',
+      // Interactive Search while the album is in the download queue (see queueLock)
+      '[data-av-isearch]{opacity:.4}',
+      '.av-dl-mini{padding:0 3px;line-height:15px}',
+      '.av-dlslot:empty{display:none}',
+      '.av-cover .av-dlslot{position:absolute;left:6px;bottom:6px;z-index:1}',
+      '.av-c-tracks{white-space:nowrap}.av-c-tracks .av-tpb{display:inline-block;vertical-align:middle}.av-c-tracks .av-dlslot{margin-left:8px}',
+      '.av-dlslot:not(:empty) + .av-t-miss{display:none}',
+      '.av-dl-ext{display:inline-block;margin-left:8px;vertical-align:middle}',
+      '.av-dl-ext.av-dl-ext-mini{margin-left:0}.av-dl-ext-mini + span{display:none !important}',
+      '.av-hdr.av-hdr-dl{cursor:pointer}',
+      '.av-hdr.av-hdr-dl[data-av-kind="info"]{background-color:var(--primaryColor,#5d9cec) !important;border-color:var(--primaryColor,#5d9cec) !important;color:#fff !important}',
+      '.av-ibadge.av-ibadge-dl{background:var(--primaryColor,#5d9cec);color:#fff;cursor:pointer}',
+      '.av-ibadge-over.av-ibadge-dl{left:auto;right:4px}',
+      '.av-ibadge.av-ibadge-dl.av-ibadge-dlbad{background:var(--warningColor,#ffa500);color:#000}',
+      '.av-dlg-pick{color:var(--successColor,#27c24c)}',
+      // Auto Release checkboxes (see autoToggle)
+      'input.av-auto{margin:0;cursor:pointer;vertical-align:middle}input.av-auto:disabled{cursor:wait;opacity:.5}',
+      '#av-table .av-c-auto{width:44px;text-align:center}',
+      '.av-auto-lbl{display:inline-flex;align-items:center;gap:5px;margin-top:3px;font-size:12px;color:var(--helpTextColor,#909293);cursor:pointer}',
+      'td.av-artist-auto,th.av-artist-autoh,td.av-wanted-auto,th.av-wanted-autoh{width:50px;text-align:center !important}',
+      '.av-auto-note{margin-top:6px;font-size:12px;line-height:1.5;color:var(--helpTextColor,#909293)}',
+      // artist Interactive Search: album picker
+      '.av-pick-list{list-style:none;margin:8px 0 0;padding:0;max-height:55vh;overflow:auto}',
+      '.av-pick-row{display:flex;align-items:center;gap:12px;padding:6px 2px;border-bottom:1px solid var(--borderColor,rgba(127,127,127,.2))}',
+      '.av-pick-main{flex:1 1 auto;min-width:0}.av-pick-main .av-dl{margin-left:6px}',
+      // Manual Import summary (left of the file filter) and the Unmapped Files rescan button
+      '.av-mi{flex:1 1 auto;min-width:0;margin-right:20px;font-size:13px;line-height:1.6}',
+      '.av-mi-row{padding-left:8px;border-left:3px solid var(--borderColor,#555)}',
+      '.av-mi-row.av-mi-ok{border-left-color:var(--successColor,#27c24c)}',
+      '.av-mi-row.av-mi-warn{border-left-color:var(--warningColor,#ffa500)}',
+      '.av-mi-row.av-mi-bad{border-left-color:var(--dangerColor,#f05050)}',
+      '.av-mi-count{margin-left:10px;font-weight:bold}',
+      '.av-mi-ok .av-mi-count{color:var(--successColor,#27c24c)}',
+      '.av-mi-warn .av-mi-count{color:var(--warningColor,#ffa500)}',
+      '.av-mi-bad .av-mi-count{color:var(--dangerColor,#f05050)}',
+      '.av-mi-pick{color:var(--successColor,#27c24c)}.av-mi-notpick{color:var(--warningColor,#ffa500);cursor:help}',
+      '.av-rescan.av-busy-btn svg{animation:av-spin 1s linear infinite}.av-rescan.av-busy-btn{pointer-events:none;opacity:.7}',
+      // Library entry while our Albums/Tracks view is shown (see ensureSidebarItem)
+      '[data-av-inactive]{border-left-color:transparent !important}',
+      '[data-av-inactive] > a{background-color:transparent !important;color:var(--sidebarColor) !important}',
+      '[data-av-inactive] > a:hover{color:var(--themeBlue) !important}',
+      '[data-av-inactive] > :not(a){display:none !important}',
+      '.av-modal-body li a{color:inherit;text-decoration:none}.av-modal-body li a:hover{color:var(--linkHoverColor,#5d9cec);text-decoration:underline}',
+      '.av-dlg-note{white-space:pre-line;color:var(--helpTextColor,#909293)}',
+      '.av-dlg-status{color:var(--helpTextColor,#909293)}.av-dlg-status.av-err{color:var(--dangerColor,#f05050)}',
+      '.av-pb{height:5px;background:var(--progressBarBackgroundColor,#444)}',
+      '.av-pb > div{height:100%}',
+      '.av-k-complete{background:var(--successColor,#27c24c)}',
+      '.av-k-missing{background:var(--dangerColor,#f05050)}',
+      '.av-k-unmonitored{background:var(--warningColor,#ffa500)}',
+      '.av-info{padding:5px 8px 8px;text-align:center}',
+      '.av-title{font-weight:bold;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+      '.av-artist{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--linkColor,#5d9cec);text-decoration:none}',
+      '.av-artist:hover{text-decoration:underline}',
+      '.av-meta{color:var(--helpTextColor,#909293);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+      '.av-message{padding:40px;text-align:center;color:var(--helpTextColor,#909293);font-size:16px}',
+      '.av-footer{display:flex;flex-wrap:wrap;gap:8px 40px;margin-top:30px;font-size:13px;color:var(--textColor,#ccc)}',
+      '.av-legend > div{display:flex;align-items:center;margin-bottom:4px}',
+      '.av-legend span{display:inline-block;width:30px;height:16px;margin-right:8px;border-radius:4px}',
+      '.av-stats{display:grid;grid-template-columns:auto auto;gap:2px 12px;align-content:start}',
+      '.av-stats span{text-align:right;font-weight:bold}',
+      '.av-menu{position:fixed;z-index:10000;min-width:180px;max-height:70vh;overflow-y:auto}',
+      // Lidarr's menu items stop at 250px; our labels can be longer.
+      '.av-menu .av-mitem{display:flex;justify-content:space-between;align-items:center;gap:16px;max-width:none;cursor:pointer}',
+      '.av-menu .av-check{width:14px;text-align:right}',
+      '.av-menu .av-msep{height:1px;margin:4px 0;background:var(--borderColor,#555)}',
+      '.av-menu .av-mhead{padding:6px 15px 2px;font-size:11px;text-transform:uppercase;color:var(--helpTextColor,#909293)}',
+      '@media (max-width:768px){#av-search{width:120px}#av-body{padding:10px}#av-grid{gap:10px}#av-root .av-label{display:none}}'
+    ].join('\n');
+    var el = document.createElement('style');
+    el.id = 'av-style';
+    el.textContent = css;
+    document.head.appendChild(el);
+  }
+
+  // ---------------------------------------------------------------- icons
+
+  // Our toolbar borrows its SVG icons from Lidarr's own (hidden) Library toolbar, so they match
+  // exactly. Found by icon name; by position as a fallback ([Update All, RSS Sync, Select Artists,
+  // Options] buttons, then [View, Sort, Filter] menu buttons).
+  var BORROW = { refresh: 'arrows-rotate', select: 'check', options: 'table-cells', view: 'eye', sort: 'sort', filter: 'filter' };
+
+  function borrowIcon(kind) {
+    var toolbar = q('PageToolbar-toolbar');
+    if (!toolbar) return '';
+    var buttons = qa('PageToolbarButton-toolbarButton', toolbar);
+    var menus = qa('ToolbarMenuButton-menuButton', toolbar);
+    var src = buttons.concat(menus).filter(function (b) { return iconOf(b) === BORROW[kind]; })[0] ||
+      { refresh: buttons[0], select: buttons[2], options: buttons[3], view: menus[0], sort: menus[1], filter: menus[2] }[kind];
+    var svg = src && src.querySelector('svg');
+    return svg ? svg.outerHTML : '';
+  }
+
+  var CHECK = '<svg viewBox="0 0 16 16" width="12" height="12"><path d="M2 8.5l4 4 8-9" fill="none" stroke="currentColor" stroke-width="2.2"/></svg>';
+
+  // ---------------------------------------------------------------- page structure
+
+  function button(id, kind, label) {
+    return '<a id="' + id + '" class="av-btn ' + cls('PageToolbarButton-toolbarButton') + '" data-icon="' + kind + '" title="' + esc(label) + '">' +
+      '<span class="av-icon">' + borrowIcon(kind) + '</span>' +
+      '<div class="' + cls('PageToolbarButton-labelContainer') + '"><div class="av-label ' + cls('PageToolbarButton-label') + '">' + esc(label) + '</div></div></a>';
+  }
+
+  function buildRoot() {
+    var root = document.createElement('div');
+    root.id = 'av-root';
+    root.className = cls('PageContent-content');
+    root.innerHTML =
+      '<div class="av-toolbar ' + cls('PageToolbar-toolbar') + '">' +
+        '<div class="av-tb-section">' +
+          button('av-refresh', 'refresh', 'Refresh') +
+          '<div class="av-sep"></div>' +
+          button('av-select', 'select', 'Select Albums') +
+          '<input id="av-search" type="search" placeholder="Search albums or artists" autocomplete="off">' +
+        '</div>' +
+        '<div class="av-tb-section">' +
+          button('av-options', 'options', 'Options') +
+          '<div class="av-sep"></div>' +
+          button('av-view', 'view', 'View') +
+          button('av-sort', 'sort', 'Sort') +
+          button('av-filter', 'filter', 'Filter') +
+        '</div>' +
+      '</div>' +
+      '<div id="av-body"><div id="av-content"></div></div>' +
+      '<div id="av-actions" hidden></div>';
+
+    var search = root.querySelector('#av-search');
+    search.value = prefs.search;
+    // Debounced: every render rebuilds the whole grid/table, which is slow for big libraries.
+    var searchTimer = 0;
+    search.addEventListener('input', function () {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(function () {
+        prefs.search = search.value;
+        savePrefs();
+        renderContent();
+      }, 150);
+    });
+
+    root.querySelector('#av-refresh').addEventListener('click', function () {
+      if (prefs.view === 'tracks') loadTracks(true); else loadAlbums(true);
+    });
+    // Tracks table renders in pages; load the next page when scrolled near the bottom.
+    root.querySelector('#av-body').addEventListener('scroll', function (e) {
+      if (prefs.view !== 'tracks' || !data.tracks) return;
+      var b = e.currentTarget;
+      if (b.scrollTop + b.clientHeight > b.scrollHeight - 600 && trackLimit < lastTrackCount) {
+        trackLimit += TRACK_PAGE;
+        renderContent(true);
+      }
+    });
+    root.querySelector('#av-select').addEventListener('click', function () { setSelectMode(!select.on); });
+    root.querySelector('#av-actions').addEventListener('click', onActionClick);
+    root.querySelector('#av-view').addEventListener('click', function (e) { toggleMenu(e.currentTarget, viewMenu); });
+    root.querySelector('#av-sort').addEventListener('click', function (e) { toggleMenu(e.currentTarget, sortMenu); });
+    root.querySelector('#av-filter').addEventListener('click', function (e) { toggleMenu(e.currentTarget, filterMenu); });
+    root.querySelector('#av-options').addEventListener('click', function (e) { toggleMenu(e.currentTarget, optionsMenu); });
+
+    // In-app navigation for album/artist links; let modified clicks open new tabs normally.
+    root.addEventListener('click', function (e) {
+      if (!e.target.closest) return;
+      if (e.target.closest('[data-select-all]')) { e.preventDefault(); toggleSelectAllVisible(); return; }
+      var th = e.target.closest('th[data-sort]');
+      if (th) { pickSort(th.getAttribute('data-sort')); return; }
+      if (select.on) {
+        // In select mode a click on a card/row selects it instead of navigating.
+        var target = e.target.closest('[data-id]');
+        if (target && !e.target.closest('[data-monitor]') && !e.target.closest('.av-rel-select') && !e.target.closest('.av-rel-confirm') &&
+            !e.target.closest('.av-auto-lbl, [data-av-auto]')) {
+          e.preventDefault();
+          toggleSelected(Number(target.getAttribute('data-id')), e.shiftKey);
+          return;
+        }
+      }
+      var ok = e.target.closest('[data-release-confirm]');
+      if (ok) {
+        e.preventDefault();
+        var albumId = Number(ok.getAttribute('data-release-confirm'));
+        if (releasePending[albumId] !== undefined && !releaseBusy[albumId]) {
+          setRelease(albumId, releasePending[albumId], ok.parentNode.querySelector('.av-rel-select'));
+        }
+        return;
+      }
+      var mon = e.target.closest('[data-monitor]');
+      if (mon) { e.preventDefault(); toggleMonitored(Number(mon.getAttribute('data-monitor')), mon); return; }
+      var a = e.target.closest('[data-nav]');
+      if (!a || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      e.preventDefault();
+      navigate(a.getAttribute('data-nav'));
+    });
+
+    root.addEventListener('change', function (e) {
+      var sel = e.target;
+      if (!sel || !sel.matches || !sel.matches('.av-rel-select')) return;
+      stageRelease(sel);
+    });
+
+    // Cover fallback: local resized cover -> remote cover -> title placeholder.
+    root.addEventListener('error', function (e) {
+      var img = e.target;
+      if (!img || img.tagName !== 'IMG') return;
+      var remote = img.getAttribute('data-remote');
+      if (remote) {
+        img.removeAttribute('data-remote');
+        img.src = remote;
+      } else {
+        img.parentNode.classList.add('av-noimg');
+      }
+    }, true);
+
+    return root;
+  }
+
+  function refreshIcons(root) {
+    root.querySelectorAll('[data-icon]').forEach(function (b) {
+      var holder = b.querySelector('.av-icon');
+      if (holder && !holder.firstChild) holder.innerHTML = borrowIcon(b.getAttribute('data-icon'));
+    });
+  }
+
+  // ---------------------------------------------------------------- rendering
+
+  function render() {
+    var root = document.getElementById('av-root');
+    if (!root) return;
+    var tracks = prefs.view === 'tracks';
+    root.querySelector('#av-refresh').classList.toggle('av-disabled', tracks ? data.tracksLoading : data.loading);
+    root.querySelector('#av-select').hidden = tracks;
+    root.querySelector('#av-search').placeholder = tracks ? 'Search tracks, albums or artists' : 'Search albums or artists';
+    renderContent();
+  }
+
+  // keepLimit: true only when paging further down the tracks table.
+  function renderContent(keepLimit) {
+    var host = document.getElementById('av-content');
+    if (!host) return;
+    if (keepLimit !== true) trackLimit = TRACK_PAGE;
+
+    if (prefs.view === 'tracks') {
+      renderActions();
+      host.innerHTML = renderTracksView();
+      return;
+    }
+
+    if (data.error && !data.albums) {
+      host.innerHTML = '<div class="av-message">Unable to load albums: ' + esc(data.error) + '</div>';
+      return;
+    }
+    if (!data.albums) {
+      host.innerHTML = '<div class="av-message">Loading albums…</div>';
+      return;
+    }
+
+    var list = visibleAlbums();
+    lastVisible = list;
+    pruneSelection(list);
+    var w = SIZES[prefs.size];
+    var html = [];
+
+    if (!list.length) {
+      html.push('<div class="av-message">' + (data.albums.length ? 'No albums match the current filter.' : 'No albums yet.') + '</div>');
+    } else if (prefs.layout === 'table') {
+      html.push(renderTable(list));
+    } else {
+      html.push('<div id="av-grid" style="grid-template-columns:repeat(auto-fill,' + w + 'px)">');
+      list.forEach(function (a) {
+        var st = stats(a);
+        var kind = statusKind(a, st);
+        var cover = coverUrl(a);
+        var t = releaseTime(a);
+        var meta = [t !== null ? new Date(t).getUTCFullYear() : '', a.albumType].filter(Boolean).join(' · ');
+        var artist = a.artist || {};
+        var src = cover.local || cover.remote;
+        html.push(
+          '<div class="av-card' + (select.on ? ' av-selecting' : '') + (select.ids[a.id] ? ' av-selected' : '') + '" data-id="' + a.id + '">' +
+            (select.on ? '<span class="av-sel">' + (select.ids[a.id] ? CHECK : '') + '</span>' : '') +
+            '<a class="av-cover' + (src ? '' : ' av-noimg') + '" href="' + esc(urlBase + '/album/' + a.foreignAlbumId) + '"' +
+              ' data-nav="/album/' + esc(a.foreignAlbumId) + '" title="' + esc(a.title) + '">' +
+              (src
+                ? '<img loading="lazy" alt="" src="' + esc(src) + '"' +
+                  (cover.local && cover.remote ? ' data-remote="' + esc(cover.remote) + '"' : '') + '>'
+                : '') +
+              '<div class="av-ph">' + esc(a.title) + '</div>' +
+              (a.monitored ? '' : '<span class="av-unmon">Unmonitored</span>') +
+              (wrongRelease(a) ? '<span class="av-wrongrel" title="' + esc(mismatchText(a)) + '">⚠ Wrong release</span>' : '') +
+              dlSlot(a.id) +
+            '</a>' +
+            '<div class="av-pb" title="' + st.have + ' / ' + st.total + ' tracks"><div class="av-k-' + kind + '" style="width:' +
+              (isComplete(st) ? 100 : st.pct) + '%"></div></div>' +
+            '<div class="av-info">' +
+              '<div class="av-title" title="' + esc(a.title) + '">' + esc(a.title) + '</div>' +
+              (artist.foreignArtistId
+                ? '<a class="av-artist" href="' + esc(urlBase + '/artist/' + artist.foreignArtistId) + '" data-nav="/artist/' +
+                  esc(artist.foreignArtistId) + '" title="' + esc(artistName(a)) + '">' + esc(artistName(a)) + '</a>'
+                : '<div class="av-meta">' + esc(artistName(a)) + '</div>') +
+              '<div class="av-meta">' + esc(meta) + '</div>' +
+              (data.rulesActive ? '<label class="av-auto-lbl" title="' + esc(AUTO_TIP) + '">' + autoToggle(a, true) + ' Auto release</label>' : '') +
+            '</div>' +
+          '</div>'
+        );
+      });
+      html.push('</div>');
+    }
+
+    html.push(renderFooter(list));
+    renderActions();
+    host.innerHTML = html.join('');
+  }
+
+  var BOOKMARK_ON = '<svg viewBox="0 0 384 512" width="12" height="14"><path fill="currentColor" d="M0 48C0 21.5 21.5 0 48 0h288c26.5 0 48 21.5 48 48v464L192 400 0 512z"/></svg>';
+  var BOOKMARK_OFF = '<svg viewBox="0 0 384 512" width="12" height="14"><path fill="none" stroke="currentColor" stroke-width="40" d="M40 48c0-4 4-8 8-8h288c4 0 8 4 8 8v392L192 352 40 440z"/></svg>';
+
+  // Auto Release checkbox (Lidarr's Automatically Switch Release; see managed()).
+  var autoBusy = {};
+
+  function autoToggle(a, bare) {
+    return '<input type="checkbox" class="av-auto" data-av-auto="' + a.id + '"' + (managed(a) ? ' checked' : '') +
+      (autoBusy[a.id] ? ' disabled' : '') + (bare ? '' : ' title="' + esc(AUTO_TIP) + '"') + '>';
+  }
+
+  // Turns Auto Release on/off for albums (plugin endpoint; turning it on applies the rules right away).
+  function setManaged(ids, on) {
+    ids.forEach(function (id) { autoBusy[id] = true; });
+    paintAutoToggles();
+    var albums = ids.map(byId).filter(Boolean);
+    var name = albums.length === 1 ? '"' + albums[0].title + '"' : plural(ids.length, 'album');
+    return pluginApi('set-managed', { albumIds: ids, managed: on })
+      .then(okOrThrow)
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        albums.forEach(function (a) { a.anyReleaseOk = on; });
+        var text;
+        if (!on) {
+          text = 'Auto Release off for ' + name + ': ' + (albums.length === 1 ? 'its release stays fixed.' : 'their releases stay fixed.');
+        } else {
+          text = 'Auto Release on for ' + name + ': the release rules manage ' + (albums.length === 1 ? 'it' : 'them') + '.';
+          if (res.switched) text += ' Switched ' + (albums.length === 1 ? 'it' : res.switched) + ' to the rules pick.';
+          if (res.keptTitles && res.keptTitles.length) {
+            text += ' ' + (albums.length === 1 ? 'It keeps its' : res.keptTitles.length + ' keep their') +
+              ' current release: the files can\'t move to the rules pick (other track count or songs).';
+          }
+        }
+        toast(text, res.keptTitles && res.keptTitles.length ? 'warn' : 'ok');
+        return res;
+      })
+      .catch(function (e) {
+        toast('Could not change Auto Release for ' + name + ': ' + (e.message || e), 'error');
+        throw e;
+      })
+      .finally(function () {
+        ids.forEach(function (id) { delete autoBusy[id]; });
+        loadAlbums(true).then(schedule);
+      });
+  }
+
+  // Checkbox states after a change (our views re-render; Lidarr's pages are redone by the decorators).
+  function paintAutoToggles() {
+    Array.prototype.forEach.call(document.querySelectorAll('input[data-av-auto]'), function (box) {
+      var a = byId(Number(box.getAttribute('data-av-auto')));
+      if (!a) return;
+      box.checked = managed(a);
+      box.disabled = !!autoBusy[a.id];
+    });
+  }
+
+  document.addEventListener('change', function (e) {
+    var box = e.target;
+    if (!box || !box.matches || !box.matches('input[data-av-auto]')) return;
+    var id = Number(box.getAttribute('data-av-auto'));
+    if (!byId(id)) return;
+    setManaged([id], box.checked).catch(function () { paintAutoToggles(); });
+  });
+
+  // "Let the rules manage it" (album page header of a fixed release).
+  document.addEventListener('click', function (e) {
+    var t = e.target && e.target.closest && e.target.closest('[data-av-manage]');
+    if (!t) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setManaged([Number(t.getAttribute('data-av-manage'))], true).catch(function () {});
+  });
+
+  function monitorToggle(a) {
+    return '<span class="av-mon" data-monitor="' + a.id + '" title="' + (a.monitored ? 'Monitored — click to unmonitor' : 'Unmonitored — click to monitor') + '">' +
+      (a.monitored ? BOOKMARK_ON : BOOKMARK_OFF) + '</span>';
+  }
+
+  // Dropdown label for one release: "[title — ]format · tracks · country (disambiguation) — label".
+  function releaseOption(a, r) {
+    var t = releaseText(r) || r.title || ('Release ' + r.id);
+    if (r.title && fold(r.title) !== fold(a.title)) t = r.title + ' — ' + t;
+    if (r.disambiguation) t += ' (' + r.disambiguation + ')';
+    if (r.label && r.label.length) t += ' — ' + r.label[0];
+    return t;
+  }
+
+  // confirm: our album list stages the pick (releasePending) until the ✓ button is pressed;
+  // the artist page applies it right away.
+  function releaseCell(a, confirm) {
+    var r = selectedRelease(a);
+    var pendingId = confirm ? releasePending[a.id] : undefined;
+    var rs = a.releases || [];
+    var v = data.verdicts[a.id]; // rule verdicts, when release rules apply to this artist
+    var failing = {};
+    if (v) (v.failingReleaseIds || []).forEach(function (id) { failing[id] = true; });
+    var fallback = !!(v && r && failing[r.id] && r.id === v.preferredReleaseId); // nothing passes the filters; fallback pick
+    var curBad = !!wrongRelease(a);
+
+    var warnText = mismatchText(a);
+    var fallbackNote = fallback && !warnText ? fallbackWhy(a) + ' This is their pick.\n\n' : '';
+    var warn = warnText ? '<span class="av-relwarn" title="' + esc(warnText) + '">⚠</span>' : '';
+    var tip = esc(warnText || fallbackNote + releaseTooltip(a, r));
+
+    if (rs.length > 1) {
+      var busy = releaseBusy[a.id];
+      var option = function (x) {
+        var star = v && x.id === v.preferredReleaseId;
+        var mine = !managed(a) && x === r && !star;
+        var bad = failing[x.id];
+        var label = (star ? '★ ' : '') + (mine ? '📌 ' : '') + (bad ? '✗ ' : '') + releaseOption(a, x) +
+          (star ? (bad ? '  (fallback pick)' : '  (rules pick)') : mine ? '  (fixed, Auto Release off)' : '');
+        var sel = pendingId !== undefined ? x.id === pendingId : x === r;
+        return '<option value="' + x.id + '"' + (sel ? ' selected' : '') + (star && bad ? ' class="av-opt-fallback"' : star ? ' class="av-opt-pick"' : bad ? ' class="av-opt-bad"' : '') +
+          '>' + esc(label) + '</option>';
+      };
+      var opts = r ? '' : '<option value="" selected disabled>— choose a release —</option>';
+      if (v) {
+        var good = rs.filter(function (x) { return !failing[x.id]; });
+        var bad = rs.filter(function (x) { return failing[x.id]; });
+        if (good.length) opts += '<optgroup label="Matches release rules">' + good.map(option).join('') + '</optgroup>';
+        if (bad.length) opts += '<optgroup label="Does not match release rules" class="av-opt-bad">' + bad.map(option).join('') + '</optgroup>';
+      } else {
+        opts += rs.map(option).join('');
+      }
+      var selectHtml = '<select class="av-rel-select' + (curBad ? ' av-rel-bad' : fallback ? ' av-rel-fallback' : '') +
+        (pendingId !== undefined ? ' av-rel-pending' : '') +
+        '" data-release-album="' + a.id + '"' + (busy ? ' disabled' : '') + '>' + opts + '</select>';
+      if (!confirm) return '<td class="av-c-release" title="' + tip + '">' + warn + selectHtml + '</td>';
+      return '<td class="av-c-release" title="' + tip + '"><span class="av-rel-wrap">' + warn + selectHtml +
+        confirmButton(a.id) + '</span></td>';
+    }
+    var dis = r && r.disambiguation ? ' <span class="av-meta">(' + esc(r.disambiguation) + ')</span>' : '';
+    var title = r && r.title && fold(r.title) !== fold(a.title) ? '<div class="av-rel-title">' + esc(r.title) + '</div>' : '';
+    return '<td class="av-c-release' + (curBad ? ' av-rel-bad' : fallback ? ' av-rel-fallback' : '') + '" title="' + tip + '">' + warn +
+      (r ? title + esc(releaseText(r)) + dis : '<span class="av-meta">—</span>') + '</td>';
+  }
+
+  var releasePending = {}; // albumId -> releaseId picked in our album list, not yet confirmed
+
+  function confirmButton(albumId) {
+    var on = releasePending[albumId] !== undefined && !releaseBusy[albumId];
+    var a = byId(albumId);
+    var cur = a && selectedRelease(a);
+    var next = on && a && relById(a, releasePending[albumId]);
+    var undone = !!(next && cur && !filesFit(a, cur, next));
+    var title = !on ? 'Choose a release, then click to apply it'
+      : undone ? 'This release ' + misfitText(cur, next) + ', so the files can\'t move to it. Click to remove them and switch.'
+        : 'Apply the selected release';
+    return '<button type="button" class="av-rel-confirm' + (undone ? ' av-rel-confirm-warn' : '') + '" data-release-confirm="' + albumId + '"' +
+      (on ? '' : ' disabled') + ' title="' + esc(title) + '">' + (undone ? '!' : '✓') + '</button>';
+  }
+
+  // The album is in the download queue: that download was grabbed for the current release. done(ok).
+  // Not asked for downloads that failed (setRelease): switching doesn't affect them.
+  function confirmQueued(album, st, cur, next, done) {
+    var d = st.main;
+    var fixes = next && !(data.verdicts[album.id] && data.verdicts[album.id].preferredReleaseId === next.id);
+    var nextName = esc(next ? releaseOption(album, next) : 'the new release');
+    var grabbed = 'The download was grabbed for the current release' + (cur ? ' (' + esc(releaseOption(album, cur)) + ')' : '') + '. ';
+    var head, body;
+    if (d.kind === 'importFailed') {
+      head = 'has a download that failed to import';
+      body = '<p>' + grabbed + 'Lidarr couldn\'t import it; it waits in Activity → Queue.</p><p>' +
+        (fixes
+          ? 'After switching to ' + nextName + ', the release is fixed (Auto Release off). Import the download by hand (Manual Import) if it fits, or remove it.'
+          : 'After switching, you can still import it by hand (Manual Import) or remove it.') + '</p>';
+    } else {
+      head = d.kind === 'importing' ? 'is being imported' : d.kind === 'queued' ? 'is waiting in the download queue' : 'is being downloaded';
+      body = '<p>' + grabbed +
+        (fixes
+          ? 'After switching to ' + nextName + ', the release is fixed (Auto Release off), ' +
+            'so Lidarr won\'t import a download of another release: it stays in the queue as "Import failed".'
+          : 'After switching, Lidarr may import it as the release it really is and switch the album back.') +
+        '</p><p>Or wait for the download to finish, or remove it in Activity → Queue first.</p>';
+    }
+    openDialog({
+      title: '"' + album.title + '" ' + head,
+      body: '<p>' + esc(dlText(d)) + ': ' + esc(d.item.title || '') + '</p>' + body,
+      foot: actionButton('cancel', 'Cancel', 'default') +
+        actionButton('ok', d.kind === 'importFailed' ? 'Switch' : 'Switch Anyway', 'primary'),
+      onCancel: function () { done(false); },
+      onAction: function (act, dlg) { dlg.close(); done(true); }
+    });
+  }
+
+  // Switching to a release the downloaded files don't fit: the files have to go first. done(choice):
+  // null (cancel), 'confirm' or 'search'.
+  function confirmRemoveFiles(album, cur, next, done) {
+    var n = stats(album).have;
+    var where = data.recycleBin
+      ? 'They go to Lidarr\'s recycle bin (' + data.recycleBin + ').'
+      : 'Lidarr has no recycle bin, so they are deleted permanently.';
+    openDialog({
+      title: 'Switch release of "' + album.title + '"?',
+      body: '<p>The ' + esc(plural(n, 'downloaded file')) + ' belong to <b>' + esc(releaseOption(album, cur)) + '</b> (' + cur.trackCount + ' tracks). ' +
+          '<span class="av-dlg-pick">' + esc(releaseOption(album, next)) + '</span> has ' + next.trackCount + ' tracks, ' +
+          'so the files can\'t move to it.</p>' +
+        '<p>Switching removes the files; the album then waits for a download of the new release. ' +
+          '<span class="' + (data.recycleBin ? '' : 'av-del-warn') + '">' + esc(where) + '</span></p>',
+      foot: actionButton('cancel', 'Cancel', 'default') +
+        actionButton('confirm', 'Confirm', data.recycleBin ? 'default' : 'danger') +
+        actionButton('search', 'Confirm & Search', data.recycleBin ? 'primary' : 'danger'),
+      onCancel: function () { done(null); },
+      onAction: function (act, dlg) { dlg.close(); done(act); }
+    });
+  }
+
+  // "Lidarr switched X back": the text for a release change Lidarr undid.
+  function revertText(album, want, cur) {
+    return 'Lidarr switched "' + album.title + '" back to ' + (cur ? releaseOption(album, cur) : 'another release') + '. ' +
+      'Its files match that release' + (cur && want ? ' (' + cur.trackCount + ' tracks, not ' + want.trackCount + ')' : '') +
+      ', and Lidarr keeps an album on the release its files match.';
+  }
+
+  // What a release change actually did, as { kind, text, fresh }. res: the set-release response.
+  // When Lidarr had to rescan the files ("rescan"), it may switch back to the release they match,
+  // so that case is checked twice (the rescan runs as a separate command).
+  function releaseOutcome(albumId, releaseId, res) {
+    var mode = (res && res.mode) || '';
+    function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+    function load() { return api('GET', '/album/' + albumId).then(function (r) { return r.json(); }); }
+    return wait(mode === 'rescan' ? 4000 : 1500).then(load)
+      .then(function (fresh) {
+        var cur = selectedRelease(fresh);
+        return mode === 'rescan' && cur && cur.id === releaseId ? wait(6000).then(load) : fresh;
+      })
+      .then(function (fresh) {
+        var cur = selectedRelease(fresh);
+        var want = relById(fresh, releaseId);
+        var name = '"' + fresh.title + '"';
+        var rel = want ? releaseOption(fresh, want) : 'the new release';
+        var st = stats(fresh);
+        if (!cur || cur.id !== releaseId) return { kind: 'warn', fresh: fresh, text: revertText(fresh, want, cur) };
+        if (mode === 'unchanged') return { kind: 'ok', fresh: fresh, text: name + ' already uses ' + rel + '.' };
+        if (mode === 'filesRemoved') {
+          return { kind: 'ok', fresh: fresh, text: 'Switched ' + name + ' to ' + rel + '. Removed its ' + plural(res.removed, 'downloaded file') +
+            (data.recycleBin ? ' (moved to the recycle bin)' : ' (deleted)') + '. ' +
+            (res.searched ? 'Search started for the new release.' : 'Search for the album to download this release.') };
+        }
+        if (mode === 'remapped') {
+          var lost = res.unmapped || [];
+          if (!lost.length) {
+            return { kind: 'ok', fresh: fresh, text: 'Switched ' + name + ' to ' + rel + '. Its ' + plural(res.files, 'downloaded file') + ' moved to the tracks with the same songs.' };
+          }
+          return { kind: 'warn', fresh: fresh, text: 'Switched ' + name + ' to ' + rel + '. ' + st.have + ' of its files moved to the tracks with the same songs. ' +
+            'It doesn\'t have ' + lost.slice(0, 3).map(function (t) { return '"' + t + '"'; }).join(', ') + (lost.length > 3 ? ' and ' + (lost.length - 3) + ' more' : '') +
+            ', so ' + (lost.length === 1 ? 'that file is' : 'those files are') + ' now under Unmapped Files (Library → Unmapped Files), still on disk.' };
+        }
+        if (mode === 'rescan') {
+          return { kind: st.have ? 'ok' : 'warn', fresh: fresh, text: 'Switched ' + name + ' to ' + rel + '. ' +
+            (res.tracklistDiffers ? 'It has none of its files\' songs, so they couldn\'t move along. ' : '') +
+            'Lidarr rescanned its files: ' +
+            st.have + ' of ' + st.total + ' tracks have files now' + (st.have < st.total ? ' (search to fill the rest)' : '') + '.' };
+        }
+        return { kind: 'ok', fresh: fresh, text: 'Switched ' + name + ' to ' + rel + '.' };
+      });
+  }
+
+  function stageRelease(sel) {
+    var albumId = Number(sel.getAttribute('data-release-album'));
+    var album = byId(albumId);
+    var cur = album && selectedRelease(album);
+    var id = Number(sel.value);
+    if (cur && cur.id === id) delete releasePending[albumId];
+    else releasePending[albumId] = id;
+    sel.classList.toggle('av-rel-pending', releasePending[albumId] !== undefined);
+    var btn = sel.parentNode.querySelector('.av-rel-confirm');
+    if (btn) btn.outerHTML = confirmButton(albumId);
+  }
+
+  // Release changes go to the plugin's own endpoint with fetch keepalive, so the request completes
+  // even when the page is left or reloaded right after. Until the server confirms, the change is
+  // also kept in localStorage and resent on the next page load (the endpoint is idempotent).
+  var RELEASE_QUEUE = 'albummanager.pendingReleases';
+
+  function releaseQueue(update) {
+    var q = {};
+    try { q = JSON.parse(localStorage.getItem(RELEASE_QUEUE) || '{}') || {}; } catch (e) {}
+    if (update) {
+      update(q);
+      try {
+        if (Object.keys(q).length) localStorage.setItem(RELEASE_QUEUE, JSON.stringify(q));
+        else localStorage.removeItem(RELEASE_QUEUE);
+      } catch (e) {}
+    }
+    return q;
+  }
+
+  // Resolves with the set-release response. extra: { removeFiles, search } for a confirmed switch to
+  // a release the files don't fit. Those are never resent after a reload (they delete files), only
+  // plain switches are.
+  function postRelease(albumId, releaseId, extra) {
+    extra = extra || {};
+    var queued = !extra.removeFiles && !extra.search;
+    if (queued) releaseQueue(function (q) { q[albumId] = { releaseId: releaseId, at: Date.now() }; });
+    var body = { albumId: albumId, releaseId: releaseId, removeFiles: !!extra.removeFiles, search: !!extra.search };
+    return pluginApi('set-release', body, true)
+      .then(function (r) {
+        // Done, or permanently impossible (album/release gone): either way stop resending.
+        if (queued && (r.ok || r.status === 400 || r.status === 404)) {
+          releaseQueue(function (q) { if (q[albumId] && q[albumId].releaseId === releaseId) delete q[albumId]; });
+        }
+        return okOrThrow(r);
+      })
+      .then(function (r) { return r.json().catch(function () { return {}; }); });
+  }
+
+  // Resend release changes a previous page didn't see confirmed (at most a day old).
+  function flushReleaseQueue() {
+    var q = releaseQueue();
+    Object.keys(q).forEach(function (id) {
+      var e = q[id];
+      if (!e || Date.now() - e.at > 86400000) { releaseQueue(function (x) { delete x[id]; }); return; }
+      postRelease(Number(id), e.releaseId)
+        .then(function () { if (data.albums) loadAlbums(true).then(schedule); })
+        .catch(function (err) { if (window.console) console.warn('[AlbumManager] resending release change failed', err); });
+    });
+  }
+
+  var releaseBusy = {}; // albumId -> a release change is being sent
+
+  // Switch an album's selected release (ReleaseRulesService.SetRelease, like Lidarr's Edit Album).
+  // Asks first when the album has a download in the queue, or files that can't move to the new
+  // release; then reports what the server did (releaseOutcome). extra: { removeFiles, search, queueOk }.
+  function setRelease(albumId, releaseId, el, extra) {
+    var album = byId(albumId);
+    if (!album || !album.releases) return;
+    var prev = selectedRelease(album);
+    if (prev && prev.id === releaseId) { delete releasePending[albumId]; renderContent(true); schedule(); return; }
+    var next = relById(album, releaseId);
+    function undo() {
+      delete releasePending[albumId];
+      if (el && prev) el.value = String(prev.id);
+      renderContent(true);
+      schedule();
+    }
+    // A download in the queue was grabbed for the current release; say what switching means for it
+    // (not for failed downloads: switching doesn't change anything for those).
+    var queued = dlState(albumId);
+    if (queued && queued.main.kind !== 'failed' && !(extra && extra.queueOk)) {
+      confirmQueued(album, queued, prev, next, function (ok) {
+        if (!ok) { undo(); return; }
+        setRelease(albumId, releaseId, el, Object.assign({}, extra || {}, { queueOk: true }));
+      });
+      return;
+    }
+    // Files that don't fit the new release can't follow it: they have to go first, so ask.
+    if (!(extra && extra.removeFiles) && prev && next && !filesFit(album, prev, next)) {
+      confirmRemoveFiles(album, prev, next, function (choice) {
+        if (!choice) { undo(); return; }
+        setRelease(albumId, releaseId, el, { removeFiles: true, search: choice === 'search', queueOk: true });
+      });
+      return;
+    }
+    delete releasePending[albumId];
+    releaseBusy[albumId] = true;
+    if (el) el.disabled = true;
+    var wasManaged = managed(album);
+    var setRes = null;
+    postRelease(albumId, releaseId, extra)
+      .then(function (res) {
+        setRes = res;
+        album.releases.forEach(function (x) { x.monitored = x.id === releaseId; });
+        data.tracksLoadedAt = 0; // the album's tracklist changed
+        return releaseOutcome(albumId, releaseId, res);
+      })
+      .then(function (o) {
+        var fresh = o.fresh;
+        var i = (data.albums || []).indexOf(album);
+        if (i >= 0 && fresh && fresh.id === albumId) {
+          if (!fresh.artist) fresh.artist = album.artist;
+          data.albums[i] = fresh;
+        }
+        var text = o.text;
+        if (setRes && typeof setRes.managed === 'boolean' && setRes.managed !== wasManaged) {
+          album.anyReleaseOk = setRes.managed;
+          if (data.albums && data.albums[i]) data.albums[i].anyReleaseOk = setRes.managed;
+          text += setRes.managed
+            ? ' It is the rules pick, so Auto Release is on again.'
+            : ' It isn\'t the rules pick, so Auto Release is now off: the release stays fixed.';
+        }
+        toast(text, o.kind);
+        return loadReleaseCheck();
+      })
+      .catch(function (e) {
+        if (window.console) console.warn('[AlbumManager] release change failed', e);
+        // The user is told it failed, so don't apply it silently on the next page load.
+        releaseQueue(function (q) { if (q[albumId] && q[albumId].releaseId === releaseId) delete q[albumId]; });
+        if (el && prev) el.value = String(prev.id);
+        toast('Could not change the release of "' + album.title + '": ' + (e.message || e), 'error');
+      })
+      .then(function () {
+        delete releaseBusy[albumId];
+        renderContent(true);
+        schedule();
+      });
+  }
+
+  function renderTable(list) {
+    var cols = [
+      ['', null, ''],
+      ['Album Title', 'title', ''],
+      ['Artist', 'artist', ''],
+      ['Type', 'type', ''],
+      ['Release Date', 'releaseDate', ''],
+      ['Auto', 'auto', 'av-c-auto', AUTO_TIP],
+      ['Release', 'release', 'av-c-release'],
+      ['Tracks', 'progress', ''],
+      ['Size', 'size', 'av-c-num']
+    ].filter(function (c) { return c[1] !== 'auto' || data.rulesActive; }); // Auto Release only matters with release rules
+    var head = cols.map(function (c) {
+      if (!c[1]) {
+        var all = list.length && list.every(function (a) { return select.ids[a.id]; });
+        return (select.on ? '<th class="av-nosort" style="width:30px"><span class="av-cb' + (all ? ' av-on-cb' : '') + '" data-select-all title="Select all">' +
+          (all ? CHECK : '') + '</span></th>' : '') + '<th class="av-nosort" style="width:30px"></th>';
+      }
+      var arrow = prefs.sortKey === c[1] ? '<span class="av-arrow">' + (prefs.sortDir === 'asc' ? '▲' : '▼') + '</span>' : '';
+      return '<th data-sort="' + c[1] + '" class="' + c[2] + '"' + (c[3] ? ' title="' + esc(c[3]) + '"' : '') + '>' + esc(c[0]) + arrow + '</th>';
+    }).join('');
+
+    var rows = list.map(function (a) {
+      var st = stats(a);
+      var kind = statusKind(a, st);
+      var t = releaseTime(a);
+      var artist = a.artist || {};
+      var date = t !== null ? new Date(t).toISOString().slice(0, 10) : '';
+      var sel = !!select.ids[a.id];
+      var rowCls = [sel ? 'av-selected-row' : '', wrongRelease(a) ? 'av-wrong-row' : ''].filter(Boolean).join(' ');
+      return '<tr data-id="' + a.id + '"' + (rowCls ? ' class="' + rowCls + '"' : '') + '>' +
+        (select.on ? '<td><span class="av-cb' + (sel ? ' av-on-cb' : '') + '">' + (sel ? CHECK : '') + '</span></td>' : '') +
+        '<td>' + monitorToggle(a) + '</td>' +
+        '<td class="av-c-title"><a href="' + esc(urlBase + '/album/' + a.foreignAlbumId) + '" data-nav="/album/' + esc(a.foreignAlbumId) + '" title="' + esc(a.title) + '">' + esc(a.title) + '</a></td>' +
+        '<td class="av-c-artist">' + (artist.foreignArtistId
+          ? '<a href="' + esc(urlBase + '/artist/' + artist.foreignArtistId) + '" data-nav="/artist/' + esc(artist.foreignArtistId) + '" title="' + esc(artistName(a)) + '">' + esc(artistName(a)) + '</a>'
+          : esc(artistName(a))) + '</td>' +
+        '<td>' + esc(a.albumType || '') + (a.secondaryTypes && a.secondaryTypes.length ? ' <span class="av-meta">(' + esc(a.secondaryTypes.join(', ')) + ')</span>' : '') + '</td>' +
+        '<td>' + esc(date) + '</td>' +
+        (data.rulesActive ? '<td class="av-c-auto">' + autoToggle(a) + '</td>' : '') +
+        releaseCell(a, true) +
+        '<td class="av-c-tracks"><div class="av-tpb" title="' + st.have + ' / ' + st.total + ' tracks"><span>' + st.have + ' / ' + st.total + '</span>' +
+          '<div class="av-k-' + kind + '" style="width:' + (isComplete(st) ? 100 : st.pct) + '%"><span>' + st.have + ' / ' + st.total + '</span></div></div>' +
+          dlSlot(a.id) + '</td>' +
+        '<td class="av-c-num">' + (st.size ? esc(formatBytes(st.size)) : '') + '</td>' +
+      '</tr>';
+    }).join('');
+
+    return '<div id="av-table-wrap"><table id="av-table"><thead><tr>' + head + '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+  }
+
+  // Toggle an album's monitored flag through Lidarr's API (PUT /api/v1/album/monitor).
+  function toggleMonitored(id, el) {
+    var album = byId(id);
+    if (!album) return;
+    var next = !album.monitored;
+    el.classList.add('av-busy');
+    api('PUT', '/album/monitor', { albumIds: [id], monitored: next })
+      .then(function () { album.monitored = next; })
+      .catch(function (e) {
+        // album.monitored is unchanged, so the re-render below shows the old state again.
+        if (window.console) console.warn('[AlbumManager] monitor toggle failed', e);
+        toast('Could not ' + (next ? 'monitor' : 'unmonitor') + ' "' + album.title + '": ' + (e.message || e), 'error');
+      })
+      .then(function () { keepScroll(renderContent); });
+  }
+
+  // ---------------------------------------------------------------- select mode & bulk actions
+
+  function setSelectMode(on) {
+    select.on = on;
+    select.ids = {};
+    select.last = null;
+    select.message = '';
+    var btn = document.getElementById('av-select');
+    if (btn) btn.classList.toggle('av-active', on);
+    renderContent();
+  }
+
+  function selectedIds() {
+    return Object.keys(select.ids).map(Number);
+  }
+
+  function pruneSelection(list) {
+    if (!select.on) return;
+    var visible = {};
+    list.forEach(function (a) { visible[a.id] = true; });
+    Object.keys(select.ids).forEach(function (id) { if (!visible[id]) delete select.ids[id]; });
+  }
+
+  // Shift-click selects the range between the last clicked album and this one (in visible order).
+  function toggleSelected(id, range) {
+    var on = !select.ids[id];
+    if (range && select.last !== null) {
+      var ids = lastVisible.map(function (a) { return a.id; });
+      var i = ids.indexOf(select.last), j = ids.indexOf(id);
+      if (i >= 0 && j >= 0) {
+        on = !!select.ids[select.last];
+        ids.slice(Math.min(i, j), Math.max(i, j) + 1).forEach(function (x) {
+          if (on) select.ids[x] = true; else delete select.ids[x];
+        });
+      }
+    } else if (on) {
+      select.ids[id] = true;
+    } else {
+      delete select.ids[id];
+    }
+    select.last = id;
+    select.message = '';
+    keepScroll(renderContent);
+  }
+
+  function toggleSelectAllVisible() {
+    var all = lastVisible.length && lastVisible.every(function (a) { return select.ids[a.id]; });
+    select.ids = {};
+    if (!all) lastVisible.forEach(function (a) { select.ids[a.id] = true; });
+    select.message = '';
+    keepScroll(renderContent);
+  }
+
+  function keepScroll(fn) {
+    var body = document.getElementById('av-body');
+    var y = body ? body.scrollTop : 0;
+    fn();
+    if (body) body.scrollTop = y;
+  }
+
+  var ACTION_TIPS = {
+    autoOn: 'The release rules manage these albums and switch them to their pick when the files can move along.',
+    autoOff: 'Fix the current release of these albums; the release rules leave them alone.',
+    rules: 'Switch these albums to the rules pick (only albums with Auto Release on).'
+  };
+
+  function actionButton(action, label, kind, disabled) {
+    return '<button type="button" data-action="' + action + '" class="av-abtn ' + cls('Button-button') + ' ' + cls('Button-' + kind) +
+      ' av-b-' + kind + '"' + (disabled ? ' disabled' : '') + (ACTION_TIPS[action] ? ' title="' + esc(ACTION_TIPS[action]) + '"' : '') + '>' + esc(label) + '</button>';
+  }
+
+  function renderActions() {
+    var bar = document.getElementById('av-actions');
+    if (!bar) return;
+    bar.hidden = !select.on;
+    if (!select.on) return;
+    var n = selectedIds().length;
+    var none = n === 0 || select.busy;
+    bar.innerHTML =
+      '<div class="av-a-group">' +
+        '<span class="av-a-count">' + plural(n, 'album') + ' selected</span>' +
+        actionButton('all', lastVisible.length && lastVisible.every(function (a) { return select.ids[a.id]; }) ? 'Select None' : 'Select All', 'default', select.busy) +
+      '</div>' +
+      '<div class="av-a-group">' +
+        actionButton('monitor', 'Monitor', 'primary', none) +
+        actionButton('unmonitor', 'Unmonitor', 'default', none) +
+        actionButton('search', 'Search', 'primary', none) +
+        actionButton('refresh', 'Refresh Metadata', 'default', none) +
+        actionButton('autoOn', 'Auto Release On', 'default', none) +
+        actionButton('autoOff', 'Auto Release Off', 'default', none) +
+        actionButton('rules', 'Apply Release Rules', 'default', none) +
+        actionButton('delete', 'Delete', 'danger', none) +
+      '</div>' +
+      '<div class="av-a-msg">' + esc(select.message) + '</div>';
+  }
+
+  function onActionClick(e) {
+    var b = e.target.closest && e.target.closest('[data-action]');
+    if (!b || b.disabled) return;
+    var action = b.getAttribute('data-action');
+    if (action === 'all') { toggleSelectAllVisible(); return; }
+    var ids = selectedIds();
+    if (!ids.length) return;
+    if (action === 'delete') { confirmDelete(ids); return; }
+    runAction(action, ids);
+  }
+
+  function byId(id) {
+    return (data.albums || []).filter(function (a) { return a.id === id; })[0];
+  }
+
+  function runAction(action, ids, opts) {
+    select.busy = true;
+    select.message = 'Working…';
+    renderActions();
+    var job;
+    switch (action) {
+      case 'monitor':
+      case 'unmonitor':
+        var monitored = action === 'monitor';
+        job = api('PUT', '/album/monitor', { albumIds: ids, monitored: monitored }).then(function () {
+          ids.forEach(function (id) { var a = byId(id); if (a) a.monitored = monitored; });
+          return (monitored ? 'Monitored ' : 'Unmonitored ') + plural(ids.length, 'album') + '.';
+        });
+        break;
+      case 'search':
+        job = api('POST', '/command', { name: 'AlbumSearch', albumIds: ids }).then(function () {
+          return 'Search started for ' + plural(ids.length, 'album') + ' — see System → Tasks / Activity.';
+        });
+        break;
+      case 'refresh':
+        // RefreshAlbum takes one album per command; Lidarr queues them.
+        job = Promise.all(ids.map(function (id) {
+          return api('POST', '/command', { name: 'RefreshAlbum', albumId: id });
+        })).then(function () {
+          return 'Metadata refresh queued for ' + plural(ids.length, 'album') + '.';
+        });
+        break;
+      case 'autoOn':
+      case 'autoOff':
+        job = setManaged(ids, action === 'autoOn').then(function (res) {
+          return 'Auto Release ' + (action === 'autoOn' ? 'on' : 'off') + ' for ' + plural(ids.length, 'album') +
+            (res.switched ? ', ' + res.switched + ' switched to the rules pick' : '') + '.';
+        });
+        break;
+      case 'rules':
+        // Plugin command (ReleaseRulesService): picks each album's release from the
+        // "Release Rules (AlbumManager)" connections; albums with files switch only when the
+        // better release has the same songs (the files move along).
+        job = api('POST', '/command', { name: 'ApplyReleaseRules', albumIds: ids })
+          .then(function (r) { return r.json(); })
+          .then(function (cmd) { return waitForCommand(cmd.id); })
+          .then(function (cmd) {
+            return loadAlbums(true).then(function () {
+              return (cmd.message || 'Release rules applied') + '.';
+            });
+          });
+        break;
+      case 'delete':
+        var qs = '?deleteFiles=' + !!opts.deleteFiles + '&addImportListExclusion=' + !!opts.addImportListExclusion;
+        var done = [];
+        // Sequential, so a failure stops the rest and we know exactly what was deleted.
+        job = ids.reduce(function (p, id) {
+          return p.then(function () {
+            return api('DELETE', '/album/' + id + qs).then(function () { done.push(id); });
+          });
+        }, Promise.resolve()).then(function () {
+          return 'Deleted ' + plural(done.length, 'album') + (opts.deleteFiles ? ' and their files' : '') + '.';
+        }, function (err) {
+          throw new Error('Deleted ' + done.length + ' of ' + ids.length + ', then failed: ' + err.message);
+        }).finally(function () {
+          data.albums = (data.albums || []).filter(function (a) { return done.indexOf(a.id) < 0; });
+          done.forEach(function (id) { delete select.ids[id]; });
+        });
+        break;
+      default:
+        return;
+    }
+    job.then(function (msg) { select.message = msg; }, function (err) {
+      select.message = 'Failed: ' + (err.message || err);
+      if (window.console) console.warn('[AlbumManager]', err);
+    }).then(function () {
+      select.busy = false;
+      keepScroll(renderContent);
+    });
+  }
+
+  // Poll a Lidarr command until it finishes (max ~60s).
+  function waitForCommand(id, maxSeconds) {
+    var tries = 0;
+    var limit = maxSeconds || 60;
+    function poll() {
+      return new Promise(function (res) { setTimeout(res, tries++ ? 1000 : 300); })
+        .then(function () { return api('GET', '/command/' + id); })
+        .then(function (r) { return r.json(); })
+        .then(function (cmd) {
+          if (cmd.status === 'completed') return cmd;
+          if (cmd.status === 'failed' || cmd.status === 'aborted' || cmd.status === 'cancelled') {
+            throw new Error(cmd.message || cmd.exception || 'command ' + cmd.status);
+          }
+          if (tries > limit) return { message: 'Still running — check System → Tasks' };
+          return poll();
+        });
+    }
+    return poll();
+  }
+
+  function confirmDelete(ids) {
+    var names = ids.slice(0, 8).map(function (id) {
+      var a = byId(id);
+      return a ? '<li>' + esc(a.title) + ' <span class="av-meta">— ' + esc(artistName(a)) + '</span></li>' : '';
+    }).join('') + (ids.length > 8 ? '<li>… and ' + (ids.length - 8) + ' more</li>' : '');
+
+    var dlg = openDialog({
+      title: 'Delete ' + plural(ids.length, 'album'),
+      body: '<p>These albums will be removed from Lidarr:</p><ul>' + names + '</ul>' +
+        '<label><input type="checkbox" id="av-del-files"> Delete album files from disk</label>' +
+        '<label><input type="checkbox" id="av-del-excl"> Add to import list exclusion</label>' +
+        '<p class="av-del-warn" hidden>' + (data.recycleBin
+          ? 'Files will be moved to Lidarr\'s recycle bin (' + esc(data.recycleBin) + ').'
+          : 'Lidarr has no recycle bin set, so the files will be permanently deleted from disk. This cannot be undone.') + '</p>',
+      foot: actionButton('cancel', 'Cancel', 'default') + actionButton('confirm', 'Delete', 'danger'),
+      onAction: function (act) {
+        if (act !== 'confirm') return;
+        var opts = { deleteFiles: files.checked, addImportListExclusion: dlg.el.querySelector('#av-del-excl').checked };
+        dlg.close();
+        runAction('delete', ids, opts);
+      }
+    });
+    var files = dlg.el.querySelector('#av-del-files');
+    files.addEventListener('change', function () { dlg.el.querySelector('.av-del-warn').hidden = !files.checked; });
+  }
+
+  // One line of a footer's statistics.
+  function statRow(k, v) { return '<span>' + esc(k) + '</span><div>' + esc(v) + '</div>'; }
+
+  function renderFooter(list) {
+    var all = data.albums || [];
+    var monitored = 0, complete = 0, size = 0, tracks = 0, files = 0;
+    all.forEach(function (a) {
+      var st = stats(a);
+      if (a.monitored) monitored++;
+      if (isComplete(st)) complete++;
+      size += st.size;
+      tracks += st.total;
+      files += st.have;
+    });
+    return '<div class="av-footer">' +
+      '<div class="av-legend">' +
+        '<div><span class="av-k-complete"></span>All tracks downloaded</div>' +
+        '<div><span class="av-k-missing"></span>Missing tracks (album monitored)</div>' +
+        '<div><span class="av-k-unmonitored"></span>Missing tracks (album not monitored)</div>' +
+      '</div>' +
+      '<div class="av-stats">' + statRow('Albums', all.length) + statRow('Shown', list.length) +
+        '<span>In Download Queue</span><div class="av-dlcount">' + Object.keys(data.queue).length + '</div></div>' +
+      '<div class="av-stats">' + statRow('Monitored', monitored) + statRow('Unmonitored', all.length - monitored) + '</div>' +
+      '<div class="av-stats">' + statRow('Complete', complete) + statRow('Tracks', files + ' / ' + tracks) + '</div>' +
+      '<div class="av-stats">' + statRow('Total File Size', formatBytes(size)) +
+        (data.rulesActive ? statRow('Wrong Release', all.filter(wrongRelease).length) + statRow('Fixed Release', all.filter(function (a) { return !managed(a); }).length) : '') + '</div>' +
+    '</div>';
+  }
+
+  // ---------------------------------------------------------------- tracks view
+
+  var TRACK_FILTERS = [
+    ['all', 'All'],
+    ['downloaded', 'Downloaded'],
+    ['missing', 'Missing (album monitored)'],
+    ['missingAll', 'Missing (all)']
+  ];
+
+  var TRACK_SORTS = [
+    ['artist', 'Artist'],
+    ['title', 'Track Title'],
+    ['album', 'Album'],
+    ['duration', 'Duration'],
+    ['quality', 'Quality'],
+    ['size', 'Size']
+  ];
+
+  var lastTrackCount = 0;
+
+  function formatDuration(ms) {
+    if (!ms) return '';
+    var s = Math.round(ms / 1000);
+    var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+    var mm = h ? String(m).padStart(2, '0') : String(m);
+    return (h ? h + ':' : '') + mm + ':' + String(sec).padStart(2, '0');
+  }
+
+  function visibleTracks() {
+    var term = fold(prefs.search).trim();
+    var list = (data.tracks || []).filter(function (t) {
+      switch (prefs.tFilter) {
+        case 'downloaded': if (!t.hasFile) return false; break;
+        case 'missing': if (t.hasFile || !t.albumMonitored) return false; break;
+        case 'missingAll': if (t.hasFile) return false; break;
+      }
+      if (term && fold(t.title).indexOf(term) < 0 && fold(t.artistName).indexOf(term) < 0 && fold(t.albumTitle).indexOf(term) < 0) return false;
+      return true;
+    });
+
+    var dir = prefs.tSortDir === 'desc' ? -1 : 1;
+    // Natural album order: release date, then disc, then track number.
+    function inAlbum(x, y) {
+      var dx = x.albumDate === null ? Infinity : x.albumDate, dy = y.albumDate === null ? Infinity : y.albumDate;
+      return (dx - dy) || byText(x.albumTitle, y.albumTitle) || (x.medium - y.medium) || (x.abs - y.abs);
+    }
+    list.sort(function (x, y) {
+      var r;
+      switch (prefs.tSortKey) {
+        case 'title': r = byText(x.title, y.title); break;
+        case 'album': r = byText(x.albumTitle, y.albumTitle) || (x.medium - y.medium) || (x.abs - y.abs); break;
+        case 'duration': r = x.duration - y.duration; break;
+        case 'quality': r = x.qualityWeight - y.qualityWeight; break;
+        case 'size': r = x.size - y.size; break;
+        default:
+          r = byText(x.artistSort, y.artistSort);
+          if (r === 0) return inAlbum(x, y);
+      }
+      return r * dir || byText(x.artistSort, y.artistSort) || inAlbum(x, y);
+    });
+    return list;
+  }
+
+  function renderTracksView() {
+    if (data.tracksError && !data.tracks) {
+      return '<div class="av-message">Unable to load tracks: ' + esc(data.tracksError) + '</div>';
+    }
+    if (!data.tracks) {
+      return '<div class="av-message">' + esc(data.tracksProgress || 'Loading tracks…') + '</div>';
+    }
+
+    var list = visibleTracks();
+    lastTrackCount = list.length;
+    var html = [];
+
+    if (!list.length) {
+      html.push('<div class="av-message">' + (data.tracks.length ? 'No tracks match the current filter.' : 'No tracks yet.') + '</div>');
+    } else {
+      var cols = [
+        ['#', null, 'av-c-num'],
+        ['Title', 'title', ''],
+        ['Artist', 'artist', ''],
+        ['Album', 'album', ''],
+        ['Duration', 'duration', 'av-c-num'],
+        ['Quality', 'quality', ''],
+        ['Format', null, ''],
+        ['Size', 'size', 'av-c-num'],
+        ['', null, '']
+      ];
+      var head = cols.map(function (c) {
+        if (!c[1]) return '<th class="av-nosort ' + c[2] + '">' + esc(c[0]) + '</th>';
+        var arrow = prefs.tSortKey === c[1] ? '<span class="av-arrow">' + (prefs.tSortDir === 'asc' ? '▲' : '▼') + '</span>' : '';
+        return '<th data-sort="' + c[1] + '" class="' + c[2] + '">' + esc(c[0]) + arrow + '</th>';
+      }).join('');
+
+      var rows = list.slice(0, trackLimit).map(function (t) {
+        var albumLink = t.albumFid
+          ? '<a href="' + esc(urlBase + '/album/' + t.albumFid) + '" data-nav="/album/' + esc(t.albumFid) + '" title="' + esc(t.albumTitle) + '">' + esc(t.albumTitle) + '</a>'
+          : esc(t.albumTitle);
+        var format = [t.codec, t.bitrate].filter(Boolean).join(' · ');
+        var status = t.hasFile
+          ? '<span class="av-t-ok" title="Downloaded">' + CHECK + '</span>'
+          : (t.albumId ? dlSlot(t.albumId, true) : '') + '<span class="av-t-miss" title="' + (t.albumMonitored ? 'Missing (album monitored)' : 'Missing (album not monitored)') + '">●</span>';
+        return '<tr' + (t.hasFile ? '' : ' class="av-t-missing"') + '>' +
+          '<td class="av-c-num av-meta">' + esc(t.number) + '</td>' +
+          '<td class="av-c-title"' + (t.path ? ' title="' + esc(t.path) + '"' : '') + '>' + esc(t.title) + '</td>' +
+          '<td class="av-c-artist">' + (t.artistFid
+            ? '<a href="' + esc(urlBase + '/artist/' + t.artistFid) + '" data-nav="/artist/' + esc(t.artistFid) + '">' + esc(t.artistName) + '</a>'
+            : esc(t.artistName)) + '</td>' +
+          '<td class="av-c-album">' + albumLink + '</td>' +
+          '<td class="av-c-num">' + esc(formatDuration(t.duration)) + '</td>' +
+          '<td>' + esc(t.quality) + '</td>' +
+          '<td class="av-meta">' + esc(format) + '</td>' +
+          '<td class="av-c-num">' + (t.size ? esc(formatBytes(t.size)) : '') + '</td>' +
+          '<td>' + status + '</td>' +
+        '</tr>';
+      }).join('');
+
+      html.push('<div id="av-table-wrap"><table id="av-table" class="av-tracks"><thead><tr>' + head + '</tr></thead><tbody>' + rows + '</tbody></table></div>');
+      if (list.length > trackLimit) {
+        html.push('<div class="av-message av-more">Showing ' + trackLimit + ' of ' + list.length + ' tracks — scroll for more</div>');
+      }
+    }
+
+    html.push(renderTracksFooter(list));
+    return html.join('');
+  }
+
+  function renderTracksFooter(list) {
+    var all = data.tracks || [];
+    var have = 0, size = 0, duration = 0, missingMon = 0;
+    all.forEach(function (t) {
+      if (t.hasFile) have++;
+      else if (t.albumMonitored) missingMon++;
+      size += t.size;
+      duration += t.duration;
+    });
+    return '<div class="av-footer">' +
+      '<div class="av-legend">' +
+        '<div><span class="av-k-complete"></span>Downloaded</div>' +
+        '<div><span class="av-k-missing"></span>Missing (album monitored)</div>' +
+        '<div><span class="av-k-unmonitored"></span>Missing (album not monitored)</div>' +
+      '</div>' +
+      '<div class="av-stats">' + statRow('Tracks', all.length) + statRow('Shown', list.length) + '</div>' +
+      '<div class="av-stats">' + statRow('Downloaded', have) + statRow('Missing', all.length - have) + '</div>' +
+      '<div class="av-stats">' + statRow('Missing (monitored)', missingMon) + statRow('Total Duration', formatDuration(duration)) + '</div>' +
+      '<div class="av-stats">' + statRow('Total File Size', formatBytes(size)) + '</div>' +
+    '</div>';
+  }
+
+  // ---------------------------------------------------------------- menus
+
+  function item(label, selected, onPick, extra, tip) {
+    return { label: label, selected: selected, onPick: onPick, extra: extra || '', tip: tip || '' };
+  }
+
+  function viewMenu() {
+    var albums = prefs.view === 'albums';
+    return [
+      item('Artists', prefs.view === 'artists', function () { setView('artists'); }),
+      'sep',
+      'Albums',
+      item('Posters', albums && prefs.layout === 'posters', function () { setView('albums', 'posters'); }),
+      item('Table', albums && prefs.layout === 'table', function () { setView('albums', 'table'); }),
+      'sep',
+      item('Tracks', prefs.view === 'tracks', function () { setView('tracks'); })
+    ];
+  }
+
+  function sortMenu() {
+    var tracks = prefs.view === 'tracks';
+    var key = tracks ? prefs.tSortKey : prefs.sortKey;
+    var dir = tracks ? prefs.tSortDir : prefs.sortDir;
+    return (tracks ? TRACK_SORTS : SORTS).map(function (s) {
+      var sel = key === s[0];
+      return item(s[1], sel, function () { pickSort(s[0]); }, sel ? (dir === 'asc' ? '▲' : '▼') : '');
+    });
+  }
+
+  function filterMenu() {
+    if (prefs.view === 'tracks') {
+      return TRACK_FILTERS.map(function (f) {
+        return item(f[1], prefs.tFilter === f[0], function () { prefs.tFilter = f[0]; savePrefs(); renderContent(); });
+      });
+    }
+    var items = FILTERS.map(function (f) {
+      return item(f[1], prefs.filter === f[0], function () { prefs.filter = f[0]; savePrefs(); renderContent(); });
+    });
+    var types = {};
+    (data.albums || []).forEach(function (a) { types[a.albumType || 'Other'] = true; });
+    var typeList = Object.keys(types).sort();
+    if (typeList.length > 1) {
+      items.push('sep', 'Album type');
+      items.push(item('Any', prefs.type === 'any', function () { prefs.type = 'any'; savePrefs(); renderContent(); }));
+      typeList.forEach(function (t) {
+        items.push(item(t, prefs.type === t, function () { prefs.type = t; savePrefs(); renderContent(); }));
+      });
+    }
+    return items;
+  }
+
+  var OPTION_TIPS = {
+    perAlbum: 'Lidarr\'s artist search looks only for the artist name, which on Soulseek mostly finds unrelated folders.\n' +
+      'On: search each monitored album that is missing tracks or below its cutoff, skipping albums in the download queue ' +
+      '(one indexer request per album).\nSaved in this browser.',
+    picker: 'Lidarr\'s artist Interactive Search also looks only for the artist name.\n' +
+      'On: choose an album first and open its Interactive Search. The artist-wide search stays available.\nSaved in this browser.'
+  };
+
+  function optionsMenu() {
+    var items = [];
+    if (prefs.view === 'tracks' || prefs.layout === 'table') {
+      items.push('Sort by clicking a column header');
+    } else {
+      items.push('Poster size');
+      [['small', 'Small'], ['medium', 'Medium'], ['large', 'Large']].forEach(function (s) {
+        items.push(item(s[1], prefs.size === s[0], function () { prefs.size = s[0]; savePrefs(); renderContent(); }));
+      });
+    }
+    items.push('sep', 'Artist page');
+    items.push(item('Search Monitored: one search per album', prefs.artistSearchPerAlbum, function () {
+      prefs.artistSearchPerAlbum = !prefs.artistSearchPerAlbum;
+      savePrefs();
+    }, '', OPTION_TIPS.perAlbum));
+    items.push(item('Interactive Search: choose an album', prefs.artistInteractivePicker, function () {
+      prefs.artistInteractivePicker = !prefs.artistInteractivePicker;
+      savePrefs();
+    }, '', OPTION_TIPS.picker));
+    return items;
+  }
+
+  function closeMenu() {
+    if (openMenu) {
+      openMenu.el.remove();
+      openMenu = null;
+    }
+  }
+
+  function toggleMenu(anchor, build) {
+    var same = openMenu && openMenu.anchor === anchor;
+    closeMenu();
+    if (same) return;
+
+    var el = document.createElement('div');
+    el.className = 'av-menu ' + cls('MenuContent-menuContent');
+    build().forEach(function (it) {
+      if (it === 'sep') {
+        el.insertAdjacentHTML('beforeend', '<div class="av-msep"></div>');
+      } else if (typeof it === 'string') {
+        el.insertAdjacentHTML('beforeend', '<div class="av-mhead">' + esc(it) + '</div>');
+      } else {
+        var a = document.createElement('a');
+        a.className = 'av-mitem ' + cls('MenuItem-menuItem');
+        a.innerHTML = '<span>' + esc(it.label) + (it.extra ? ' ' + it.extra : '') + '</span><span class="av-check">' + (it.selected ? CHECK : '') + '</span>';
+        if (it.tip) a.title = it.tip;
+        a.addEventListener('click', function (e) {
+          e.preventDefault();
+          closeMenu();
+          it.onPick();
+        });
+        el.appendChild(a);
+      }
+    });
+    document.body.appendChild(el);
+
+    var r = anchor.getBoundingClientRect();
+    el.style.top = r.bottom + 'px';
+    el.style.left = Math.max(8, Math.min(r.left, window.innerWidth - el.offsetWidth - 8)) + 'px';
+    openMenu = { el: el, anchor: anchor };
+  }
+
+  document.addEventListener('mousedown', function (e) {
+    if (!openMenu) return;
+    if (openMenu.el.contains(e.target) || openMenu.anchor.contains(e.target)) return;
+    closeMenu();
+  }, true);
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeMenu(); });
+  window.addEventListener('resize', closeMenu);
+
+  // ---------------------------------------------------------------- hooks into Lidarr's own UI
+
+  // Remember when the Library toolbar's View menu button (eye icon) is clicked, so the menu that
+  // opens next can get an "Albums" entry. Language-independent: matches by icon, not text.
+  document.addEventListener('click', function (e) {
+    if (!isLibrary() || isOurView() || !e.target.closest) return;
+    var btnCls = cls('ToolbarMenuButton-menuButton');
+    var btn = btnCls && e.target.closest('.' + btnCls);
+    if (!btn) return;
+    var toolbar = btn.closest('.' + cls('PageToolbar-toolbar'));
+    var menus = toolbar ? qa('ToolbarMenuButton-menuButton', toolbar) : [];
+    var view = menus.filter(function (m) { return iconOf(m) === 'eye'; })[0] || menus[0];
+    if (toolbar && view === btn) {
+      viewMenuArmedAt = Date.now();
+      schedule();
+    } else {
+      viewMenuArmedAt = 0;
+    }
+  }, true);
+
+  function injectViewMenuItem() {
+    if (!viewMenuArmedAt) return;
+    if (Date.now() - viewMenuArmedAt > 2000) { viewMenuArmedAt = 0; return; }
+    var menus = qa('MenuContent-menuContent').filter(notOurs);
+    var menu = menus[menus.length - 1];
+    if (!menu || menu.querySelector('.av-view-item')) return;
+    var items = qa('MenuItem-menuItem', menu);
+    var last = items[items.length - 1];
+    if (!last) return;
+    viewMenuArmedAt = 0;
+
+    [['albums', 'Albums'], ['tracks', 'Tracks']].forEach(function (v) {
+      var clone = last.cloneNode(true);
+      clone.classList.add('av-view-item');
+      clone.removeAttribute('href');
+      clone.style.cursor = 'pointer';
+      var inner = qa('SelectedMenuItem-item', clone)[0] || clone;
+      // Replace the label text (first non-empty text node) and show the check icon as unselected.
+      setFirstText(inner, v[1]);
+      var sel = cls('SelectedMenuItem-isSelected');
+      var notSel = cls('SelectedMenuItem-isNotSelected');
+      inner.querySelectorAll('svg').forEach(function (svg) {
+        if (sel) svg.classList.remove(sel);
+        if (notSel) svg.classList.add(notSel);
+      });
+      clone.addEventListener('click', function (e) {
+        e.preventDefault();
+        setView(v[0]);
+      });
+      last.parentNode.appendChild(clone);
+    });
+  }
+
+  function setFirstText(el, text) {
+    var walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (var n = walker.nextNode(); n; n = walker.nextNode()) {
+      if (n.nodeValue.trim()) { n.nodeValue = text; return; }
+    }
+  }
+
+  // Sidebar: "Albums" and "Tracks" as top-level entries right below Library (cloned from the
+  // Calendar entry, with their own icons). While one of them is shown, Library is drawn as
+  // inactive (React still considers it active, since the path is "/"), and its "Library" link
+  // switches back to the artist view.
+  var SIDE_ITEMS = [
+    ['albums', 'Albums', '0 0 512 512',
+      '<path fill="currentColor" fill-rule="evenodd" d="M256 16a240 240 0 1 0 0 480 240 240 0 1 0 0-480zm0 176a64 64 0 1 1 0 128 64 64 0 1 1 0-128zm0 40a24 24 0 1 0 0 48 24 24 0 1 0 0-48z"/>'],
+    ['tracks', 'Tracks', '0 0 512 512',
+      '<path fill="currentColor" d="M48 88a40 40 0 1 0 0 80 40 40 0 1 0 0-80zm128 16h320v48H176zM48 216a40 40 0 1 0 0 80 40 40 0 1 0 0-80zm128 16h320v48H176zM48 344a40 40 0 1 0 0 80 40 40 0 1 0 0-80zm128 16h320v48H176z"/>']
+  ];
+
+  function ensureSidebarItem() {
+    var sidebar = q('PageSidebar-sidebar');
+    var itemCls = cls('PageSidebarItem-item');
+    if (!sidebar || !itemCls) return;
+    var libLink = sidebar.querySelector('a[href="' + urlBase + '/"]:not(.av-side-link)');
+    var libItem = libLink && libLink.closest('.' + itemCls);
+    var calLink = sidebar.querySelector('a[href$="/calendar"]');
+    var template = calLink && calLink.closest('.' + itemCls);
+    if (!libItem || !template) return;
+    ensureStyle();
+
+    var activeItem = cls('PageSidebarItem-isActiveItem');
+    var activeParent = cls('PageSidebarItem-isActiveParentLink');
+    var activeLink = cls('PageSidebarItem-isActiveLink');
+    var anchor = libItem;
+
+    SIDE_ITEMS.forEach(function (v) {
+      var item = sidebar.querySelector('.av-side-item[data-av-view="' + v[0] + '"]');
+      if (!item) {
+        item = template.cloneNode(true);
+        item.classList.add('av-side-item');
+        item.setAttribute('data-av-view', v[0]);
+        var link = item.querySelector('a');
+        link.classList.add('av-side-link');
+        link.setAttribute('data-av-view', v[0]);
+        link.setAttribute('href', urlBase + '/');
+        var svg = link.querySelector('svg');
+        if (svg) {
+          svg.setAttribute('viewBox', v[2]);
+          svg.innerHTML = v[3];
+        }
+        setFirstText(link, v[1]);
+        link.addEventListener('click', function (e) {
+          if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey) return;
+          e.preventDefault();
+          if (isLibrary()) { setView(v[0]); return; }
+          prefs.view = v[0];
+          savePrefs();
+          navigate('/');
+        });
+      }
+      if (item.previousElementSibling !== anchor) anchor.parentNode.insertBefore(item, anchor.nextSibling);
+      anchor = item;
+
+      var on = isLibrary() && prefs.view === v[0];
+      var a = item.querySelector('a');
+      if (activeItem) item.classList.toggle(activeItem, on);
+      if (activeParent) a.classList.toggle(activeParent, on);
+      if (activeLink) a.classList.toggle(activeLink, on);
+    });
+
+    var ours = isLibrary() && isOurView();
+    if (ours !== libItem.hasAttribute('data-av-inactive')) {
+      if (ours) libItem.setAttribute('data-av-inactive', ''); else libItem.removeAttribute('data-av-inactive');
+    }
+
+    if (!libLink.__avHooked) {
+      libLink.__avHooked = true;
+      libLink.addEventListener('click', function () {
+        if (isOurView()) setView('artists');
+      }, true);
+    }
+  }
+
+  // ---------------------------------------------------------------- mount / unmount
+
+  function mount() {
+    var main = q('Page-main');
+    if (!main) return;
+    ensureStyle();
+    var root = document.getElementById('av-root');
+    if (!root) {
+      root = buildRoot();
+      main.appendChild(root);
+      render();
+      ensureData();
+      if (savedScroll) {
+        var y = savedScroll;
+        savedScroll = 0;
+        requestAnimationFrame(function () {
+          var body = document.getElementById('av-body');
+          if (body) body.scrollTop = y;
+        });
+      }
+    } else if (root.parentNode !== main) {
+      main.appendChild(root);
+    }
+    if (!main.classList.contains('av-on')) main.classList.add('av-on');
+    refreshIcons(root);
+  }
+
+  function unmount() {
+    var root = document.getElementById('av-root');
+    if (root) root.remove();
+    select.on = false;
+    select.ids = {};
+    closeMenu();
+    document.querySelectorAll('.av-on').forEach(function (el) { el.classList.remove('av-on'); });
+  }
+
+  // ---------------------------------------------------------------- artist page
+  //
+  // Lidarr's artist page lists albums in React-rendered tables (one per album type). We add a
+  // Release cell (before Status; the same dropdown as our album table) and an Auto Release cell to
+  // each row, show the download state in its search buttons, and hide the Rating column. React
+  // leaves foreign nodes alone, and every sync re-checks the rows.
+
+  var artistPagePath = null;
+  var artistReloadAt = 0;
+
+  // Cells we add to Lidarr's album tables (artist page, Wanted); Lidarr's own columns go by position.
+  function notOurCell(c) {
+    return !/\bav-(artist|wanted)-(rel|auto)h?\b/.test(c.className);
+  }
+
+  // The header row of the table a row is in.
+  function headRow(tr) {
+    var table = tr.closest('table');
+    return table && table.querySelector('thead tr');
+  }
+
+  // Lidarr's plain cell class (padding, borders), borrowed from one of the row's own cells.
+  function lidarrCellClass(cells) {
+    return Array.prototype.slice.call(cells).map(function (c) {
+      return (c.className.match(/\bTableRowCell-cell-[\w-]{5}\b/) || [])[0];
+    }).filter(Boolean)[0] || '';
+  }
+
+  // Our Auto Release cell in one of Lidarr's album tables, before `before` (a cell of that row), with
+  // its header before `beforeTh`. cellCls: our class for the cell; the header gets cellCls + "h".
+  function placeAutoCell(tr, album, before, cellCls, beforeTh) {
+    var td = tr.querySelector('td.' + cellCls);
+    if (!td) {
+      td = document.createElement('td');
+      var cellClass = lidarrCellClass(tr.cells);
+      td.className = cellCls + (cellClass ? ' ' + cellClass : '');
+    }
+    if (td.nextSibling !== before) tr.insertBefore(td, before);
+    var key = album ? JSON.stringify([album.id, managed(album), !!autoBusy[album.id]]) : '';
+    if (td.getAttribute('data-av-key') !== key) {
+      td.innerHTML = album ? autoToggle(album) : '';
+      td.setAttribute('data-av-key', key);
+    }
+
+    var head = headRow(tr);
+    if (!head || !beforeTh || beforeTh.parentNode !== head) return;
+    var th = head.querySelector('th.' + cellCls + 'h');
+    if (!th) {
+      th = document.createElement('th');
+      var sample = Array.prototype.slice.call(head.cells).filter(notOurCell)[1];
+      th.className = cellCls + 'h ' + (sample ? sample.className : '');
+      th.textContent = 'Auto';
+      th.title = AUTO_TIP;
+    }
+    if (th.nextSibling !== beforeTh) head.insertBefore(th, beforeTh);
+  }
+
+  function isArtistPage() {
+    return /^\/artist\/[^/]+\/?$/.test(relPath());
+  }
+
+  function decorateArtistPage() {
+    if (!isArtistPage()) { artistPagePath = null; return; }
+    var rows = albumRows();
+    if (!rows.length) return;
+    ensureStyle();
+
+    // Hide Rating (cell and header) right away, without waiting for album data.
+    // The early stylesheet already does this in browsers with :has(); this covers the rest.
+    var starCls = cls('StarRating-starRating');
+    if (starCls) rows.forEach(function (tr) {
+      var cells = Array.prototype.slice.call(tr.cells).filter(notOurCell);
+      var ratingIdx = cells.findIndex(function (c) { return c.querySelector('.' + starCls); });
+      if (ratingIdx < 0) return;
+      cells[ratingIdx].classList.add('av-hide-cell');
+      var head = headRow(tr);
+      var ths = head ? Array.prototype.slice.call(head.cells).filter(notOurCell) : [];
+      if (ths[ratingIdx]) ths[ratingIdx].classList.add('av-hide-cell');
+    });
+
+    // Fresh data when arriving on an artist page (cached for 60s by loadAlbums).
+    if (artistPagePath !== relPath()) {
+      artistPagePath = relPath();
+      loadAlbums().then(schedule);
+      if (!data.albums) return;
+    }
+    if (!data.albums) return;
+
+    var statusCls = cls('AlbumRow-status');
+    var missing = false;
+
+    rows.forEach(function (tr) {
+      var link = tr.querySelector('td a[href*="/album/"]');
+      var album = albumOfRow(tr);
+      if (!album) { missing = true; return; }
+
+      var cells = Array.prototype.slice.call(tr.cells).filter(notOurCell);
+      var head = headRow(tr);
+      var ths = head ? Array.prototype.slice.call(head.cells).filter(notOurCell) : [];
+
+      // Release cell goes before Status (or before the last cell, the search actions).
+      var idx = statusCls ? cells.findIndex(function (c) { return c.classList.contains(statusCls); }) : -1;
+      if (idx < 0) idx = cells.length - 1;
+      var td = tr.querySelector('td.av-artist-rel');
+      if (!td) td = document.createElement('td');
+      if (td.nextSibling !== cells[idx]) tr.insertBefore(td, cells[idx]);
+
+      var v = data.verdicts[album.id];
+      var cur = selectedRelease(album);
+      var key = JSON.stringify([album.id, cur && cur.id, (album.releases || []).length, v || null,
+        data.mismatch[album.id] || null, !!releaseBusy[album.id], releasePending[album.id]]);
+      if (td.getAttribute('data-av-key') !== key) {
+        var tpl = document.createElement('template');
+        tpl.innerHTML = '<table><tbody><tr>' + releaseCell(album, true) + '</tr></tbody></table>';
+        var fresh = tpl.content.querySelector('td');
+        var cellCls = lidarrCellClass(cells);
+        td.className = fresh.className + ' av-artist-rel' + (cellCls ? ' ' + cellCls : '');
+        td.title = fresh.title;
+        td.innerHTML = fresh.innerHTML;
+        td.setAttribute('data-av-key', key);
+      }
+
+      // Download indicator in the search button, like Lidarr's search spinner; a failed
+      // download (or a row without the button) gets a chip after the title.
+      var sbtn = rowSearchButton(tr);
+      placeDl(link.parentNode, sbtn && dlButton(sbtn, album.id) ? 0 : album.id);
+      var ibtn = rowInteractiveButton(tr);
+      if (ibtn) queueLock(ibtn, album.id);
+
+      if (head && ths[idx]) {
+        var th = head.querySelector('th.av-artist-relh');
+        if (!th) {
+          th = document.createElement('th');
+          th.className = 'av-artist-relh ' + (ths[1] ? ths[1].className : '');
+          th.textContent = 'Release';
+        }
+        if (th.nextSibling !== ths[idx]) head.insertBefore(th, ths[idx]);
+      }
+
+      // Auto Release checkbox, left of the Release cell.
+      if (data.rulesActive) placeAutoCell(tr, album, td, 'av-artist-auto', head && head.querySelector('th.av-artist-relh'));
+    });
+
+    // An album we don't know yet (e.g. just added): reload, at most every 30s.
+    if (missing && !data.loading && Date.now() - artistReloadAt > 30000) {
+      artistReloadAt = Date.now();
+      loadAlbums(true).then(schedule);
+    }
+  }
+
+  // Release dropdowns outside our own view (artist page): staged like in our album list, applied
+  // with the ✓ button next to them.
+  document.addEventListener('change', function (e) {
+    var sel = e.target;
+    if (!sel || !sel.matches || !sel.matches('.av-rel-select') || sel.closest('#av-root')) return;
+    stageRelease(sel);
+  });
+
+  document.addEventListener('click', function (e) {
+    var ok = e.target && e.target.closest && e.target.closest('[data-release-confirm]');
+    if (!ok || ok.closest('#av-root')) return;
+    e.preventDefault();
+    var albumId = Number(ok.getAttribute('data-release-confirm'));
+    if (releasePending[albumId] !== undefined && !releaseBusy[albumId]) {
+      setRelease(albumId, releasePending[albumId], ok.parentNode.querySelector('.av-rel-select'));
+    }
+  });
+
+  // Lidarr's Edit Album dialog (album page and artist page) has a native <select name="releases">
+  // whose option values are MusicBrainz release ids; Manual Import's "Select Album Release" dialog
+  // has one <select> per album, named by album id, with release ids as option values. We mark the
+  // options with the rule verdicts (★ rules pick, ✗ fails Must Contain / Must Not Contain, fallback
+  // in yellow) and add a note under the select explaining the release chosen in it. React owns the
+  // select, so we only touch option text/classes (recomputed from the original label) and the note.
+  var editRelLoadAt = 0;
+
+  function decorateEditRelease() {
+    var sels = Array.prototype.slice.call(document.querySelectorAll('select[name="releases"], .av-edit-rel, [class*="Modal"] td select'))
+      .filter(function (s) { return !s.closest('#av-root') && (s.name === 'releases' || /^\d+$/.test(s.name)); });
+    if (!sels.length) return;
+    ensureStyle();
+    if (!data.albums) {
+      if (!data.loading && Date.now() - editRelLoadAt > 30000) { editRelLoadAt = Date.now(); loadAlbums().then(schedule); }
+      return;
+    }
+
+    sels.forEach(function (sel) {
+      var opts = Array.prototype.slice.call(sel.options);
+      var importing = sel.name !== 'releases'; // Manual Import: name = album id, values = release ids
+      var relKey = importing ? function (r) { return String(r.id); } : function (r) { return r.foreignReleaseId; };
+      var vals = opts.map(function (o) { return o.value; });
+      var album = importing
+        ? data.albums.filter(function (a) { return String(a.id) === sel.name; })[0]
+        : data.albums.filter(function (a) {
+          return (a.releases || []).some(function (r) { return vals.indexOf(r.foreignReleaseId) >= 0; });
+        })[0];
+      if (album && importing && !vals.every(function (x) { return album.releases.some(function (r) { return relKey(r) === x; }); })) album = null;
+      var v = album && data.verdicts[album.id];
+      var note = sel.parentNode.querySelector(':scope > .av-relnote');
+      if (!album || !v) {
+        // Album unknown (just added) or no rules apply: reload once in a while, show nothing.
+        if (!album && !data.loading && Date.now() - editRelLoadAt > 30000) { editRelLoadAt = Date.now(); loadAlbums(true).then(schedule); }
+        if (note) note.remove();
+        return;
+      }
+
+      var byFid = {};
+      album.releases.forEach(function (r) { byFid[relKey(r)] = r; });
+      var failing = {};
+      (v.failingReleaseIds || []).forEach(function (id) { failing[id] = true; });
+      var pick = relById(album, v.preferredReleaseId);
+      var noMatch = !!(pick && failing[pick.id]);
+
+      sel.classList.add('av-edit-rel');
+      opts.forEach(function (o) {
+        var r = byFid[o.value];
+        if (!r) return;
+        if (!o.hasAttribute('data-av-orig')) o.setAttribute('data-av-orig', o.textContent);
+        var star = r.id === v.preferredReleaseId;
+        var bad = failing[r.id];
+        var label = (star ? '★ ' : '') + (bad ? '✗ ' : '') + o.getAttribute('data-av-orig') +
+          (star ? (bad ? '  (fallback pick)' : '  (rules pick)') : '');
+        if (o.textContent !== label) o.textContent = label;
+        var c = star && bad ? 'av-opt-fallback' : star ? 'av-opt-pick' : bad ? 'av-opt-bad' : '';
+        if ((o.getAttribute('class') || '') !== c) { if (c) o.setAttribute('class', c); else o.removeAttribute('class'); }
+      });
+
+      var chosen = byFid[sel.value];
+      var kind, text;
+      var savedRel = selectedRelease(album);
+      if (!chosen || !pick) { kind = ''; text = ''; }
+      else if (!importing && !managed(album) && savedRel && chosen.id === savedRel.id) {
+        // Auto Release off: this is the user's fixed release, not a problem.
+        kind = '';
+        text = '📌 Fixed release (Automatically Switch Release off): the rules leave it alone.' +
+          (chosen.id !== pick.id ? ' Rules pick: ' + releaseOption(album, pick) + '.' : '');
+      }
+      else if (chosen.id === pick.id) {
+        kind = noMatch ? 'av-rel-fallback' : 'av-rel-pick';
+        text = noMatch
+          ? fallbackWhy(album) + ' This is their pick.'
+          : '★ This is the rules pick.';
+      } else {
+        kind = noMatch ? 'av-rel-fallback' : failing[chosen.id] ? 'av-rel-bad' : 'av-rel-warn';
+        text = noMatch
+          ? fallbackWhy(album) + ' Their pick: ' + releaseOption(album, pick) + '.'
+          : failing[chosen.id]
+            ? '✗ Fails Must Contain / Must Not Contain. Rules pick: ' + releaseOption(album, pick) + '.'
+            : 'Passes your filters, but the rules pick: ' + releaseOption(album, pick) + '.';
+        if (!importing && stats(album).have > 0 && savedRel && chosen.id === savedRel.id) {
+          // Lidarr locks this dropdown while the album has files.
+          var wm = wrongRelease(album);
+          text += filesFit(album, savedRel, pick) && wm && wm.downloaded && !wm.canMove
+            ? '\nThe rules pick lacks the songs of ' + plural(wm.unmatched, 'file') + ', so the rules don\'t switch it. Choosing it yourself ' +
+              '(release dropdown on the artist page or in Albums) moves the other files; those go to Unmapped Files.'
+            : filesFit(album, savedRel, pick)
+            ? (sel.disabled
+              ? '\nLidarr locks this dropdown while the album has files. Switch with the release dropdown on the artist page or in Albums; the files move along.'
+              : '\nSame songs: the files move along.')
+            : '\nThe rules pick ' + misfitText(savedRel, pick) + ', so the files can\'t move to it' +
+              (sel.disabled ? '. Lidarr locks this dropdown while the album has files.' : '.');
+        }
+      }
+      ['av-rel-bad', 'av-rel-warn', 'av-rel-pick', 'av-rel-fallback'].forEach(function (k) { sel.classList.toggle(k, k === kind); });
+
+      var key = JSON.stringify([kind, text, pick && relKey(pick), sel.disabled]);
+      if (!text) { if (note) note.remove(); return; }
+      if (!note) {
+        note = document.createElement('div');
+        sel.parentNode.appendChild(note);
+      }
+      if (note.getAttribute('data-av-key') === key) return;
+      note.setAttribute('data-av-key', key);
+      note.className = 'av-relnote ' + kind;
+      note.textContent = text;
+      if (chosen && pick && chosen.id !== pick.id && !sel.disabled) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = 'Use rules pick';
+        btn.setAttribute('data-av-pick', relKey(pick));
+        note.appendChild(btn);
+      }
+    });
+  }
+
+  // "Use rules pick": set the React-controlled select through the native setter so React sees it.
+  document.addEventListener('click', function (e) {
+    var btn = e.target && e.target.closest && e.target.closest('.av-relnote button[data-av-pick]');
+    if (!btn) return;
+    var sel = btn.closest('.av-relnote').parentNode.querySelector('select.av-edit-rel');
+    if (!sel) return;
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, btn.getAttribute('data-av-pick'));
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    schedule();
+  });
+
+  document.addEventListener('change', function (e) {
+    if (e.target && e.target.matches && e.target.matches('select.av-edit-rel')) schedule();
+  });
+
+  // Release Rules (AlbumManager) settings: put each Score field to the right of its setting
+  // (Track Count, Prefer Latin Script), and explain above the rule fields how the release is picked.
+  // Lidarr renders one form group per field, so we make the form a two-column grid and pair the
+  // groups. Data attributes, not classes, because React rewrites className on re-render but leaves
+  // unknown attributes alone.
+  // The Score fields; each belongs to the form group right before it.
+  var RULE_SCORES = ['trackCountScore', 'latinScore'];
+
+  var RULES_ORDER = [
+    'Filters: releases passing Must Contain and Must Not Contain. If none, those passing Must Not Contain; if none, all (Track Count then counts as Most common).',
+    'Score: Preferred terms + Track Count score + Latin score, summed over all rules for the artist.',
+    'Downloaded files: releases with as many tracks as the files\' release.',
+    'Latin-script title (Prefer Latin Script).',
+    'Track Count (from the most specific rule: tagged before untagged).',
+    'Official status, then the current release, then the earliest date.'
+  ];
+
+  function rulesInfo(form) {
+    var box = form.querySelector(':scope > .av-rr-info');
+    if (box) return;
+    box = document.createElement('div');
+    box.className = 'av-rr-info';
+    box.innerHTML = '<b>How the release is picked</b> (each step only breaks ties left by the steps above)<ol>' +
+      RULES_ORDER.map(function (t) { return '<li>' + esc(t) + '</li>'; }).join('') + '</ol>' +
+      'The rules manage only albums with <b>Automatically Switch Release</b> on (Auto Release in the album lists). ' +
+      'Choosing a release other than the rules pick turns it off.';
+    // Above the rule fields (after Name, triggers and Tags): the group labelled with our first field.
+    var groups = Array.prototype.slice.call(form.querySelectorAll(':scope > [class*="FormGroup-group"]'));
+    var first = groups.filter(function (g) {
+      var l = g.querySelector('label');
+      return l && l.textContent.trim() === 'Must Contain';
+    })[0] || groups[0];
+    form.insertBefore(box, first || form.firstChild);
+  }
+
+  // Lidarr's help texts for these notification fields, as they apply to a rule (English UI). The
+  // text node's value is changed, so React keeps its node.
+  var RULE_FIELD_HELP = {
+    'Notification Triggers': 'Tick On Artist Add to turn the rule on. It never sends notifications.',
+    'Tags': 'Limits the rule to artists with one of these tags. Without tags it applies to all artists.'
+  };
+
+  function ruleFieldHelp(form) {
+    Array.prototype.forEach.call(form.querySelectorAll(':scope > [class*="FormGroup-group"]'), function (g) {
+      var label = g.querySelector('label');
+      var text = label && RULE_FIELD_HELP[label.textContent.trim()];
+      var help = text && g.querySelector('[class*="FormInputHelpText"]');
+      if (help && help.textContent !== text) setFirstText(help, text);
+    });
+  }
+
+  function decorateRulesForm() {
+    RULE_SCORES.forEach(function (name) {
+      var score = document.querySelector('input[name="' + name + '"]');
+      if (!score) return;
+      // Track Count is an EnhancedSelectInput (no name attribute), so locate groups by
+      // Lidarr's FormGroup class rather than by the setting's input.
+      var gScore = score.closest('[class*="FormGroup-group"]');
+      var gMain = gScore && gScore.previousElementSibling;
+      var form = gScore && gScore.parentElement;
+      if (!gMain || !form) return;
+      ensureStyle();
+      if (!form.hasAttribute('data-av-rr-form')) form.setAttribute('data-av-rr-form', '');
+      rulesInfo(form);
+      ruleFieldHelp(form);
+      if (gMain.getAttribute('data-av-rr') !== 'main') gMain.setAttribute('data-av-rr', 'main');
+      if (gScore.getAttribute('data-av-rr') !== 'score') gScore.setAttribute('data-av-rr', 'score');
+      var tip = 'Added to the score of matching releases. 0 = only breaks ties.';
+      if (score.title !== tip) score.title = tip;
+    });
+  }
+
+  // Settings → Connect: Lidarr's "More Info" links for Release Rules (AlbumManager) point to its own wiki
+  // (built from the implementation name), which doesn't know the plugin. Point them at the README.
+  var WIKI_RULES = 'wiki.servarr.com/lidarr/supported#releaserules';
+
+  function decorateRulesLinks() {
+    if (!REPO_URL || !/^\/settings\/connect/.test(relPath())) return;
+    var href = REPO_URL + '#release-rules';
+    Array.prototype.forEach.call(document.querySelectorAll('a[href*="' + WIKI_RULES + '"]'), function (a) {
+      if (a.getAttribute('href') !== href) a.setAttribute('href', href);
+    });
+  }
+
+  // Lidarr's Edit Album dialog: "Automatically Switch Release" is what Auto Release means here.
+  function decorateAutoSwitch() {
+    if (!data.rulesActive) return;
+    Array.prototype.forEach.call(document.querySelectorAll('input[name="anyReleaseOk"]'), function (input) {
+      var group = input.closest('[class*="FormGroup-group"]');
+      var host = group && (input.closest('[class*="FormInputGroup"]') || input.parentNode);
+      if (!host || host.querySelector(':scope > .av-auto-note')) return;
+      ensureStyle();
+      var note = document.createElement('div');
+      note.className = 'av-auto-note';
+      note.textContent = 'AlbumManager: On = the release rules choose this album\'s release. ' +
+        'Off = the release stays fixed; Lidarr imports only that release. ' +
+        'Saving a release other than the rules pick turns this off.';
+      host.appendChild(note);
+    });
+  }
+
+  // ---------------------------------------------------------------- staying in sync with Lidarr
+
+  // Lidarr's own UI changes albums too (Edit Album, monitor toggles, imports, refreshes). We listen
+  // to its SignalR messages and its API writes, and reload our album list (at most every 10s) when
+  // they touch albums. Coming back to the tab after a minute also reloads.
+  var reloadTimer = 0;
+  var lastAutoReload = 0;
+
+  function invalidate() {
+    data.tracksLoadedAt = 0;
+    if (!data.albums || reloadTimer) return;
+    reloadTimer = setTimeout(function run() {
+      // Not while a release dropdown or one of our dialogs is in use: the re-render would close it.
+      var act = document.activeElement;
+      if ((act && act.tagName === 'SELECT' && (act.closest('#av-root') || act.classList.contains('av-rel-select'))) ||
+          document.querySelector('.av-modal-bg')) {
+        reloadTimer = setTimeout(run, 5000);
+        return;
+      }
+      reloadTimer = 0;
+      lastAutoReload = Date.now();
+      loadAlbums(true).then(schedule);
+    }, Math.max(2000, lastAutoReload + 10000 - Date.now()));
+  }
+
+  var HUB_RESOURCES = { album: true, artist: true, track: true, trackfile: true };
+
+  function onHubMessage(e) {
+    if (typeof e.data !== 'string' || e.data.indexOf('receiveMessage') < 0) return;
+    e.data.split('\x1e').forEach(function (rec) {
+      if (!rec) return;
+      var m;
+      try { m = JSON.parse(rec); } catch (x) { return; }
+      if (m.type !== 1 || m.target !== 'receiveMessage' || !m.arguments) return;
+      var msg = m.arguments[0] || {};
+      var name = String(msg.name || '').toLowerCase();
+      var res = (msg.body && msg.body.resource) || {};
+      if (/^queue\b/.test(name)) queueSoon();
+      if (HUB_RESOURCES[name] ||
+          (name === 'command' && res.status === 'completed' && /^(ApplyReleaseRules|ManualImport|DownloadedAlbumsScan)$/.test(res.name || ''))) {
+        invalidate();
+      }
+    });
+  }
+
+  // Lidarr creates its SignalR WebSocket after the app has loaded, i.e. after this script runs.
+  function hookWebSocket() {
+    var Orig = window.WebSocket;
+    if (!Orig || Orig.__avHooked) return;
+    function Hooked(url, protocols) {
+      var ws = protocols === undefined ? new Orig(url) : new Orig(url, protocols);
+      try { if (/\/signalr\//i.test(String(url))) ws.addEventListener('message', onHubMessage); } catch (e) { /* ignore */ }
+      return ws;
+    }
+    Hooked.prototype = Orig.prototype;
+    ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(function (k) { Hooked[k] = Orig[k]; });
+    Hooked.__avHooked = true;
+    window.WebSocket = Hooked;
+  }
+
+  // Lidarr's API calls go through XMLHttpRequest (jQuery).
+  function hookXhr() {
+    var proto = XMLHttpRequest.prototype;
+    var open = proto.open, send = proto.send;
+    proto.open = function (method, url) {
+      this.__avWrite = /^(POST|PUT|DELETE)$/i.test(method) &&
+        /\/api\/v1\/(album|artist|trackfile|track|release|manualimport)\b/i.test(String(url));
+      return open.apply(this, arguments);
+    };
+    proto.send = function () {
+      if (this.__avWrite) {
+        this.addEventListener('loadend', function () { if (this.status >= 200 && this.status < 300) invalidate(); });
+      }
+      return send.apply(this, arguments);
+    };
+  }
+
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible' && data.albums && Date.now() - data.loadedAt > 60000) invalidate();
+    if (document.visibilityState === 'visible' && Date.now() - queueLoadedAt > 15000) queueSoon();
+  });
+
+  // ---------------------------------------------------------------- notifications and dialogs
+
+  function toast(text, kind) {
+    ensureStyle();
+    var host = document.getElementById('av-toasts');
+    if (!host) {
+      host = document.createElement('div');
+      host.id = 'av-toasts';
+      document.body.appendChild(host);
+    }
+    var t = document.createElement('div');
+    t.className = 'av-toast' + (kind ? ' av-toast-' + kind : '');
+    t.textContent = text;
+    t.title = 'Click to dismiss';
+    t.addEventListener('click', function () { t.remove(); });
+    host.appendChild(t);
+    setTimeout(function () { t.remove(); }, kind === 'error' || kind === 'warn' ? 15000 : 7000);
+  }
+
+  // One of our dialogs, styled like Lidarr's. o.title: text; o.body, o.foot: HTML (buttons from
+  // actionButton). Escape, a click on the backdrop and the "cancel" button close it and call
+  // o.onCancel(); the other buttons call o.onAction(action, dlg), any other click inside
+  // o.onClick(event, dlg). Nothing closes it while dlg.busy is set. o.focus: selectors tried in order
+  // for the element to focus (then the cancel button).
+  function openDialog(o) {
+    ensureStyle();
+    var overlay = document.createElement('div');
+    overlay.className = 'av-modal-bg';
+    overlay.innerHTML =
+      '<div class="av-modal" role="dialog" aria-modal="true">' +
+        '<div class="av-modal-head">' + esc(o.title) + '</div>' +
+        '<div class="av-modal-body">' + o.body + '</div>' +
+        '<div class="av-modal-foot">' + o.foot + '</div>' +
+      '</div>';
+    document.body.appendChild(overlay);
+    var dlg = {
+      el: overlay,
+      busy: false,
+      close: function () {
+        overlay.remove();
+        document.removeEventListener('keydown', onKey, true);
+      }
+    };
+    function cancel() {
+      if (dlg.busy) return;
+      dlg.close();
+      if (o.onCancel) o.onCancel();
+    }
+    function onKey(e) { if (e.key === 'Escape') cancel(); }
+    document.addEventListener('keydown', onKey, true);
+    overlay.addEventListener('click', function (e) {
+      if (dlg.busy) return;
+      if (e.target === overlay) { cancel(); return; }
+      var b = e.target.closest && e.target.closest('[data-action]');
+      if (!b) { if (o.onClick) o.onClick(e, dlg); return; }
+      if (b.disabled) return;
+      if (b.getAttribute('data-action') === 'cancel') cancel();
+      else if (o.onAction) o.onAction(b.getAttribute('data-action'), dlg);
+    });
+    var focus = (o.focus || []).concat('[data-action="cancel"]')
+      .map(function (s) { return overlay.querySelector(s); }).filter(Boolean)[0];
+    if (focus) focus.focus();
+    return dlg;
+  }
+
+  // ---------------------------------------------------------------- album lookups for Lidarr's pages
+
+  var fidIndex = { list: null, len: 0, map: {} };
+
+  function albumByFid(fid) {
+    var list = data.albums;
+    if (!list || !fid) return null;
+    if (fidIndex.list !== list || fidIndex.len !== list.length) {
+      fidIndex = { list: list, len: list.length, map: {} };
+      list.forEach(function (a, i) { fidIndex.map[a.foreignAlbumId] = i; });
+    }
+    var a = list[fidIndex.map[fid]];
+    return a && a.foreignAlbumId === fid ? a : null;
+  }
+
+  function fidFrom(href, kind) {
+    var s = String(href || '').split('/' + kind + '/')[1];
+    return s ? decodeURIComponent(s.replace(/[/?#].*$/, '')) : '';
+  }
+
+  function pathFid(kind) {
+    var m = new RegExp('^/' + kind + '/([^/]+)/?$').exec(relPath());
+    return m ? decodeURIComponent(m[1]) : '';
+  }
+
+  function artistAlbums(fid) {
+    return (data.albums || []).filter(function (a) { return a.artist && a.artist.foreignArtistId === fid; });
+  }
+
+  // Table rows of Lidarr's pages that link to an album (artist page, Wanted). Found by that link,
+  // since Lidarr ships two "TableRow-row" class variants.
+  function albumRows() {
+    return Array.prototype.slice.call(document.querySelectorAll('tbody tr')).filter(function (tr) {
+      return notOurs(tr) && tr.querySelector('td a[href*="/album/"]');
+    });
+  }
+
+  function albumOfRow(tr) {
+    var link = tr && tr.querySelector('td a[href*="/album/"]');
+    return link ? albumByFid(fidFrom(link.getAttribute('href'), 'album')) : null;
+  }
+
+  function wrongOf(albums) {
+    return albums.filter(function (a) { return a && wrongRelease(a); });
+  }
+
+  // Load the album list for a page that needs it (retried at most every 30s).
+  var needLoadAt = 0;
+
+  function needAlbums() {
+    if (data.albums) return true;
+    if (!data.loading && Date.now() - needLoadAt > 30000) {
+      needLoadAt = Date.now();
+      loadAlbums().then(schedule);
+    }
+    return false;
+  }
+
+  // ---------------------------------------------------------------- wrong-release dialog
+
+  // Shows albums on a release the rules don't pick and offers to switch them. opts.search: a search
+  // is about to run (then "Search anyway" is offered); opts.onDone: run it.
+  function releaseDialog(albums, opts) {
+    opts = opts || {};
+    ensureStyle();
+    var single = albums.length === 1;
+    var info = albums.map(function (a) {
+      var m = wrongRelease(a);
+      return { a: a, cur: relById(a, m.current), pick: relById(a, m.preferred) };
+    });
+    var withFiles = info.filter(function (x) { return stats(x.a).have > 0; });
+    // Files that can't follow (another track count), files of which some lack their song in the pick
+    // (same track count; switching by hand moves the others), and files that all move along.
+    var unmap = withFiles.filter(function (x) { return x.cur && x.pick && !filesFit(x.a, x.cur, x.pick); });
+    var partial = withFiles.filter(function (x) { return unmap.indexOf(x) < 0 && !wrongRelease(x.a).canMove; });
+    var remap = withFiles.length - unmap.length - partial.length;
+
+    // One album whose files don't fit the pick: offer to remove them and switch.
+    if (single && unmap.length === 1 && !opts.search) {
+      setRelease(info[0].a.id, info[0].pick.id, null);
+      return;
+    }
+
+    // Several albums go through Apply Release Rules, which leaves those whose files can't all follow.
+    var stuck = single ? unmap.length : unmap.length + partial.length;
+    var nothingToDo = stuck === albums.length;
+
+    // Titles link to the album page, where an album can be switched by hand.
+    var list = info.slice(0, 8).map(function (x) {
+      return '<li><a href="' + esc(urlBase + '/album/' + x.a.foreignAlbumId) + '" data-dlg-nav="/album/' + esc(x.a.foreignAlbumId) + '"><b>' +
+        esc(x.a.title) + '</b></a> <span class="av-meta">— ' + esc(artistName(x.a)) + '</span><br>' +
+        esc(x.cur ? releaseOption(x.a, x.cur) : '?') + ' → <span class="av-dlg-pick">★ ' + esc(x.pick ? releaseOption(x.a, x.pick) : '?') + '</span></li>';
+    }).join('') + (albums.length > 8 ? '<li>… and ' + (albums.length - 8) + ' more</li>' : '');
+
+    var who = single ? 'This album uses' : plural(albums.length, 'album') + (opts.search ? ' you are about to search for use' : ' use');
+    var intro = who + ' a release your rules don\'t pick.' +
+      (opts.search ? ' Lidarr matches downloads against the selected release, so the search could get the wrong edition.' : '');
+    var notes = [];
+    if (single && unmap.length) {
+      notes.push('It can\'t be switched: the rules pick ' + misfitText(unmap[0].cur, unmap[0].pick) + ', so the files can\'t move to it.');
+    } else if (single && partial.length) {
+      var n = wrongRelease(partial[0].a).unmatched;
+      notes.push('The rules pick lacks the songs of ' + plural(n, 'file') + ': the other files move to it, ' +
+        (n === 1 ? 'that one goes' : 'those go') + ' to Unmapped Files (still on disk).');
+    } else if (stuck) {
+      notes.push(nothingToDo
+        ? 'None of them can be switched: the rules pick has another track count or lacks some of their songs.'
+        : stuck + ' of them keep their current release: the rules pick has another track count or lacks some of their songs.');
+    }
+    if (remap) {
+      notes.push(single
+        ? 'Same songs: its files move along.'
+        : remap + ' with files: the files move along (same songs).');
+    }
+
+    var dlg = openDialog({
+      title: 'Wrong release',
+      body: '<p>' + esc(intro) + '</p><ul>' + list + '</ul>' +
+        (notes.length ? '<p class="av-dlg-note">' + esc(notes.join('\n')) + '</p>' : '') +
+        '<p class="av-dlg-status" hidden></p>',
+      foot: actionButton('cancel', nothingToDo && !opts.search ? 'Close' : 'Cancel', 'default') +
+        (opts.search ? actionButton('anyway', 'Search Anyway', nothingToDo ? 'primary' : 'default') : '') +
+        (nothingToDo ? '' : actionButton('fix', 'Use Rules Pick' + (opts.search ? ' & Search' : ''), 'primary')),
+      focus: ['[data-action="fix"]', '[data-action="anyway"]'],
+      onClick: function (e) {
+        var nav = e.target.closest && e.target.closest('[data-dlg-nav]');
+        if (!nav || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey) return;
+        e.preventDefault();
+        dlg.close();
+        navigate(nav.getAttribute('data-dlg-nav'));
+      },
+      onAction: function (act) {
+        if (act === 'anyway') { dlg.close(); if (opts.onDone) opts.onDone(); }
+        if (act === 'fix') fix();
+      }
+    });
+    var status = dlg.el.querySelector('.av-dlg-status');
+
+    function fix() {
+      dlg.busy = true;
+      dlg.el.querySelectorAll('[data-action]').forEach(function (x) { x.disabled = true; });
+      status.hidden = false;
+      status.className = 'av-dlg-status';
+      status.textContent = 'Switching releases…';
+      // One album: switch it directly and report what happened. Several: the plugin's command,
+      // which leaves albums whose files can't follow alone (its message names them).
+      var kind = 'ok';
+      var job = single
+        ? postRelease(info[0].a.id, info[0].pick.id)
+          .then(function (res) { return releaseOutcome(info[0].a.id, info[0].pick.id, res); })
+          .then(function (o) { kind = o.kind; return o.text; })
+        : api('POST', '/command', { name: 'ApplyReleaseRules', albumIds: albums.map(function (a) { return a.id; }) })
+          .then(function (r) { return r.json(); })
+          .then(function (cmd) { return waitForCommand(cmd.id); })
+          .then(function (cmd) { return (cmd.message || 'Release rules applied') + '.'; });
+      job.then(function (msg) {
+        dlg.busy = false;
+        dlg.close();
+        toast(msg, /kept \d+ on their current release/.test(msg) ? 'warn' : kind);
+        data.tracksLoadedAt = 0;
+        loadAlbums(true).then(schedule);
+        if (opts.onDone) opts.onDone();
+      }, function (err) {
+        dlg.busy = false;
+        dlg.el.querySelectorAll('[data-action]').forEach(function (x) { x.disabled = false; });
+        status.className = 'av-dlg-status av-err';
+        status.textContent = 'Failed: ' + (err.message || err);
+      });
+    }
+  }
+
+  // "Fix…" buttons and ⚠ marks we add to Lidarr's pages: data-av-fix = album ids.
+  document.addEventListener('click', function (e) {
+    var t = e.target && e.target.closest && e.target.closest('[data-av-fix]');
+    if (!t) return;
+    e.preventDefault();
+    e.stopPropagation();
+    var albums = wrongOf(t.getAttribute('data-av-fix').split(',').map(Number).map(byId));
+    if (albums.length) releaseDialog(albums);
+  });
+
+  // ---------------------------------------------------------------- search buttons
+
+  // Lidarr's toolbar buttons are recognised by their icon and how many buttons with the same icon come
+  // before them, so this works in every UI language and if Lidarr reorders a toolbar:
+  //   album page: Search Album = magnifying-glass#0, Interactive Search = user#0
+  //   artist page: Search Monitored = magnifying-glass#0, Interactive Search = user#0
+  //   Wanted: Search Selected = magnifying-glass#0, Search All = magnifying-glass#1
+  // Search clicks are noticed in the capture phase, before React sees them.
+  function isDisabledBtn(b) {
+    return b.disabled || b.getAttribute('aria-disabled') === 'true' || /isDisabled/.test(b.className);
+  }
+
+  function iconOf(el) {
+    var svg = el && el.querySelector('svg:not(.av-arc)');
+    return svg ? svg.getAttribute('data-icon') || '' : '';
+  }
+
+  function toolbarRole(tb) {
+    var bar = tb.closest('.' + cls('PageToolbar-toolbar'));
+    if (!bar) return '';
+    var icon = iconOf(tb);
+    var all = qa('PageToolbarButton-toolbarButton', bar);
+    var n = 0;
+    for (var i = 0; i < all.length && all[i] !== tb; i++) if (iconOf(all[i]) === icon) n++;
+    return icon + '#' + n;
+  }
+
+  // The Lidarr toolbar button a click landed on, with its role; null for anything else.
+  function toolbarHit(el) {
+    var tbCls = cls('PageToolbarButton-toolbarButton');
+    var tb = tbCls && el.closest('.' + tbCls);
+    if (!tb || !notOurs(tb) || isDisabledBtn(tb)) return null;
+    return { el: tb, role: toolbarRole(tb) };
+  }
+
+  function findToolbarButton(role) {
+    var bar = q('PageToolbar-toolbar');
+    return bar ? qa('PageToolbarButton-toolbarButton', bar).filter(function (b) { return toolbarRole(b) === role; })[0] || null : null;
+  }
+
+  // Monitored albums below their quality profile's cutoff (Lidarr's Wanted → Cutoff Unmet).
+  // complete: false when Lidarr returned only part of the list.
+  function cutoffUnmet() {
+    return api('GET', '/wanted/cutoff?page=1&pageSize=10000&monitored=true&includeArtist=false')
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        var ids = {};
+        (j.records || []).forEach(function (x) { ids[x.id] = true; });
+        return { ids: ids, complete: (j.records || []).length >= (j.totalRecords || 0) };
+      });
+  }
+
+  // The albums a search button searches for (function, may return a promise), or null.
+  function searchTarget(el) {
+    var cell = el.closest('td[class*="AlbumSearchCell"]');
+    if (cell) {
+      var btn = el.closest('button, a');
+      var album = albumOfRow(cell.closest('tr'));
+      if (!btn || !cell.contains(btn) || !album) return null;
+      return function () { return [album]; };
+    }
+    var hit = toolbarHit(el);
+    if (!hit) return null;
+    var path = relPath();
+    if (pathFid('album') && (hit.role === 'magnifying-glass#0' || hit.role === 'user#0')) {
+      return function () { var a = albumByFid(pathFid('album')); return a ? [a] : []; };
+    }
+    if (/^\/wanted\//.test(path) && hit.role === 'magnifying-glass#0') {
+      return function () {
+        return albumRows().filter(function (tr) {
+          var cb = tr.querySelector('input[type="checkbox"]');
+          return cb && cb.checked;
+        }).map(albumOfRow).filter(Boolean);
+      };
+    }
+    if (/^\/wanted\/missing/.test(path) && hit.role === 'magnifying-glass#1') {
+      return function () {
+        return (data.albums || []).filter(function (a) { return a.monitored && !isComplete(stats(a)); });
+      };
+    }
+    if (/^\/wanted\/cutoffunmet/.test(path) && hit.role === 'magnifying-glass#1') {
+      return function () {
+        return cutoffUnmet().then(function (c) { return (data.albums || []).filter(function (a) { return c.ids[a.id]; }); });
+      };
+    }
+    return null;
+  }
+
+  // What happens to wrong-release albums before a search: the plugin switches them to the rules' release
+  // first (server side: SearchReleaseGuard / interactive search hook), so the search just goes ahead.
+  function noteBeforeSearch(albums) {
+    var bad = wrongOf(albums || []);
+    if (!bad.length) return;
+    // The rules switch albums with files only when every file's song is in their pick (server: filesCanMove).
+    var stuck = bad.filter(function (a) {
+      var m = wrongRelease(a);
+      return m.downloaded && !m.canMove;
+    });
+    var moving = bad.filter(function (a) { return stuck.indexOf(a) < 0; });
+    function names(list) {
+      return list.slice(0, 3).map(function (a) { return '"' + a.title + '"'; }).join(', ') + (list.length > 3 ? ' and ' + (list.length - 3) + ' more' : '');
+    }
+    if (moving.length) {
+      toast('Before searching, ' + names(moving) + (moving.length === 1 ? ' is' : ' are') + ' switched to the rules pick' +
+        (moving.length === 1 ? ': ' + releaseOption(moving[0], relById(moving[0], wrongRelease(moving[0]).preferred)) : '') + '.', 'ok');
+    }
+    if (stuck.length) {
+      toast(names(stuck) + (stuck.length === 1 ? ' keeps its' : ' keep their') + ' current release for this search: the files ' +
+        'can\'t move to the rules pick (other track count or songs).', 'warn');
+    }
+    setTimeout(invalidate, 3000);
+  }
+
+  // Artist page "Search Monitored" (Options → "Search Monitored: one search per album"): Lidarr runs
+  // one artist-wide search (just the artist name), which on Soulseek mostly finds unrelated folders.
+  // Run an album search per album instead (the same search as Search Album), for the monitored albums
+  // that need something: missing tracks or files below the quality cutoff (Lidarr doesn't upgrade past
+  // the cutoff), and not already in the download queue.
+  document.addEventListener('click', function (e) {
+    if (!prefs.artistSearchPerAlbum || !e.target || !e.target.closest || !data.albums || !pathFid('artist')) return;
+    var hit = toolbarHit(e.target);
+    if (!hit || hit.role !== 'magnifying-glass#0') return;
+    var monitored = artistAlbums(pathFid('artist')).filter(function (a) { return a.monitored; });
+    if (!monitored.length) return; // let Lidarr say there's nothing to search
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+    cutoffUnmet().catch(function () { return null; }).then(function (cut) {
+      // Without the cutoff list, complete albums are searched too (as Lidarr would).
+      var need = monitored.filter(function (a) { return !isComplete(stats(a)) || !cut || !cut.complete || cut.ids[a.id]; });
+      var albums = need.filter(function (a) { return !data.queue[a.id]; });
+      var done = monitored.length - need.length, queued = need.length - albums.length;
+      var skipped = [done ? plural(done, 'album') + ' complete (all files meet the quality cutoff)' : '', queued ? plural(queued, 'album') + ' already in the download queue' : '']
+        .filter(Boolean).join(' and ');
+      if (!albums.length) {
+        toast('Nothing to search: ' + skipped + '.', 'warn');
+        return;
+      }
+      noteBeforeSearch(albums);
+      return api('POST', '/command', { name: 'AlbumSearch', albumIds: albums.map(function (a) { return a.id; }) })
+        .then(function () {
+          toast('Searching ' + plural(albums.length, 'album') + ', one album search each.' + (skipped ? ' Skipped ' + skipped + '.' : '') +
+            ' Progress: System → Tasks. (Turn off in Albums → Options.)', 'ok');
+        });
+    }).catch(function (err) { toast('Could not start the search: ' + (err.message || err), 'error'); });
+  }, true);
+
+  // Artist page "Interactive Search" (Options → "Interactive Search: choose an album"): Lidarr's
+  // artist-wide interactive search also queries just the artist name. Offer the artist's albums
+  // instead; each opens that album's own Interactive Search. The artist-wide search stays available
+  // from the dialog.
+  var bypassArtistInteractive = false;
+  var openInteractive = null; // { fid, at }: open this album's Interactive Search once its page is there
+
+  document.addEventListener('click', function (e) {
+    if (!prefs.artistInteractivePicker || bypassArtistInteractive || !e.target || !e.target.closest || !data.albums || !pathFid('artist')) return;
+    var hit = toolbarHit(e.target);
+    if (!hit || hit.role !== 'user#0') return;
+    var albums = artistAlbums(pathFid('artist'));
+    if (!albums.length) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+    interactivePicker(albums, hit.el);
+  }, true);
+
+  function interactivePicker(albums, button) {
+    // Monitored albums that need something first, then the other monitored ones, then unmonitored;
+    // newest first within each group.
+    function group(a) { return !a.monitored ? 2 : isComplete(stats(a)) ? 1 : 0; }
+    var list = albums.slice().sort(function (x, y) {
+      return group(x) - group(y) || (releaseTime(y) || 0) - (releaseTime(x) || 0);
+    });
+    var rows = list.map(function (a) {
+      var st = stats(a);
+      var t = releaseTime(a);
+      var meta = [t !== null ? new Date(t).getUTCFullYear() : '', a.albumType, st.have + ' / ' + st.total + ' tracks', a.monitored ? '' : 'unmonitored']
+        .filter(Boolean).join(' · ');
+      // In the download queue: not searched again (as its own Search and Interactive Search buttons).
+      var queued = isActiveDl(dlState(a.id));
+      return '<li class="av-pick-row"><div class="av-pick-main"><b>' + esc(a.title) + '</b> ' + dlChip(a.id).replace(' data-av-queue', '') +
+        '<div class="av-meta">' + esc(meta) + '</div></div>' +
+        '<button type="button" class="av-abtn ' + cls('Button-button') + ' ' + cls('Button-default') + '" data-pick-album="' + esc(a.foreignAlbumId) + '"' +
+        (queued ? ' disabled title="' + esc(QUEUE_LOCK_TIP) + '"' : '') + '>Search</button></li>';
+    }).join('');
+    openDialog({
+      title: 'Interactive Search: which album?',
+      body: '<p class="av-dlg-note">Lidarr\'s artist-wide search looks only for the artist name, which on Soulseek mostly finds ' +
+          'unrelated folders. Choose an album to search for it. (Turn off in Albums → Options.)</p>' +
+        '<ul class="av-pick-list">' + rows + '</ul>',
+      foot: actionButton('cancel', 'Cancel', 'default') + actionButton('artist', 'Whole Artist (artist name only)', 'default'),
+      focus: ['[data-pick-album]:not([disabled])'],
+      onClick: function (e, dlg) {
+        var pick = e.target.closest && e.target.closest('[data-pick-album]');
+        if (!pick || pick.disabled) return;
+        dlg.close();
+        openInteractive = { fid: pick.getAttribute('data-pick-album'), at: Date.now() };
+        navigate('/album/' + openInteractive.fid);
+      },
+      onAction: function (act, dlg) {
+        dlg.close();
+        if (act === 'artist' && button && document.contains(button)) {
+          bypassArtistInteractive = true;
+          try { button.click(); } finally { bypassArtistInteractive = false; }
+        }
+      }
+    });
+  }
+
+  // After picking an album: open its Interactive Search once the album page's toolbar is there.
+  function openPendingInteractive() {
+    if (!openInteractive) return;
+    if (Date.now() - openInteractive.at > 15000) { openInteractive = null; return; }
+    if (pathFid('album') !== openInteractive.fid) return;
+    var a = albumByFid(openInteractive.fid);
+    if (a && isActiveDl(dlState(a.id))) { openInteractive = null; return; } // in the queue: not searched
+    var btn = findToolbarButton('user#0');
+    if (!btn || isDisabledBtn(btn)) return;
+    openInteractive = null;
+    btn.click();
+  }
+
+  // Wanted's "Search All" first asks for confirmation: say what happens once the user confirms.
+  var pendingSearchAll = null; // { target, at }
+
+  document.addEventListener('click', function (e) {
+    if (!e.target || !e.target.closest) return;
+    if (!data.albums || !data.rulesActive) return;
+    var target = searchTarget(e.target);
+    if (!target) return;
+    var hit = toolbarHit(e.target);
+    if (hit && /^\/wanted\//.test(relPath()) && hit.role === 'magnifying-glass#1') {
+      pendingSearchAll = { target: target, at: Date.now() };
+      return;
+    }
+    Promise.resolve(target()).then(noteBeforeSearch, function () {});
+  }, true);
+
+  // The confirmation's last footer button is "Search"; anything else (Cancel, close) drops it.
+  document.addEventListener('click', function (e) {
+    if (!pendingSearchAll || !e.target || !e.target.closest) return;
+    var footerCls = cls('ModalFooter-modalFooter');
+    var footer = footerCls && e.target.closest('.' + footerCls);
+    var btn = e.target.closest('button');
+    if (!footer || !btn) return;
+    var p = pendingSearchAll;
+    pendingSearchAll = null;
+    var buttons = footer.querySelectorAll('button');
+    if (btn !== buttons[buttons.length - 1] || Date.now() - p.at > 120000) return;
+    Promise.resolve(p.target()).then(noteBeforeSearch, function () {});
+  }, true);
+
+  // ---------------------------------------------------------------- headers, Wanted, artist index
+
+  // The row of labels in an album/artist page header. Its container has no class of its own in
+  // current Lidarr builds, so go by the labels' class.
+  function labelBox(prefix) {
+    var c = cls(prefix + '-detailsLabel');
+    if (!c) return null;
+    var label = Array.prototype.slice.call(document.querySelectorAll('.' + c)).filter(function (l) {
+      return notOurs(l) && !l.classList.contains('av-hdr');
+    })[0];
+    return label ? label.parentElement : null;
+  }
+
+  function headerSlot(box, slot) {
+    return box.querySelector(':scope > .av-hdr[data-av-slot="' + (slot || 'rel') + '"]');
+  }
+
+  function dropHeaderLabel(box, slot) {
+    var el = headerSlot(box, slot);
+    if (el) el.remove();
+  }
+
+  function headerLabel(box, prefix, kind, key, tip, html, slot) {
+    var el = headerSlot(box, slot);
+    if (el && el.getAttribute('data-av-key') === key) return;
+    ensureStyle();
+    if (!el) {
+      el = document.createElement('span');
+      el.setAttribute('data-av-slot', slot || 'rel');
+      // The release label comes first, the download label after it.
+      var dl = slot === 'dl' ? null : headerSlot(box, 'dl');
+      box.insertBefore(el, dl);
+    }
+    el.className = ['av-hdr', slot === 'dl' ? 'av-hdr-dl' : '', cls('Label-label'), cls('Label-large'), cls('Label-' + kind), cls(prefix + '-detailsLabel')].filter(Boolean).join(' ');
+    el.setAttribute('data-av-key', key);
+    el.setAttribute('data-av-kind', kind);
+    el.title = tip;
+    el.innerHTML = html;
+  }
+
+  // Album page: the selected release and whether it's the rules pick, next to Lidarr's labels.
+  function decorateAlbumHeader() {
+    var fid = pathFid('album');
+    var box = fid && labelBox('AlbumDetails');
+    if (!box) return;
+    if (!needAlbums()) return;
+    var a = albumByFid(fid);
+    albumDlLabel(box, a);
+    var v = a && data.verdicts[a.id];
+    var r = a && selectedRelease(a);
+    if (!v || !r) {
+      dropHeaderLabel(box, 'rel');
+      return;
+    }
+    var w = wrongRelease(a);
+    var fixed = !managed(a);
+    var rulesPick = relById(a, v.preferredReleaseId);
+    var onPick = rulesPick && rulesPick.id === r.id;
+    var fallback = !w && !fixed && (v.failingReleaseIds || []).indexOf(r.id) >= 0;
+    var kind = w ? 'warning' : fallback || fixed ? 'default' : 'success';
+    var state = w ? '⚠ Not the rules pick' : fixed ? '📌 Fixed release' : fallback ? '★ Fallback pick' : '★ Rules pick';
+    var tip = w ? mismatchText(a)
+      : (fixed ? 'Auto Release is off: the release stays fixed. The rules leave it alone, and Lidarr imports only this release.' +
+          (rulesPick && !onPick ? ' Rules pick: ' + releaseOption(a, rulesPick) + '.' : onPick ? ' It is also the rules pick.' : '')
+        : fallback ? fallbackWhy(a)
+        : 'This is the rules pick.') + '\n\n' + releaseTooltip(a, r);
+    var html = '<span>Release: ' + esc(releaseText(r) || r.title) + '</span><span>' + esc(state) + '</span>' +
+      (w ? '<button type="button" data-av-fix="' + a.id + '">Use rules pick…</button>'
+        : fixed ? '<button type="button" data-av-manage="' + a.id + '" title="Turn Auto Release on: the release rules manage this album' +
+          (rulesPick && !onPick ? ' and switch it to their pick if the files can move along' : '') + '.">Let the rules manage it</button>' : '');
+    headerLabel(box, 'AlbumDetails', kind, JSON.stringify([a.id, r.id, kind, tip, !!autoBusy[a.id]]), tip, html);
+  }
+
+  // Artist page: how many of the artist's albums are on the wrong release.
+  function decorateArtistHeader() {
+    var fid = pathFid('artist');
+    var box = fid && labelBox('ArtistDetails');
+    if (!box) return;
+    if (!needAlbums()) return;
+    var albums = artistAlbums(fid);
+    artistDlLabel(box, albums);
+    var checked = albums.filter(function (a) { return data.verdicts[a.id]; });
+    if (!checked.length) {
+      dropHeaderLabel(box, 'rel');
+      return;
+    }
+    var bad = wrongOf(albums);
+    var kind = bad.length ? 'warning' : 'success';
+    var tip = bad.length
+      ? 'Not on the rules pick:\n' + bad.slice(0, 15).map(function (a) {
+        return '• ' + a.title + (stats(a).have ? ' (downloaded)' : '');
+      }).join('\n') + (bad.length > 15 ? '\n… and ' + (bad.length - 15) + ' more' : '')
+      : plural(checked.length, 'album') + ' checked against your release rules.';
+    var html = bad.length
+      ? '<span>⚠ ' + esc(plural(bad.length, 'album')) + ' on the wrong release</span><button type="button" data-av-fix="' +
+        bad.map(function (a) { return a.id; }).join(',') + '">Fix…</button>'
+      : '<span>★ All releases match your release rules</span>';
+    headerLabel(box, 'ArtistDetails', kind, JSON.stringify([kind, tip]), tip, html);
+  }
+
+  // Album page: "Downloading 45%" / "Import failed" … while the album is in the download queue.
+  function albumDlLabel(box, a) {
+    var st = a && dlState(a.id);
+    if (!st) { dropHeaderLabel(box, 'dl'); return; }
+    var d = st.main;
+    var kind = d.kind === 'failed' ? 'danger' : d.kind === 'importFailed' || d.warn ? 'warning' : d.kind === 'queued' ? 'default' : 'info';
+    var text = dlText(d) +
+      (d.kind === 'downloading' && timeLeft(d.item.timeleft) ? ' · ' + timeLeft(d.item.timeleft) + ' left' : '') + (d.warn ? ' ⚠' : '');
+    var tip = dlTip(st);
+    headerLabel(box, 'AlbumDetails', kind, JSON.stringify(['dl', kind, text, tip]), tip,
+      '<span data-av-queue>' + dlIcon(d.kind) + ' ' + esc(text) + '</span>', 'dl');
+    headerSlot(box, 'dl').setAttribute('data-av-queue', '');
+  }
+
+  // Artist page: how many of the artist's albums are in the download queue.
+  function artistDlLabel(box, albums) {
+    var states = albums.map(function (a) { var st = dlState(a.id); return st && { a: a, st: st }; }).filter(Boolean);
+    if (!states.length) { dropHeaderLabel(box, 'dl'); return; }
+    var bad = states.filter(function (x) { return dlFailed(x.st.main.kind); });
+    var kind = bad.length ? 'warning' : 'info';
+    var text = plural(states.length, 'album') + ' in the download queue' + (bad.length ? ' · ⚠ ' + bad.length + ' failed' : '');
+    var tip = states.map(function (x) { return '• ' + x.a.title + ': ' + dlText(x.st.main); }).join('\n') + '\n\nClick to open Activity → Queue.';
+    headerLabel(box, 'ArtistDetails', kind, JSON.stringify(['dl', kind, text, tip]), tip, '<span>' + ARC + ' ' + esc(text) + '</span>', 'dl');
+    headerSlot(box, 'dl').setAttribute('data-av-queue', '');
+  }
+
+  // Album page track list: Lidarr's queue items are per album, so its track Status shows "missing"
+  // while the album downloads. Missing tracks of a queued album get the download icon instead.
+  function decorateAlbumTracks() {
+    var fid = pathFid('album');
+    var statusCls = fid && cls('TrackRow-status');
+    if (!statusCls) return;
+    var cells = Array.prototype.slice.call(document.querySelectorAll('td.' + statusCls)).filter(notOurs);
+    if (!cells.length || !needAlbums()) return;
+    ensureStyle();
+    var a = albumByFid(fid);
+    cells.forEach(function (td) {
+      var box = td.firstElementChild && td.firstElementChild.tagName === 'DIV' ? td.firstElementChild : td;
+      // The "missing" marker: an icon in a titled span (a downloaded track shows its quality label).
+      var missing = Array.prototype.slice.call(box.children).filter(function (c) {
+        return c.tagName === 'SPAN' && !c.classList.contains('av-dl-ext') && c.title && c.querySelector('svg');
+      })[0];
+      placeDl(box, missing && a ? a.id : 0, missing, true);
+    });
+  }
+
+  // Album page toolbar: "Search Album" (the first button) is where Lidarr shows its search spinner;
+  // "Interactive Search" doesn't search while the album is in the download queue (queueLock).
+  function decorateAlbumToolbar() {
+    var fid = pathFid('album');
+    var section = fid && q('PageToolbarSection-left');
+    var c = section && cls('PageToolbarButton-toolbarButton');
+    if (!c) return;
+    var btn = findToolbarButton('magnifying-glass#0') || section.querySelector('button.' + c);
+    if (btn && !(btn.hasAttribute('data-av-dlbtn') || btn.querySelector(':scope > svg[data-icon="magnifying-glass"], :scope > svg.fa-spin'))) btn = null;
+    var ibtn = findToolbarButton('user#0');
+    if ((!btn && !ibtn) || !needAlbums()) return;
+    var a = albumByFid(fid);
+    if (btn) dlButton(btn, a && a.id, true);
+    if (ibtn) queueLock(ibtn, a && a.id);
+  }
+
+  // Wanted → Missing / Cutoff Unmet: ⚠ before the album title of wrong-release rows.
+  function decorateWanted() {
+    if (!/^\/wanted\//.test(relPath())) return;
+    var rows = albumRows();
+    if (!rows.length || !needAlbums()) return;
+    ensureStyle();
+    rows.forEach(function (tr) {
+      var link = tr.querySelector('td a[href*="/album/"]');
+      var a = albumOfRow(tr);
+      var sbtn = rowSearchButton(tr);
+      var spinning = sbtn ? dlButton(sbtn, a && a.id) : false;
+      placeDl(link.parentNode, a && !spinning ? a.id : 0);
+      var ibtn = rowInteractiveButton(tr);
+      if (ibtn) queueLock(ibtn, a && a.id);
+      // Auto Release checkbox, left of the search buttons (header: left of Lidarr's last column).
+      var searchCell = rowSearchCell(tr);
+      if (searchCell && data.rulesActive) {
+        var head = headRow(tr);
+        var lastTh = head && Array.prototype.slice.call(head.cells).filter(notOurCell).pop();
+        placeAutoCell(tr, a, searchCell, 'av-wanted-auto', lastTh);
+      }
+      var mark = link.parentNode.querySelector(':scope > .av-wmark');
+      if (!a || !wrongRelease(a)) { if (mark) mark.remove(); return; }
+      if (!mark) {
+        mark = document.createElement('span');
+        mark.className = 'av-wmark';
+        mark.textContent = '⚠';
+        link.parentNode.insertBefore(mark, link);
+      }
+      if (mark.getAttribute('data-av-fix') !== String(a.id)) mark.setAttribute('data-av-fix', String(a.id));
+      var tip = mismatchText(a) + '\n\nClick to switch to the rules pick.';
+      if (mark.title !== tip) mark.title = tip;
+    });
+  }
+
+  // Library (artist view): wrong-release count per artist on posters, banners, overview and table.
+  var wrongCounts = { albums: null, verdicts: null, mismatch: null, counts: {} };
+
+  function wrongCountsByArtist() {
+    if (wrongCounts.albums !== data.albums || wrongCounts.verdicts !== data.verdicts || wrongCounts.mismatch !== data.mismatch) {
+      var counts = {};
+      (data.albums || []).forEach(function (a) {
+        if (a.artist && wrongRelease(a)) counts[a.artist.foreignArtistId] = (counts[a.artist.foreignArtistId] || 0) + 1;
+      });
+      wrongCounts = { albums: data.albums, verdicts: data.verdicts, mismatch: data.mismatch, counts: counts };
+    }
+    return wrongCounts.counts;
+  }
+
+  // Artist foreign id -> titles of its albums in the download queue (and how many failed).
+  function queuedByArtist() {
+    var out = {};
+    Object.keys(data.queue).forEach(function (id) {
+      var a = byId(Number(id));
+      var st = a && a.artist && dlState(a.id);
+      if (!st) return;
+      var e = out[a.artist.foreignArtistId] = out[a.artist.foreignArtistId] || { n: 0, failed: 0, lines: [] };
+      e.n++;
+      if (dlFailed(st.main.kind)) e.failed++;
+      e.lines.push('• ' + a.title + ': ' + dlText(st.main));
+    });
+    return out;
+  }
+
+  function indexDlBadge(host, link, overlay, q) {
+    var badge = host.querySelector(':scope > .av-ibadge-dl');
+    if (!q) { if (badge) badge.remove(); return; }
+    if (!badge) {
+      badge = document.createElement('span');
+      badge.className = 'av-ibadge av-ibadge-dl' + (overlay ? ' av-ibadge-over' : '');
+      badge.setAttribute('data-av-queue', '');
+      if (overlay) host.appendChild(badge); else host.insertBefore(badge, link);
+    }
+    badge.classList.toggle('av-ibadge-dlbad', q.failed === q.n);
+    var html = (q.failed === q.n ? '⚠' : ARC) + ' ' + q.n + (q.failed && q.failed < q.n ? ' ⚠' : '');
+    if (badge.__avHtml !== html) { badge.__avHtml = html; badge.innerHTML = html; }
+    var tip = plural(q.n, 'album') + ' in the download queue:\n' + q.lines.join('\n') + '\n\nClick to open Activity → Queue.';
+    if (badge.title !== tip) badge.title = tip;
+  }
+
+  function decorateArtistIndex() {
+    if (!isLibrary() || isOurView()) return;
+    var links = Array.prototype.slice.call(document.querySelectorAll('a[href*="/artist/"]')).filter(function (l) {
+      return notOurs(l) && (/ArtistIndex(Poster|Banner|Overview)-link/.test(l.className) || l.closest('[class*="ArtistIndexRow-"]'));
+    });
+    if (!links.length || !needAlbums()) return;
+    ensureStyle();
+    var counts = wrongCountsByArtist();
+    var queued = queuedByArtist();
+    links.forEach(function (link) {
+      var overlay = /ArtistIndex(Poster|Banner|Overview)-link/.test(link.className);
+      var host = overlay ? link : link.parentNode;
+      var fid = fidFrom(link.getAttribute('href'), 'artist');
+      indexDlBadge(host, link, overlay, queued[fid]);
+      var badge = host.querySelector(':scope > .av-ibadge:not(.av-ibadge-dl)');
+      var n = counts[fid] || 0;
+      if (!n) { if (badge) badge.remove(); return; }
+      if (!badge) {
+        badge = document.createElement('span');
+        badge.className = 'av-ibadge' + (overlay ? ' av-ibadge-over' : '');
+        if (overlay) host.appendChild(badge); else host.insertBefore(badge, link);
+      }
+      var text = '⚠ ' + n;
+      if (badge.textContent !== text) badge.textContent = text;
+      var tip = plural(n, 'album') + ' not on the rules pick';
+      if (badge.title !== tip) badge.title = tip;
+    });
+  }
+
+  // ---------------------------------------------------------------- Manual Import summary
+
+  // Props of the React component that rendered a DOM node (walks up the fiber tree until test()
+  // accepts the props). Read-only; used where Lidarr keeps the data out of the DOM.
+  function reactProps(el, test) {
+    var key = Object.keys(el).filter(function (k) {
+      return k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactInternalInstance$') === 0;
+    })[0];
+    for (var f = key && el[key], i = 0; f && i < 25; f = f.return, i++) {
+      var props = f.memoizedProps;
+      if (props && typeof props === 'object' && test(props)) return props;
+    }
+    return null;
+  }
+
+  // Manual Import: per album, the release the import will use, its track count and how many of
+  // its tracks the selected files cover (from each row's props: album, albumReleaseId, tracks).
+  function decorateManualImport() {
+    var box = document.querySelector('[class*="InteractiveImportModalContent-filterContainer"]');
+    if (!box) return;
+    var body = box.parentNode;
+    var groups = {};
+    var order = [];
+    Array.prototype.slice.call(body.querySelectorAll('tbody tr')).forEach(function (tr) {
+      var p = reactProps(tr, function (x) { return 'albumReleaseId' in x && 'isSelected' in x; });
+      if (!p || !p.album) return;
+      var g = groups[p.album.id];
+      if (!g) {
+        g = groups[p.album.id] = { album: p.album, release: null, files: 0, tracks: {}, noTrack: 0 };
+        order.push(p.album.id);
+      }
+      if (p.isSelected) {
+        g.files++;
+        (p.tracks || []).forEach(function (t) { g.tracks[t.id] = true; });
+        if (!(p.tracks || []).length) g.noTrack++;
+        if (p.albumReleaseId) g.release = p.albumReleaseId;
+      } else if (!g.release && p.albumReleaseId) {
+        g.release = p.albumReleaseId;
+      }
+    });
+
+    var panel = box.querySelector(':scope > .av-mi');
+    if (!order.length) { if (panel) panel.remove(); return; }
+    ensureStyle();
+    needAlbums(); // for the rules markers; the summary itself works without
+    // Albums added since our list was loaded: reload (at most every 30s) to get their verdicts.
+    if (data.albums && order.some(function (id) { return !byId(id); }) && !data.loading && Date.now() - needLoadAt > 30000) {
+      needLoadAt = Date.now();
+      loadAlbums(true).then(schedule);
+    }
+    var html = order.map(function (id) {
+      var g = groups[id];
+      var known = byId(id);
+      var releases = (g.album.releases && g.album.releases.length ? g.album.releases : known && known.releases) || [];
+      var r = releases.filter(function (x) { return x.id === g.release; })[0];
+      var need = r ? r.trackCount : 0;
+      var have = Object.keys(g.tracks).length;
+      var kind = !g.files ? '' : !need ? 'av-mi-warn' : have === need && !g.noTrack ? 'av-mi-ok' : have > need ? 'av-mi-bad' : 'av-mi-warn';
+      var v = data.verdicts[id];
+      var rules = !v || !r ? '' : known && !managed(known) ? ' <span class="av-mi-pick" title="Auto Release is off: the plugin keeps the release you choose.">📌 fixed release</span>'
+        : r.id === v.preferredReleaseId ? ' <span class="av-mi-pick">★ rules pick</span>'
+        : ' <span class="av-mi-notpick" title="' + esc('Rules pick: ' + (function () {
+          var pick = releases.filter(function (x) { return x.id === v.preferredReleaseId; })[0];
+          return pick ? releaseOption(known || g.album, pick) : '?';
+        })() + '.\nChoosing this release in "Select Album Release" turns Auto Release off, and the plugin keeps it. ' +
+          'Otherwise the album switches to the rules pick after the import if it has the same songs.') +
+          '">⚠ not the rules pick</span>';
+      return '<div class="av-mi-row ' + kind + '"><b>' + esc(g.album.title) + '</b> — ' +
+        (r ? 'Release: ' + esc(releaseOption(g.album, r)) + rules : 'no release selected') +
+        '<span class="av-mi-count">' + (need ? have + ' / ' + need + ' tracks' : have + ' tracks') + ' selected' +
+        (g.noTrack ? ', ' + plural(g.noTrack, 'file') + ' without a track' : '') + '</span></div>';
+    }).join('');
+    if (!panel) {
+      panel = document.createElement('div');
+      panel.className = 'av-mi';
+      box.insertBefore(panel, box.firstChild);
+    }
+    if (panel.getAttribute('data-av-key') !== html) {
+      panel.setAttribute('data-av-key', html);
+      panel.innerHTML = html;
+    }
+  }
+
+  // ---------------------------------------------------------------- Unmapped Files: rescan
+
+  // Like Lidarr's "Add Missing" (RescanFolders, skipping files that are already matched), but
+  // without adding new artists: unmapped files are only matched against the existing library.
+  var RESCAN_ICON = '<path fill="none" stroke="currentColor" stroke-width="56" stroke-linecap="round" d="M432 256a176 176 0 1 1-52-125"/>' +
+    '<path fill="currentColor" d="M456 40v176H280z"/>';
+  var rescanBusy = false;
+
+  function decorateUnmapped() {
+    if (relPath() !== '/unmapped') return;
+    var bar = q('PageToolbar-toolbar');
+    var tpl = bar && qa('PageToolbarButton-toolbarButton', bar).filter(function (b) { return !b.classList.contains('av-rescan'); })[0];
+    if (!tpl) return;
+    var btn = bar.querySelector('.av-rescan');
+    if (!btn) {
+      ensureStyle();
+      btn = tpl.cloneNode(true);
+      btn.classList.add('av-rescan');
+      btn.removeAttribute('disabled');
+      Array.prototype.slice.call(btn.classList).forEach(function (c) { if (/isDisabled/.test(c)) btn.classList.remove(c); });
+      var svg = btn.querySelector('svg');
+      if (svg) {
+        svg.setAttribute('viewBox', '0 0 512 512');
+        svg.innerHTML = RESCAN_ICON;
+      }
+      setFirstText(btn, 'Rescan Unmapped');
+      btn.title = 'Match the unmapped files to the albums in your library again (doesn\'t add artists)';
+      btn.addEventListener('click', function (e) {
+        e.preventDefault();
+        rescanUnmapped(btn);
+      });
+      tpl.parentNode.insertBefore(btn, tpl);
+    }
+    btn.classList.toggle('av-busy-btn', rescanBusy);
+  }
+
+  function unmappedCount() {
+    return api('GET', '/trackfile?unmapped=true').then(function (r) { return r.json(); }).then(function (f) { return f.length; });
+  }
+
+  function rescanUnmapped(btn) {
+    if (rescanBusy) return;
+    rescanBusy = true;
+    btn.classList.add('av-busy-btn');
+    var before = 0;
+    unmappedCount()
+      .then(function (n) {
+        before = n;
+        return api('POST', '/command', { name: 'RescanFolders', filter: 'matched', addNewArtists: false });
+      })
+      .then(function (r) { return r.json(); })
+      .then(function (cmd) { return waitForCommand(cmd.id, 600); })
+      .then(unmappedCount)
+      .then(function (after) {
+        var matched = before - after;
+        toast('Rescan finished: ' + (matched > 0 ? plural(matched, 'file') + ' matched, ' : 'no new matches, ') +
+          plural(after, 'unmapped file') + ' left.', 'ok');
+        invalidate();
+      })
+      .catch(function (e) { toast('Rescan failed: ' + (e.message || e), 'error'); })
+      .then(function () {
+        rescanBusy = false;
+        var b = document.querySelector('.av-rescan');
+        if (b) b.classList.remove('av-busy-btn');
+      });
+  }
+
+  var DECORATORS = [
+    ensureSidebarItem, injectViewMenuItem, decorateArtistIndex,
+    decorateArtistPage, decorateArtistHeader,
+    decorateAlbumHeader, decorateAlbumTracks, decorateAlbumToolbar, openPendingInteractive,
+    decorateEditRelease, decorateAutoSwitch, decorateManualImport,
+    decorateWanted, decorateUnmapped,
+    decorateRulesForm, decorateRulesLinks
+  ];
+
+  function sync() {
+    if (!q('Page-main')) return;
+    // Each on its own, so one page's hook failing doesn't take the others down.
+    DECORATORS.forEach(function (fn) {
+      try { fn(); } catch (e) { if (window.console) console.warn('[AlbumManager]', fn.name, e); }
+    });
+    try {
+      if (isLibrary() && isOurView()) mount();
+      else unmount();
+    } catch (e) {
+      if (window.console) console.warn('[AlbumManager]', e);
+    }
+  }
+
+  var scheduled = false;
+  function schedule() {
+    if (scheduled) return;
+    scheduled = true;
+    requestAnimationFrame(function () {
+      scheduled = false;
+      sync();
+    });
+  }
+
+  // Injected as soon as the script loads, so Lidarr's Rating column on artist pages
+  // never renders visibly. Pure CSS: matches album rows by their link and the rating by
+  // its CSS-module class prefix; the header is hidden by matching column position.
+  function ensureEarlyStyle() {
+    if (document.getElementById('av-early-style')) return;
+    var star = '[class*="StarRating-starRating"]';
+    var rules = ['tbody tr:has(a[href*="/album/"]) > td:has(' + star + '){display:none !important}'];
+    for (var n = 1; n <= 20; n++) {
+      rules.push('table:has(> tbody > tr:has(a[href*="/album/"]) > td:nth-child(' + n + ') ' + star + ') > thead > tr > th:nth-child(' + n + '){display:none !important}');
+    }
+    var el = document.createElement('style');
+    el.id = 'av-early-style';
+    // One rule per insert: a browser without :has() drops just that rule, not the sheet.
+    (document.head || document.documentElement).appendChild(el);
+    rules.forEach(function (r) { try { el.sheet.insertRule(r, el.sheet.cssRules.length); } catch (e) {} });
+  }
+  ensureEarlyStyle();
+  hookWebSocket();
+  hookXhr();
+  flushReleaseQueue();
+
+  // Our own nodes: DOM changes inside them don't need a sync.
+  var OWN_NODES = '#av-root, .av-menu, .av-modal-bg, #av-toasts, .av-artist-rel, .av-artist-auto, .av-wanted-auto, ' +
+    '.av-relnote, .av-hdr, .av-rr-info, .av-mi, .av-dl-ext, .av-ibadge, .av-auto-note';
+
+  function start() {
+    new MutationObserver(function (records) {
+      for (var i = 0; i < records.length; i++) {
+        var t = records[i].target;
+        if (!(t.closest && t.closest(OWN_NODES))) { schedule(); return; }
+      }
+    }).observe(document.body, { childList: true, subtree: true });
+    schedule();
+    loadQueue();
+  }
+
+  if (document.body) start();
+  else document.addEventListener('DOMContentLoaded', start);
+})();

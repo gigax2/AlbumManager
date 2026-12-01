@@ -1,0 +1,367 @@
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Lidarr.Plugin.AlbumManager.Rules;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using NzbDrone.Core.Configuration;
+
+namespace Lidarr.Plugin.AlbumManager
+{
+    // Lidarr registers every type in a plugin assembly with its DI container, so ASP.NET Core
+    // picks this filter up and lets us put middleware in front of Lidarr's own pipeline.
+    // It runs before UsePathBase, so request paths still include any configured UrlBase.
+    public sealed class AlbumManagerStartupFilter : IStartupFilter
+    {
+        private const string AssetPrefix = "/albummanager/";
+
+        // Loader reads urlBase from the page so it works behind a reverse proxy sub-path. data-repo: the
+        // plugin's GitHub repository, for the release rules' "More Info" links (Lidarr points those at
+        // its own wiki, built from the implementation name).
+        private const string Loader =
+            "<script>(function(){var s=document.createElement('script');" +
+            "s.src=((window.Lidarr&&window.Lidarr.urlBase)||'')+'/albummanager/albummanager.js?v=" + "{VERSION}" + "';" +
+            "s.setAttribute('data-repo',{REPO});" +
+            "document.head.appendChild(s);})();</script>";
+
+        // Content hash of the script, so every build gets a new URL and browsers (notably
+        // mobile Chrome, which restores tabs from cache) can't keep running an old copy.
+        private static readonly string Version = ComputeVersion();
+
+        private static string ComputeVersion()
+        {
+            var assembly = typeof(AlbumManagerStartupFilter).Assembly;
+            try
+            {
+                using var stream = assembly.GetManifestResourceStream("AlbumManager.albummanager.js");
+                if (stream != null)
+                {
+                    return Convert.ToHexString(SHA256.HashData(stream)).Substring(0, 12).ToLowerInvariant();
+                }
+            }
+            catch (IOException)
+            {
+            }
+
+            return assembly.GetName().Version?.ToString() ?? "0";
+        }
+
+        private const string ApiPrefix = "/albummanager/api/";
+
+        private static readonly JsonSerializerOptions Json = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+
+        private static IServiceProvider _services;
+
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+        {
+            _services = app.ApplicationServices;
+            app.Use(HandleAsync);
+            next(app);
+        };
+
+        private static async Task HandleAsync(HttpContext context, Func<Task> next)
+        {
+            var path = context.Request.Path.Value ?? string.Empty;
+
+            var apiIndex = path.IndexOf(ApiPrefix, StringComparison.OrdinalIgnoreCase);
+            if (apiIndex >= 0)
+            {
+                await ServeApiAsync(context, path.Substring(apiIndex + ApiPrefix.Length));
+                return;
+            }
+
+            if (!HttpMethods.IsGet(context.Request.Method) && !HttpMethods.IsHead(context.Request.Method))
+            {
+                await next();
+                return;
+            }
+
+            // Interactive search (GET /api/v1/release?albumId= or ?artistId=): match the release first,
+            // as SearchReleaseGuard does for the search commands. Only for requests carrying the API key
+            // (Lidarr's UI sends it), since this middleware runs before Lidarr's authentication.
+            if (path.EndsWith("/api/v1/release", StringComparison.OrdinalIgnoreCase) && HasValidApiKey(context))
+            {
+                ApplyRulesBeforeInteractiveSearch(context);
+            }
+
+            var assetIndex = path.IndexOf(AssetPrefix, StringComparison.OrdinalIgnoreCase);
+            if (assetIndex >= 0)
+            {
+                await ServeAssetAsync(context, path.Substring(assetIndex + AssetPrefix.Length));
+                return;
+            }
+
+            if (IsApiOrStaticPath(path))
+            {
+                await next();
+                return;
+            }
+
+            await InjectAsync(context, next);
+        }
+
+        private static bool IsApiOrStaticPath(string path)
+        {
+            if (path.Contains("/api/", StringComparison.OrdinalIgnoreCase) ||
+                path.Contains("/feed/", StringComparison.OrdinalIgnoreCase) ||
+                path.Contains("/content/", StringComparison.OrdinalIgnoreCase) ||
+                path.Contains("/mediacover/", StringComparison.OrdinalIgnoreCase) ||
+                path.Contains("/signalr/", StringComparison.OrdinalIgnoreCase) ||
+                path.EndsWith("/login", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            // Anything with a file extension (js, css, map, png, ico, json...) is not the SPA shell.
+            var lastSegment = path.Substring(path.LastIndexOf('/') + 1);
+            return lastSegment.Contains('.');
+        }
+
+        private static async Task InjectAsync(HttpContext context, Func<Task> next)
+        {
+            // Make sure the inner response compression middleware leaves the body readable.
+            context.Request.Headers.Remove("Accept-Encoding");
+
+            var originalBody = context.Response.Body;
+            using var buffer = new MemoryStream();
+            context.Response.Body = buffer;
+
+            try
+            {
+                await next();
+            }
+            finally
+            {
+                context.Response.Body = originalBody;
+            }
+
+            var body = buffer.ToArray();
+            var response = context.Response;
+
+            // Upgraded/streamed responses (websockets, long polling) have already sent headers:
+            // pass whatever was buffered through untouched.
+            if (response.HasStarted)
+            {
+                if (body.Length > 0)
+                {
+                    await originalBody.WriteAsync(body);
+                }
+
+                return;
+            }
+
+            if (response.StatusCode == StatusCodes.Status200OK &&
+                response.ContentType?.StartsWith("text/html", StringComparison.OrdinalIgnoreCase) == true &&
+                !response.Headers.ContainsKey("Content-Encoding"))
+            {
+                var html = Encoding.UTF8.GetString(body);
+                var marker = html.IndexOf("</head>", StringComparison.OrdinalIgnoreCase);
+
+                if (marker >= 0 && html.Contains("window.Lidarr", StringComparison.Ordinal))
+                {
+                    html = html.Insert(marker, Loader.Replace("{VERSION}", Version).Replace("{REPO}", JsonSerializer.Serialize(AlbumManagerPlugin.RepositoryUrl)));
+                    body = Encoding.UTF8.GetBytes(html);
+                }
+            }
+
+            response.ContentLength = body.Length;
+            if (!HttpMethods.IsHead(context.Request.Method))
+            {
+                await originalBody.WriteAsync(body);
+            }
+        }
+
+        // Small JSON API for the frontend. This middleware runs before Lidarr's authentication,
+        // so every call must carry Lidarr's API key (the frontend reads it from initialize.json).
+        private static async Task ServeApiAsync(HttpContext context, string name)
+        {
+            if (!HasValidApiKey(context))
+            {
+                context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                return;
+            }
+
+            object payload;
+            var post = HttpMethods.IsPost(context.Request.Method);
+            switch (name)
+            {
+                case "release-check" when !post:
+                    payload = _services.GetRequiredService<IReleaseRulesService>().Check();
+                    break;
+
+                // Sent with fetch keepalive, so it completes even when the page is left or reloaded.
+                case "set-release" when post:
+                    SetReleaseRequest request;
+                    try
+                    {
+                        request = await JsonSerializer.DeserializeAsync<SetReleaseRequest>(context.Request.Body, Json);
+                    }
+                    catch (JsonException)
+                    {
+                        request = null;
+                    }
+
+                    if (request == null || request.AlbumId <= 0 || request.ReleaseId <= 0)
+                    {
+                        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                        return;
+                    }
+
+                    SetReleaseResult set;
+                    try
+                    {
+                        set = _services.GetRequiredService<IReleaseRulesService>().SetRelease(request.AlbumId, request.ReleaseId, request.RemoveFiles);
+                    }
+                    catch (Exception ex)
+                    {
+                        // e.g. a file that can't be deleted; tell the UI why.
+                        context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+                        context.Response.ContentType = "application/json; charset=utf-8";
+                        await context.Response.WriteAsync(JsonSerializer.Serialize(new { error = ex.Message }, Json));
+                        return;
+                    }
+
+                    if (set == null)
+                    {
+                        context.Response.StatusCode = StatusCodes.Status404NotFound;
+                        return;
+                    }
+
+                    // "Confirm & Search": search right away (SearchReleaseGuard keeps the chosen release).
+                    var searched = false;
+                    if (request.Search)
+                    {
+                        _services.GetRequiredService<NzbDrone.Core.Messaging.Commands.IManageCommandQueue>()
+                            .Push(new NzbDrone.Core.IndexerSearch.AlbumSearchCommand { AlbumIds = new List<int> { request.AlbumId } });
+                        searched = true;
+                    }
+
+                    payload = new { ok = true, set.Mode, set.Files, set.Removed, set.Managed, set.TracklistDiffers, set.Unmapped, searched };
+                    break;
+
+                // "Auto Release" checkboxes: Lidarr's Automatically Switch Release flag = the rules manage the album.
+                case "set-managed" when post:
+                    SetManagedRequest managedRequest;
+                    try
+                    {
+                        managedRequest = await JsonSerializer.DeserializeAsync<SetManagedRequest>(context.Request.Body, Json);
+                    }
+                    catch (JsonException)
+                    {
+                        managedRequest = null;
+                    }
+
+                    if (managedRequest?.AlbumIds == null || managedRequest.AlbumIds.Count == 0)
+                    {
+                        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                        return;
+                    }
+
+                    try
+                    {
+                        var managed = _services.GetRequiredService<IReleaseRulesService>().SetManaged(managedRequest.AlbumIds, managedRequest.Managed);
+                        payload = new { ok = true, managed.Switched, managed.KeptTitles };
+                    }
+                    catch (Exception ex)
+                    {
+                        context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+                        context.Response.ContentType = "application/json; charset=utf-8";
+                        await context.Response.WriteAsync(JsonSerializer.Serialize(new { error = ex.Message }, Json));
+                        return;
+                    }
+
+                    break;
+                default:
+                    context.Response.StatusCode = StatusCodes.Status404NotFound;
+                    return;
+            }
+
+            context.Response.ContentType = "application/json; charset=utf-8";
+            context.Response.Headers.CacheControl = "no-store";
+            await context.Response.WriteAsync(JsonSerializer.Serialize(payload, Json));
+        }
+
+        private static bool HasValidApiKey(HttpContext context)
+        {
+            var config = _services?.GetService<IConfigFileProvider>();
+            var given = context.Request.Headers["X-Api-Key"].ToString();
+            if (string.IsNullOrEmpty(given))
+            {
+                given = context.Request.Query["apikey"].ToString();
+            }
+
+            return config != null && !string.IsNullOrEmpty(config.ApiKey) && !string.IsNullOrEmpty(given) &&
+                   CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(given), Encoding.UTF8.GetBytes(config.ApiKey));
+        }
+
+        private static void ApplyRulesBeforeInteractiveSearch(HttpContext context)
+        {
+            try
+            {
+                var albumService = _services.GetRequiredService<NzbDrone.Core.Music.IAlbumService>();
+                List<NzbDrone.Core.Music.Album> albums = null;
+                if (int.TryParse(context.Request.Query["albumId"], out var albumId))
+                {
+                    albums = albumService.GetAlbums(new List<int> { albumId });
+                }
+                else if (int.TryParse(context.Request.Query["artistId"], out var artistId))
+                {
+                    albums = albumService.GetAlbumsByArtist(artistId).Where(a => a.Monitored).ToList();
+                }
+
+                if (albums != null && albums.Count > 0)
+                {
+                    _services.GetRequiredService<IReleaseRulesService>().ApplyToAlbums(albums);
+                }
+            }
+            catch (Exception ex)
+            {
+                // Never block the search itself.
+                NLog.LogManager.GetCurrentClassLogger().Error(ex, "Release rules: could not apply them before an interactive search");
+            }
+        }
+
+        private sealed class SetManagedRequest
+        {
+            public List<int> AlbumIds { get; set; }
+            public bool Managed { get; set; }
+        }
+
+        private sealed class SetReleaseRequest
+        {
+            public int AlbumId { get; set; }
+            public int ReleaseId { get; set; }
+            public bool RemoveFiles { get; set; }
+            public bool Search { get; set; }
+        }
+
+        private static async Task ServeAssetAsync(HttpContext context, string name)
+        {
+            var assembly = typeof(AlbumManagerStartupFilter).Assembly;
+            using var stream = assembly.GetManifestResourceStream("AlbumManager." + name);
+
+            if (stream == null || name.Contains('/') || name.Contains(".."))
+            {
+                context.Response.StatusCode = StatusCodes.Status404NotFound;
+                return;
+            }
+
+            context.Response.ContentType = Path.GetExtension(name).ToLowerInvariant() switch
+            {
+                ".js" => "application/javascript; charset=utf-8",
+                ".css" => "text/css; charset=utf-8",
+                _ => "application/octet-stream"
+            };
+            context.Response.Headers.CacheControl = "no-cache";
+            context.Response.ContentLength = stream.Length;
+
+            if (!HttpMethods.IsHead(context.Request.Method))
+            {
+                await stream.CopyToAsync(context.Response.Body);
+            }
+        }
+    }
+}

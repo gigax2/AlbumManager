@@ -1,0 +1,57 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <AssemblyName>Lidarr.Plugin.AlbumManager</AssemblyName>
+    <RootNamespace>Lidarr.Plugin.AlbumManager</RootNamespace>
+    <Version>0.1.0</Version>
+    <!-- Lidarr parses InformationalVersion; keep it a plain semver (no +commit suffix). -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <!-- GitHub owner/repo the release is published from. Lidarr installs plugins into
+         plugins/<owner>/<repo> and checks <GithubUrl> for updates, so these must match. -->
+    <PluginOwner Condition="'$(PluginOwner)' == ''">local</PluginOwner>
+    <PluginRepo Condition="'$(PluginRepo)' == ''">AlbumManager</PluginRepo>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <!-- Folder holding Lidarr's binaries (Lidarr.Core.dll etc). Override with -p:LidarrPath=... -->
+    <LidarrPath Condition="'$(LidarrPath)' == ''">$(MSBuildThisFileDirectory)../../.lidarr/Lidarr</LidarrPath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <!-- Compile against the exact Lidarr build we run on; never copy these into the plugin folder. -->
+  <ItemGroup>
+    <Reference Include="Lidarr.Core">
+      <HintPath>$(LidarrPath)/Lidarr.Core.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Lidarr.Common">
+      <HintPath>$(LidarrPath)/Lidarr.Common.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="FluentValidation">
+      <HintPath>$(LidarrPath)/FluentValidation.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="NLog">
+      <HintPath>$(LidarrPath)/NLog.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <AssemblyMetadata Include="PluginOwner" Value="$(PluginOwner)" />
+    <AssemblyMetadata Include="PluginRepo" Value="$(PluginRepo)" />
+  </ItemGroup>
+
+  <Target Name="CheckLidarrPath" BeforeTargets="ResolveAssemblyReferences" Condition="!Exists('$(LidarrPath)/Lidarr.Core.dll')">
+    <Error Text="Lidarr's binaries were not found in $(LidarrPath). Build with -p:LidarrPath=&lt;folder containing Lidarr.Core.dll&gt;." />
+  </Target>
+
+  <ItemGroup>
+    <EmbeddedResource Include="wwwroot/**/*" LogicalName="AlbumManager.%(Filename)%(Extension)" />
+  </ItemGroup>
+
+</Project>

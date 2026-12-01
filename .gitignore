@@ -1,0 +1,8 @@
+bin/
+obj/
+dist/
+*.user
+.vs/
+.dotnet-home/
+build/
+.lidarr/

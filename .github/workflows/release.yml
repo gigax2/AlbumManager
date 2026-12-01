@@ -1,0 +1,48 @@
+# Builds the plugin against a pinned Lidarr release and publishes a GitHub release that Lidarr's
+# "Install plugin" (System -> Plugins) can consume. Trigger: push a tag like v0.1.0.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+env:
+  # Lidarr build to compile against. Also the minimum Lidarr version the plugin will install on.
+  LIDARR_VERSION: 3.1.6.5079
+  LIDARR_BRANCH: master
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Download Lidarr binaries
+        run: |
+          mkdir -p .lidarr
+          curl -fsSL "https://github.com/Lidarr/Lidarr/releases/download/v${LIDARR_VERSION}/Lidarr.${LIDARR_BRANCH}.${LIDARR_VERSION}.linux-core-x64.tar.gz" \
+            | tar -xz -C .lidarr
+          ls .lidarr/Lidarr/Lidarr.Core.dll
+
+      - name: Build and package
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          ./package.sh "$VERSION" "$GITHUB_REPOSITORY_OWNER" "${GITHUB_REPOSITORY#*/}" "$PWD/.lidarr/Lidarr"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2.0.8
+        with:
+          files: dist/*.zip
+          body: |
+            Adds **Albums** and **Tracks** views to Lidarr's Library, download status on Lidarr's pages, and **release rules** that choose which release (edition) of each album Lidarr uses. See the README for details.
+
+            Install: Lidarr → System → Plugins → enter `https://github.com/${{ github.repository }}` → Install, then restart Lidarr.
+
+            **Minimum Lidarr Version:** ${{ env.LIDARR_VERSION }}
