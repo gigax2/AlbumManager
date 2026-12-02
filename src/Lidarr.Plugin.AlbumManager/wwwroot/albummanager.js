@@ -1253,11 +1253,17 @@
 
   // ---------------------------------------------------------------- rendering
 
+  // Rebuilding the list while a release picker is open (or one of our dialogs is up) would close it:
+  // wait until it loses focus (see the focusout listener and sync).
+  var renderDeferred = false;
+
   function render() {
     var root = document.getElementById('av-root');
     if (!root) return;
     root.classList.toggle('av-selmode', select.on);
     root.querySelector('#av-refresh').classList.toggle('av-disabled', data.loading);
+    if (uiBusy()) { renderDeferred = true; return; }
+    renderDeferred = false;
     renderContent();
   }
 
@@ -2713,7 +2719,10 @@
       var cur = selectedRelease(album);
       var key = JSON.stringify([album.id, cur && cur.id, (album.releases || []).length, v || null,
         data.mismatch[album.id] || null, !!releaseBusy[album.id], releasePending[album.id]]);
-      if (td.getAttribute('data-av-key') !== key) {
+      // Not while its picker is focused: replacing it would close it. Redone once it loses focus.
+      var act = document.activeElement;
+      var picking = act && act.tagName === 'SELECT' && td.contains(act);
+      if (td.getAttribute('data-av-key') !== key && !picking) {
         var tpl = document.createElement('template');
         tpl.innerHTML = '<table><tbody><tr>' + releaseCell(album, true) + '</tr></tbody></table>';
         var fresh = tpl.content.querySelector('td');
@@ -3066,7 +3075,7 @@
     hubAlbums[res.id] = { album: res, at: Date.now() };
     if (!data.albums) return;
     applyHubAlbum(res, data.albums);
-    if (!uiBusy()) render();
+    render();
     schedule();
   }
 
@@ -4070,6 +4079,7 @@
 
   function sync() {
     if (!q('Page-main')) return;
+    if (renderDeferred && !uiBusy()) render();
     // Each on its own, so one page's hook failing doesn't take the others down.
     DECORATORS.forEach(function (fn) {
       try { fn(); } catch (e) { if (window.console) console.warn('[AlbumManager]', fn.name, e); }
@@ -4081,6 +4091,11 @@
       if (window.console) console.warn('[AlbumManager]', e);
     }
   }
+
+  // A release picker lost focus: apply the updates held back while it was open.
+  document.addEventListener('focusout', function (e) {
+    if (e.target && e.target.matches && e.target.matches('.av-rel-select')) setTimeout(schedule, 0);
+  }, true);
 
   var scheduled = false;
   function schedule() {
