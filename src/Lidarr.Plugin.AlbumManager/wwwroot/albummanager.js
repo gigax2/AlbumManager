@@ -26,14 +26,16 @@
   var PREFS_KEY = 'albummanager.prefs';
   var SIZES = { small: 150, medium: 190, large: 250 };
 
-  // Artist page Filter menu: each hides the album rows it matches (see artistRowHidden).
-  var ARTIST_FILTERS = [
+  // Hide filters (icons in the header bar, right of the search box): each hides the albums it
+  // matches (see albumHidden). Shown on the artist page, our Albums view and Wanted.
+  var HIDE_PAGES = ['artist', 'albums', 'wanted'];
+  var HIDE_FILTERS = [
     { key: 'monitored', label: 'Monitored', tip: 'Hide albums that are monitored.' },
     { key: 'matching', label: 'On the rules pick', rules: true,
       tip: 'Hide albums whose selected release is the one your release rules pick (★).' },
     { key: 'auto', label: 'Auto Release on', rules: true,
       tip: 'Hide albums whose Auto column is checked (the release rules manage their release).' },
-    { key: 'complete', label: 'All tracks downloaded', tip: 'Hide albums whose tracks are all downloaded.' }
+    { key: 'complete', label: 'All tracks downloaded', tip: 'Hide albums whose tracks are all downloaded.', notOn: /^\/wanted\/missing/ }
   ];
   var prefs = loadPrefs();
   var data = {
@@ -59,8 +61,8 @@
       tSortKey: 'artist', tSortDir: 'asc', tFilter: 'all',
       // Artist page search behaviour (Options menu); off = Lidarr's own.
       artistSearchPerAlbum: false, artistInteractivePicker: false,
-      // Artist page Filter menu: album rows to hide.
-      artistHide: {}
+      // Hide filters (icons in the header bar), per page kind: artist, albums (our view), wanted.
+      hide: {}
     };
     try {
       var s = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}');
@@ -69,8 +71,11 @@
     d.artistSearchPerAlbum = d.artistSearchPerAlbum === true;
     d.artistInteractivePicker = d.artistInteractivePicker === true;
     var hide = {};
-    ARTIST_FILTERS.forEach(function (f) { if (d.artistHide && d.artistHide[f.key] === true) hide[f.key] = true; });
-    d.artistHide = hide;
+    HIDE_PAGES.forEach(function (pg) {
+      hide[pg] = {};
+      HIDE_FILTERS.forEach(function (f) { if (d.hide && d.hide[pg] && d.hide[pg][f.key] === true) hide[pg][f.key] = true; });
+    });
+    d.hide = hide;
     if (!SIZES[d.size]) d.size = 'medium';
     if (d.layout !== 'table') d.layout = 'posters';
     if (['artists', 'albums', 'tracks'].indexOf(d.view) < 0) d.view = 'artists';
@@ -899,7 +904,6 @@
   }
 
   function visibleAlbums() {
-    var term = fold(prefs.search).trim();
     var list = (data.albums || []).filter(function (a) {
       var st = stats(a);
       switch (prefs.filter) {
@@ -912,9 +916,18 @@
         case 'downloading': if (!data.queue[a.id]) return false; break;
       }
       if (prefs.type !== 'any' && (a.albumType || 'Other') !== prefs.type) return false;
-      if (term && fold(a.title).indexOf(term) < 0 && fold(artistName(a)).indexOf(term) < 0) return false;
       return true;
     });
+    // Hide filters (header icons), on top of the Filter menu.
+    var hideBy = activeHideFilters('albums');
+    hiddenCount.albums = 0;
+    if (hideBy.length) {
+      list = list.filter(function (a) {
+        var h = albumHidden(a, hideBy);
+        if (h) hiddenCount.albums++;
+        return !h;
+      });
+    }
 
     var dir = prefs.sortDir === 'desc' ? -1 : 1;
     function byDate(x, y) {
@@ -978,18 +991,20 @@
       '.av-card.av-selected{outline:3px solid var(--primaryColor,#5d9cec);outline-offset:-3px}',
       '.av-sel{position:absolute;top:6px;right:6px;z-index:2;display:flex;align-items:center;justify-content:center;width:22px;height:22px;',
       '  border:2px solid #fff;border-radius:4px;background:rgba(0,0,0,.5);color:#fff;box-shadow:0 0 4px rgba(0,0,0,.6)}',
+      '.av-sel.av-sel-tb{position:static;width:24px;height:24px;background:transparent;box-shadow:none}',
+      '#av-root [hidden]{display:none !important}',
       '.av-selected .av-sel{background:var(--primaryColor,#5d9cec);border-color:var(--primaryColor,#5d9cec)}',
       '.av-cb{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border:1px solid var(--inputBorderColor,#777);',
       '  border-radius:3px;background:var(--inputBackgroundColor,#333);color:#fff;cursor:pointer;vertical-align:middle}',
       '.av-cb.av-on-cb{background:var(--primaryColor,#5d9cec);border-color:var(--primaryColor,#5d9cec)}',
       '#av-table tr[data-id]{cursor:default}',
       '#av-table tr.av-selected-row{background-color:var(--tableRowHoverBackgroundColor,rgba(255,255,255,.06))}',
-      '#av-actions{display:flex;flex-wrap:wrap;align-items:center;gap:10px 30px;flex:0 0 auto;padding:10px 20px;',
-      '  border-top:1px solid var(--borderColor,#555);background:var(--pageFooterBackground,#262626);color:var(--textColor,#ccc)}',
-      '#av-actions[hidden]{display:none}',
-      '.av-a-group{display:flex;flex-wrap:wrap;align-items:center;gap:8px}',
-      '.av-a-count{font-weight:bold;margin-right:6px}',
-      '.av-a-msg{color:var(--helpTextColor,#909293);font-size:13px}',
+      // select-mode actions: toolbar buttons like Refresh/Select Albums, plus the count and last result
+      '#av-actions{display:flex;align-items:center;min-width:0}',
+      '#av-actions .av-btn.av-danger:hover{color:var(--dangerColor,#f05050)}',
+      '.av-a-info{display:flex;flex-direction:column;justify-content:center;min-width:0;max-width:260px;margin-left:10px;line-height:1.3}',
+      '.av-a-count{font-weight:bold;white-space:nowrap}',
+      '.av-a-msg{font-size:12px;opacity:.75;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       '.av-abtn{padding:6px 16px;font-size:14px;cursor:pointer}',
       '.av-abtn[disabled]{opacity:.5;cursor:default}',
       '.av-modal-bg{position:fixed;inset:0;z-index:10001;display:flex;align-items:center;justify-content:center;padding:16px;',
@@ -1016,7 +1031,14 @@
       '.av-rel-select:disabled{opacity:.5;cursor:progress}',
       '.av-hide-cell{display:none !important}',
       '[data-av-hide]{display:none !important}',
-      '.av-afilter.av-afilter-on{color:var(--primaryColor,#5d9cec)}',
+      '.av-hfilters{display:flex;align-items:center;gap:4px;margin-left:12px;color:#fff;white-space:nowrap}',
+      '.av-hf-label{font-size:12px;opacity:.75;margin-right:2px}',
+      '.av-hf{display:flex;align-items:center;justify-content:center;width:30px;height:30px;padding:0;border:0;border-radius:4px;',
+      '  background:transparent;color:inherit;opacity:.5;cursor:pointer}',
+      '.av-hf svg{width:16px;height:16px}',
+      '.av-hf:hover{opacity:.85;background:rgba(0,0,0,.12)}',
+      '.av-hf.av-hf-on{opacity:1;background:rgba(0,0,0,.28);box-shadow:inset 0 0 0 1px rgba(255,255,255,.55)}',
+      '.av-hf-count{font-size:12px;margin-left:4px}',
       'td.av-artist-rel{max-width:360px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
       'td.av-artist-rel .av-rel-select{width:auto;max-width:280px}',
       'th.av-artist-relh{white-space:nowrap}',
@@ -1244,7 +1266,11 @@
           button('av-refresh', 'refresh', 'Refresh') +
           '<div class="av-sep"></div>' +
           button('av-select', 'select', 'Select Albums') +
-          '<input id="av-search" type="search" placeholder="Search albums or artists" autocomplete="off">' +
+          '<a id="av-selall" class="av-btn ' + cls('PageToolbarButton-toolbarButton') + '" title="Select all shown albums" hidden>' +
+            '<span class="av-icon"><span class="av-sel av-sel-tb"></span></span>' +
+            '<div class="' + cls('PageToolbarButton-labelContainer') + '"><div class="av-label ' + cls('PageToolbarButton-label') + '">Select All</div></div></a>' +
+          '<div id="av-actions" hidden></div>' +
+          '<input id="av-search" type="search" placeholder="Search tracks, albums or artists" autocomplete="off">' +
         '</div>' +
         '<div class="av-tb-section">' +
           button('av-options', 'options', 'Options') +
@@ -1254,8 +1280,7 @@
           button('av-filter', 'filter', 'Filter') +
         '</div>' +
       '</div>' +
-      '<div id="av-body"><div id="av-content"></div></div>' +
-      '<div id="av-actions" hidden></div>';
+      '<div id="av-body"><div id="av-content"></div></div>';
 
     var search = root.querySelector('#av-search');
     search.value = prefs.search;
@@ -1283,6 +1308,7 @@
       }
     });
     root.querySelector('#av-select').addEventListener('click', function () { setSelectMode(!select.on); });
+    root.querySelector('#av-selall').addEventListener('click', function () { if (!select.busy) toggleSelectAllVisible(); });
     root.querySelector('#av-actions').addEventListener('click', onActionClick);
     root.querySelector('#av-view').addEventListener('click', function (e) { toggleMenu(e.currentTarget, viewMenu); });
     root.querySelector('#av-sort').addEventListener('click', function (e) { toggleMenu(e.currentTarget, sortMenu); });
@@ -1359,7 +1385,8 @@
     var tracks = prefs.view === 'tracks';
     root.querySelector('#av-refresh').classList.toggle('av-disabled', tracks ? data.tracksLoading : data.loading);
     root.querySelector('#av-select').hidden = tracks;
-    root.querySelector('#av-search').placeholder = tracks ? 'Search tracks, albums or artists' : 'Search albums or artists';
+    // Albums view: no search box (the Hide icons and Filter menu narrow it down).
+    root.querySelector('#av-search').hidden = !tracks;
     renderContent();
   }
 
@@ -1391,7 +1418,9 @@
     var html = [];
 
     if (!list.length) {
-      html.push('<div class="av-message">' + (data.albums.length ? 'No albums match the current filter.' : 'No albums yet.') + '</div>');
+      html.push('<div class="av-message">' + (!data.albums.length ? 'No albums yet.' : hiddenCount.albums
+        ? 'No albums to show: ' + plural(hiddenCount.albums, 'album') + ' hidden by the Hide icons at the top.'
+        : 'No albums match the current filter.') + '</div>');
     } else if (prefs.layout === 'table') {
       html.push(renderTable(list));
     } else {
@@ -1438,6 +1467,7 @@
     html.push(renderFooter(list));
     renderActions();
     host.innerHTML = html.join('');
+    decorateHideIcons(); // hidden count
   }
 
   var BOOKMARK_ON = '<svg viewBox="0 0 384 512" width="12" height="14"><path fill="currentColor" d="M0 48C0 21.5 21.5 0 48 0h288c26.5 0 48 21.5 48 48v464L192 400 0 512z"/></svg>';
@@ -1977,34 +2007,73 @@
       ' av-b-' + kind + '"' + (disabled ? ' disabled' : '') + (ACTION_TIPS[action] ? ' title="' + esc(ACTION_TIPS[action]) + '"' : '') + '>' + esc(label) + '</button>';
   }
 
+  // Built on first use: HIDE_ICONS is defined further down.
+  var ACTION_ICONS = null;
+  function actionIcon(action) {
+    if (action === 'refresh') return borrowIcon('refresh');
+    if (!ACTION_ICONS) ACTION_ICONS = {
+    monitor: HIDE_ICONS.monitored,
+    unmonitor: '<svg viewBox="0 0 384 512"><path d="M48 40h288v420L192 366 48 460z" fill="none" stroke="currentColor" stroke-width="56" stroke-linejoin="round"/></svg>',
+    search: '<svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.8" fill="none" stroke="currentColor" stroke-width="3"/>' +
+      '<path d="M15.2 15.2l6 6" stroke="currentColor" stroke-width="3.4" stroke-linecap="round"/></svg>',
+    autoOn: HIDE_ICONS.auto,
+    autoOff: HIDE_ICONS.auto.replace('</svg>', '<path d="M2 22L22 2" stroke="currentColor" stroke-width="2.6"/></svg>'),
+    rules: HIDE_ICONS.matching,
+    'delete': '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M8.5 1.5h7l1 2.5H21v3H3V4h4.5zM4.5 8.5h15l-1.3 13a2 2 0 0 1-2 1.8H7.8a2 2 0 0 1-2-1.8z"/></svg>'
+    };
+    return ACTION_ICONS[action] || '';
+  }
+
+  // Select-mode actions are toolbar buttons (icon + label), like the buttons next to them.
+  function toolbarAction(action, label, disabled, longLabel) {
+    var icon = actionIcon(action);
+    var tip = (longLabel || label) + (ACTION_TIPS[action] ? '\n' + ACTION_TIPS[action] : '');
+    return '<a data-action="' + action + '" class="av-btn ' + cls('PageToolbarButton-toolbarButton') +
+      (action === 'delete' ? ' av-danger' : '') + (disabled ? ' av-disabled' : '') + '" title="' + esc(tip) + '"' +
+      (disabled ? ' aria-disabled="true"' : '') + '>' +
+      '<span class="av-icon">' + icon + '</span>' +
+      '<div class="' + cls('PageToolbarButton-labelContainer') + '"><div class="av-label ' + cls('PageToolbarButton-label') + '">' + esc(label) + '</div></div></a>';
+  }
+
   function renderActions() {
     var bar = document.getElementById('av-actions');
     if (!bar) return;
-    bar.hidden = !select.on;
-    if (!select.on) return;
+    var allBtn = document.getElementById('av-selall');
+    if (allBtn) {
+      var all = select.on && lastVisible.length > 0 && lastVisible.every(function (a) { return select.ids[a.id]; });
+      allBtn.hidden = !select.on || prefs.view === 'tracks';
+      allBtn.classList.toggle('av-selected', all);
+      allBtn.classList.toggle('av-disabled', !!select.busy);
+      allBtn.setAttribute('aria-pressed', all ? 'true' : 'false');
+      allBtn.querySelector('.av-sel').innerHTML = all ? CHECK : '';
+    }
+    bar.hidden = !select.on || prefs.view === 'tracks';
+    if (bar.hidden) { bar.innerHTML = ''; return; }
     var n = selectedIds().length;
     var none = n === 0 || select.busy;
-    bar.innerHTML =
-      '<div class="av-a-group">' +
-        '<span class="av-a-count">' + plural(n, 'album') + ' selected</span>' +
-        actionButton('all', lastVisible.length && lastVisible.every(function (a) { return select.ids[a.id]; }) ? 'Select None' : 'Select All', 'default', select.busy) +
-      '</div>' +
-      '<div class="av-a-group">' +
-        actionButton('monitor', 'Monitor', 'primary', none) +
-        actionButton('unmonitor', 'Unmonitor', 'default', none) +
-        actionButton('search', 'Search', 'primary', none) +
-        actionButton('refresh', 'Refresh Metadata', 'default', none) +
-        actionButton('autoOn', 'Auto Release On', 'default', none) +
-        actionButton('autoOff', 'Auto Release Off', 'default', none) +
-        actionButton('rules', 'Apply Release Rules', 'default', none) +
-        actionButton('delete', 'Delete', 'danger', none) +
-      '</div>' +
-      '<div class="av-a-msg">' + esc(select.message) + '</div>';
+    var html =
+      '<div class="av-sep"></div>' +
+      toolbarAction('monitor', 'Monitor', none) +
+      toolbarAction('unmonitor', 'Unmonitor', none) +
+      toolbarAction('search', 'Search', none) +
+      toolbarAction('refresh', 'Refresh Metadata', none) +
+      '<div class="av-sep"></div>' +
+      toolbarAction('autoOn', 'Auto On', none, 'Auto Release On') +
+      toolbarAction('autoOff', 'Auto Off', none, 'Auto Release Off') +
+      toolbarAction('rules', 'Apply Rules', none, 'Apply Release Rules') +
+      '<div class="av-sep"></div>' +
+      toolbarAction('delete', 'Delete', none) +
+      '<div class="av-a-info"><span class="av-a-count">' + plural(n, 'album') + ' selected</span>' +
+      (select.message ? '<span class="av-a-msg" title="' + esc(select.message) + '">' + esc(select.message) + '</span>' : '') + '</div>';
+    // Unchanged: keep the nodes (no flicker, hover and tooltips survive re-renders).
+    if (bar.getAttribute('data-av-key') === html) return;
+    bar.setAttribute('data-av-key', html);
+    bar.innerHTML = html;
   }
 
   function onActionClick(e) {
     var b = e.target.closest && e.target.closest('[data-action]');
-    if (!b || b.disabled) return;
+    if (!b || b.disabled || b.classList.contains('av-disabled')) return;
     var action = b.getAttribute('data-action');
     if (action === 'all') { toggleSelectAllVisible(); return; }
     var ids = selectedIds();
@@ -2694,10 +2763,25 @@
     return /^\/artist\/[^/]+\/?$/.test(relPath());
   }
 
-  // ---- artist page Filter (hide album rows)
+  // ---- hide filters (header icons; hide album rows on Lidarr's pages, cards/rows in our Albums view)
 
-  function activeArtistFilters() {
-    return ARTIST_FILTERS.filter(function (f) { return prefs.artistHide[f.key] && (!f.rules || data.rulesActive); });
+  // Which page's filters apply here, or '' on pages without an album list.
+  function hidePage() {
+    if (isArtistPage()) return 'artist';
+    if (isLibrary() && prefs.view === 'albums') return 'albums';
+    if (/^\/wanted\/(missing|cutoffunmet)\/?$/.test(relPath())) return 'wanted';
+    return '';
+  }
+
+  // The filters offered on this page: the rules ones only with release rules, "all tracks" not on Missing.
+  function hideFiltersHere() {
+    var path = relPath();
+    return HIDE_FILTERS.filter(function (f) { return (!f.rules || data.rulesActive) && !(f.notOn && f.notOn.test(path)); });
+  }
+
+  function activeHideFilters(page) {
+    var on = prefs.hide[page || hidePage()] || {};
+    return hideFiltersHere().filter(function (f) { return on[f.key]; });
   }
 
   // Selected release is the rules pick (and the server's check of downloaded files agrees).
@@ -2707,7 +2791,7 @@
     return !!(v && v.preferredReleaseId && r && r.id === v.preferredReleaseId && !data.mismatch[a.id]);
   }
 
-  function artistRowHidden(a, filters) {
+  function albumHidden(a, filters) {
     return filters.some(function (f) {
       switch (f.key) {
         case 'monitored': return !!a.monitored;
@@ -2724,16 +2808,25 @@
     else if (!on && el.hasAttribute(name)) el.removeAttribute(name);
   }
 
-  // Hides filtered rows (and a table whose rows are all hidden); unknown albums stay visible.
-  function applyArtistFilter(rows) {
-    var filters = activeArtistFilters();
+  // Hides filtered album rows of Lidarr's tables; unknown albums stay visible. Returns how many are hidden.
+  // hideTables: also hide a table whose rows are all hidden (artist page sections).
+  // A hidden row is never selected: Wanted's Search Selected must not search what isn't shown.
+  function hideRows(rows, hideTables) {
+    var filters = activeHideFilters();
     var tables = [];
+    var hidden = 0;
     rows.forEach(function (tr) {
       var a = filters.length ? albumOfRow(tr) : null;
-      var hide = !!(a && artistRowHidden(a, filters));
+      var hide = !!(a && albumHidden(a, filters));
       setAttr(tr, 'data-av-hide', hide);
+      if (hide) {
+        hidden++;
+        var cb = tr.querySelector('td input[type="checkbox"]:not(.av-auto)');
+        // Lidarr's CheckInput toggles on its label's click (clicking the input itself is undone).
+        if (cb && cb.checked) (cb.closest('label') || cb).click();
+      }
       var t = tr.closest('table');
-      if (t && tables.indexOf(t) < 0) tables.push(t);
+      if (hideTables && t && tables.indexOf(t) < 0) tables.push(t);
     });
     tables.forEach(function (t) {
       var all = Array.prototype.slice.call(t.querySelectorAll('tbody tr')).filter(function (tr) {
@@ -2741,79 +2834,75 @@
       });
       setAttr(t, 'data-av-hide', all.length > 0 && all.every(function (tr) { return tr.hasAttribute('data-av-hide'); }));
     });
-    artistFilterButton(filters.length, filters.length ? artistHiddenCount() : 0);
+    return hidden;
   }
 
-  // The artist's albums the filter hides (also those in collapsed sections).
-  function artistHiddenCount() {
-    var filters = activeArtistFilters();
+  // How many albums the filters hide on this page (artist page: also those in collapsed sections).
+  var hiddenCount = { albums: 0, wanted: 0 };
+
+  function hiddenHere(page) {
+    if (page !== 'artist') return hiddenCount[page] || 0;
+    var filters = activeHideFilters(page);
     var fid = pathFid('artist');
     if (!filters.length || !fid || !data.albums) return 0;
-    return artistAlbums(fid).filter(function (a) { return artistRowHidden(a, filters); }).length;
+    return artistAlbums(fid).filter(function (a) { return albumHidden(a, filters); }).length;
   }
 
-  var FILTER_ICON = '<path fill="currentColor" d="M3.9 54.9C10.5 40.9 24.5 32 40 32h432c15.5 0 29.5 8.9 36.1 22.9s4.6 30.5-5.2 42.5L320 320.9V448' +
-    'c0 12.1-6.8 23.2-17.7 28.6s-23.8 4.3-33.5-3l-64-48c-8.1-6-12.8-15.5-12.8-25.6v-79.1L9 97.3C-.7 85.4-2.8 68.8 3.9 54.9z"/>';
+  var HIDE_ICONS = {
+    monitored: '<svg viewBox="0 0 384 512"><path fill="currentColor" d="M0 48C0 21.5 21.5 0 48 0h288c26.5 0 48 21.5 48 48v464L192 400 0 512z"/></svg>',
+    matching: '<svg viewBox="0 0 576 512"><path fill="currentColor" d="M316.9 18c-5.3-11-16.5-18-28.8-18s-23.4 7-28.8 18L194.9 150.3 51.3 171.5c-12 1.8-22 10.2-25.7 21.7s-.7 24.2 7.9 32.7L137.8 329 113.2 474.7c-2 12 3 24.2 12.9 31.3s23 8 33.8 2.3l128.3-68.5 128.3 68.5c10.8 5.7 23.9 4.9 33.8-2.3s14.9-19.3 12.9-31.3L438.5 329 542.7 225.9c8.6-8.5 11.7-21.2 7.9-32.7s-13.7-19.9-25.7-21.7L381.2 150.3 316.9 18z"/></svg>',
+    auto: '<svg viewBox="0 0 24 24"><rect x="1.5" y="1.5" width="21" height="21" rx="4" fill="none" stroke="currentColor" stroke-width="2.6"/>' +
+      '<path fill="currentColor" d="M10.3 5.5h3.4l4.6 13h-3l-1-3h-4.6l-1 3h-3zm.2 7.6h3l-1.5-4.6z"/></svg>',
+    complete: '<svg viewBox="0 0 512 512"><path fill="currentColor" d="M256 512A256 256 0 1 0 256 0a256 256 0 1 0 0 512zM369 209L241 337c-9.4 9.4-24.6 9.4-33.9 0l-64-64c-9.4-9.4-9.4-24.6 0-33.9s24.6-9.4 33.9 0l47 47L335 175c9.4-9.4 24.6-9.4 33.9 0s9.4 24.6 0 33.9z"/></svg>'
+  };
 
-  // "Filter" in the artist page toolbar (right section, before Expand All), cloned from Lidarr's button.
-  function artistFilterButton(active, hidden) {
-    var section = q('PageToolbarSection-right');
-    if (!section) return;
-    var btn = section.querySelector('.av-afilter');
-    if (!btn) {
-      var tpl = qa('PageToolbarButton-toolbarButton', section).filter(function (b) { return !b.classList.contains('av-afilter'); })[0];
-      if (!tpl) return;
-      btn = tpl.cloneNode(true);
-      btn.classList.add('av-afilter');
-      btn.removeAttribute('disabled');
-      Array.prototype.slice.call(btn.classList).forEach(function (c) { if (/isDisabled/.test(c)) btn.classList.remove(c); });
-      var svg = btn.querySelector('svg');
-      if (svg) {
-        svg.setAttribute('viewBox', '0 0 512 512');
-        svg.setAttribute('data-icon', 'av-filter');
-        svg.innerHTML = FILTER_ICON;
-      }
-      btn.addEventListener('click', function (e) {
+  var HIDE_COUNT_TIP = {
+    artist: 'Albums of this artist hidden by these filters',
+    albums: 'Albums hidden by these filters (on top of the Filter menu)',
+    wanted: 'Albums on this page hidden by these filters'
+  };
+
+  // One toggle icon per filter in Lidarr's header bar, right of the search box (pages with album lists).
+  function decorateHideIcons() {
+    var page = hidePage();
+    var box = document.querySelector('.av-hfilters');
+    var wrap = page && q('ArtistSearchInput-wrapper');
+    if (!wrap || !wrap.parentNode) { if (box) box.remove(); return; }
+    needAlbums(); // whether release rules apply (the ★ and A icons), also on an empty page
+    if (!box) {
+      ensureStyle();
+      box = document.createElement('div');
+      box.className = 'av-hfilters';
+      box.addEventListener('click', function (e) {
+        var b = e.target.closest('[data-av-hidef]');
+        var pg = hidePage();
+        if (!b || !pg) return;
         e.preventDefault();
-        e.stopPropagation();
-        toggleMenu(btn, artistFilterMenu);
-      });
-      tpl.parentNode.insertBefore(btn, tpl);
-    }
-    var label = active ? 'Filter (' + hidden + ' hidden)' : 'Filter';
-    var key = label;
-    if (btn.getAttribute('data-av-key') !== key) {
-      setFirstText(btn, label);
-      btn.title = active ? 'Hidden: ' + activeArtistFilters().map(function (f) { return f.label; }).join(', ') : 'Hide album rows';
-      btn.classList.toggle('av-afilter-on', !!active);
-      btn.setAttribute('data-av-key', key);
-    }
-  }
-
-  function artistFilterMenu() {
-    var items = ['Hide albums'];
-    ARTIST_FILTERS.forEach(function (f) {
-      if (f.rules && !data.rulesActive) return;
-      items.push(item(f.label, !!prefs.artistHide[f.key], function () {
-        if (prefs.artistHide[f.key]) delete prefs.artistHide[f.key]; else prefs.artistHide[f.key] = true;
+        var k = b.getAttribute('data-av-hidef');
+        if (prefs.hide[pg][k]) delete prefs.hide[pg][k]; else prefs.hide[pg][k] = true;
         savePrefs();
+        if (pg === 'albums') renderContent();
         sync();
-        // Stay open, so several can be toggled in a row.
-        var btn = document.querySelector('.av-afilter');
-        if (btn) toggleMenu(btn, artistFilterMenu);
-      }, '', f.tip));
-    });
-    if (activeArtistFilters().length) {
-      items.push('sep', item('Show all albums', false, function () { prefs.artistHide = {}; savePrefs(); sync(); }));
+      });
     }
-    return items;
+    if (box.previousSibling !== wrap) wrap.parentNode.insertBefore(box, wrap.nextSibling);
+    var on = prefs.hide[page];
+    var shown = hideFiltersHere();
+    var active = activeHideFilters(page).length;
+    var hidden = active ? hiddenHere(page) : 0;
+    var key = JSON.stringify([page, shown.map(function (f) { return f.key + (on[f.key] ? 1 : 0); }), active ? hidden : -1]);
+    if (box.getAttribute('data-av-key') === key) return;
+    box.setAttribute('data-av-key', key);
+    box.innerHTML = '<span class="av-hf-label">Hide</span>' + shown.map(function (f) {
+      var isOn = !!on[f.key];
+      return '<button type="button" class="av-hf' + (isOn ? ' av-hf-on' : '') + '" data-av-hidef="' + f.key + '" aria-pressed="' + isOn + '"' +
+        ' title="' + esc(f.tip + (isOn ? '\nOn: click to show them again.' : '\nClick to hide them.')) + '">' + HIDE_ICONS[f.key] + '</button>';
+    }).join('') + (active ? '<span class="av-hf-count" title="' + esc(HIDE_COUNT_TIP[page]) + '">' + esc(hidden + ' hidden') + '</span>' : '');
   }
 
   function decorateArtistPage() {
     if (!isArtistPage()) { artistPagePath = null; return; }
     var rows = albumRows();
-    // The Filter button also shows while the album sections are collapsed.
-    if (!rows.length || !data.albums) artistFilterButton(activeArtistFilters().length, artistHiddenCount());
     if (!rows.length) return;
     ensureStyle();
 
@@ -2893,7 +2982,7 @@
       if (data.rulesActive) placeAutoCell(tr, album, td, 'av-artist-auto', head && head.querySelector('th.av-artist-relh'));
     });
 
-    applyArtistFilter(rows);
+    hideRows(rows, true);
 
     // An album we don't know yet (e.g. just added): reload, at most every 30s.
     if (missing && !data.loading && Date.now() - artistReloadAt > 30000) {
@@ -3950,8 +4039,10 @@
   function decorateWanted() {
     if (!/^\/wanted\//.test(relPath())) return;
     var rows = albumRows();
+    hiddenCount.wanted = 0;
     if (!rows.length || !needAlbums()) return;
     ensureStyle();
+    if (hidePage() === 'wanted') hiddenCount.wanted = hideRows(rows, false);
     rows.forEach(function (tr) {
       var link = tr.querySelector('td a[href*="/album/"]');
       var a = albumOfRow(tr);
@@ -4211,7 +4302,7 @@
     decorateAlbumHeader, decorateAlbumTracks, decorateAlbumToolbar, openPendingInteractive,
     decorateEditRelease, decorateAutoSwitch, decorateManualImport,
     decorateWanted, decorateUnmapped,
-    decorateRulesForm, decorateRulesLinks
+    decorateRulesForm, decorateRulesLinks, decorateHideIcons
   ];
 
   function sync() {
@@ -4261,7 +4352,7 @@
 
   // Our own nodes: DOM changes inside them don't need a sync.
   var OWN_NODES = '#av-root, .av-menu, .av-modal-bg, #av-toasts, .av-artist-rel, .av-artist-auto, .av-wanted-auto, ' +
-    '.av-relnote, .av-hdr, .av-rr-info, .av-mi, .av-dl-ext, .av-ibadge, .av-auto-note';
+    '.av-relnote, .av-hdr, .av-hfilters, .av-rr-info, .av-mi, .av-dl-ext, .av-ibadge, .av-auto-note';
 
   function start() {
     new MutationObserver(function (records) {
