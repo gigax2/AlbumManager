@@ -49,7 +49,7 @@
   var viewMenuArmedAt = 0;
 
   // Select mode (not persisted): ids of selected albums, plus the last clicked id for shift-ranges.
-  var select = { on: false, ids: {}, last: null, busy: false, message: '' };
+  var select = { on: false, ids: {}, last: null, busy: false, running: null, message: '' };
   var lastVisible = [];
 
   // ---------------------------------------------------------------- prefs
@@ -274,6 +274,7 @@
         reapplyHubAlbums(albums, startedAt);
         data.albums = albums;
         data.loadedAt = Date.now();
+        data.loadMs = data.loadedAt - startedAt;
         return loadReleaseCheck();
       })
       .catch(function (e) { data.error = e.message || String(e); })
@@ -876,8 +877,12 @@
       '.av-on > :not(#av-root)' + hide + '{display:none !important}',
       // Same sizing trick Lidarr uses (PageContentBody: flex 1 0 1px) so the body scrolls
       // instead of growing the page.
-      '#av-root{display:flex;flex-direction:column;flex:1 1 auto;min-width:0;min-height:0;overflow:hidden}',
-      '#av-root .av-toolbar{display:flex;justify-content:space-between;align-items:center;flex:0 0 auto}',
+      // clip, not just hidden: a hidden overflow can still be scrolled (focus, scrollIntoView), which
+      // shifted the whole view to the left with no way back.
+      '#av-root{display:flex;flex-direction:column;flex:1 1 auto;min-width:0;min-height:0;overflow:hidden;overflow:clip}',
+      // Too wide for the window (select mode has many buttons): the toolbar scrolls on its own.
+      '#av-root .av-toolbar{display:flex;justify-content:space-between;align-items:center;flex:0 0 auto;',
+      '  overflow-x:auto;overflow-y:hidden;scrollbar-width:thin;scrollbar-color:var(--scrollbarBackgroundColor) transparent}',
       '#av-root .av-tb-section{display:flex;align-items:center}',
       '#av-root .av-btn{cursor:pointer;user-select:none}',
       '#av-root .av-btn.av-disabled{opacity:.5;pointer-events:none}',
@@ -911,6 +916,7 @@
       '#av-actions .av-btn.av-warn .av-icon{color:var(--warningColor,#ffa500)}',
       '#av-actions .av-btn.av-warn.av-disabled .av-icon{color:inherit}',
       '#av-actions .av-btn.av-warn:hover{color:var(--warningColor,#ffa500)}',
+      '#av-root .av-btn.av-disabled.av-running{opacity:1}',
       '.av-a-info{display:flex;flex-direction:column;justify-content:center;min-width:0;max-width:260px;margin-left:10px;line-height:1.3}',
       '.av-a-count{font-weight:bold;white-space:nowrap}',
       '.av-a-msg{font-size:12px;opacity:.75;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
@@ -1910,6 +1916,8 @@
   // Scroll events don't bubble: listen in the capture phase (the table is redrawn often).
   document.addEventListener('scroll', function (e) {
     var t = e.target;
+    // The body only scrolls up and down; a sideways scroll (focus, scrollIntoView) is undone.
+    if (t && t.id === 'av-body' && t.scrollLeft) { t.scrollLeft = 0; return; }
     if (!t || t.id !== 'av-table-wrap' || !t.isConnected) return;
     if (t === restoredWrap) { restoredWrap = null; return; }
     tableScrollX = t.scrollLeft;
@@ -1958,10 +1966,13 @@
 
   // Select-mode actions are toolbar buttons (icon + label), like the buttons next to them.
   function toolbarAction(action, label, disabled, longLabel) {
-    var icon = actionIcon(action);
+    // Running (select.running): a spinning icon, like Lidarr's toolbar buttons.
+    var running = select.busy && select.running === action;
+    var icon = running ? ARC : actionIcon(action);
     var tip = (longLabel || label) + (ACTION_TIPS[action] ? '\n' + ACTION_TIPS[action] : '');
     return '<a data-action="' + action + '" class="av-btn ' + cls('PageToolbarButton-toolbarButton') +
-      (action === 'delete' ? ' av-danger' : action === 'rulesForce' ? ' av-warn' : '') + (disabled ? ' av-disabled' : '') + '" title="' + esc(tip) + '"' +
+      (action === 'delete' ? ' av-danger' : action === 'rulesForce' ? ' av-warn' : '') + (disabled ? ' av-disabled' : '') +
+      (running ? ' av-running' : '') + '" title="' + esc(tip) + '"' +
       (disabled ? ' aria-disabled="true"' : '') + '>' +
       '<span class="av-icon">' + icon + '</span>' +
       '<div class="' + cls('PageToolbarButton-labelContainer') + '"><div class="av-label ' + cls('PageToolbarButton-label') + '">' + esc(label) + '</div></div></a>';
@@ -2031,6 +2042,7 @@
 
   function runAction(action, ids, opts) {
     select.busy = true;
+    select.running = action;
     select.message = 'Working…';
     renderActions();
     var job;
@@ -2069,9 +2081,27 @@
         // "Release Rules (AlbumManager)" connections; albums with files switch only when the
         // better release has the same songs (the files move along).
         // Force Rules: also albums whose files can't move; their files go and they're searched.
+        select.message = (action === 'rulesForce' ? 'Forcing' : 'Applying') + ' release rules to ' + plural(ids.length, 'album') + '…';
+        renderActions();
+        var liveAt = Date.now();
         job = api('POST', '/command', { name: 'ApplyReleaseRules', albumIds: ids, force: action === 'rulesForce' })
           .then(function (r) { return r.json(); })
-          .then(function (cmd) { return waitForCommand(cmd.id, 600); })
+          .then(function (cmd) {
+            // While it runs: its progress, and the list reloaded now and then so switched releases
+            // and the Wrong release marks show as they change (not more often than a load takes x3).
+            return waitForCommand(cmd.id, 600, function (c) {
+              var m = /^Applying release rules: (\d+) of (\d+)/.exec(c.message || '');
+              if (m) {
+                select.message = (action === 'rulesForce' ? 'Forcing' : 'Applying') + ' release rules: ' + m[1] + ' of ' + plural(Number(m[2]), 'album') + '…';
+                renderActions();
+              }
+              if (!data.loading && Date.now() - liveAt > Math.max(5000, 3 * (data.loadMs || 0))) {
+                liveAt = Date.now();
+                data.tracksLoadedAt = 0;
+                loadAlbums(true);
+              }
+            });
+          })
           .then(function (cmd) {
             data.tracksLoadedAt = 0;
             return loadAlbums(true).then(function () {
@@ -2104,12 +2134,13 @@
       if (window.console) console.warn('[AlbumManager]', err);
     }).then(function () {
       select.busy = false;
+      select.running = null;
       keepScroll(renderContent);
     });
   }
 
-  // Poll a Lidarr command until it finishes (max ~60s).
-  function waitForCommand(id, maxSeconds) {
+  // Poll a Lidarr command until it finishes (max ~60s). onPoll(cmd): each poll while it runs.
+  function waitForCommand(id, maxSeconds, onPoll) {
     var tries = 0;
     var limit = maxSeconds || 60;
     function poll() {
@@ -2122,6 +2153,7 @@
             throw new Error(cmd.message || cmd.exception || 'command ' + cmd.status);
           }
           if (tries > limit) return { message: 'Still running — check System → Tasks' };
+          if (onPoll) onPoll(cmd);
           return poll();
         });
     }

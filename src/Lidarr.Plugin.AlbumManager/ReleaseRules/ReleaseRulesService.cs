@@ -123,7 +123,7 @@ namespace Lidarr.Plugin.AlbumManager.Rules
     public interface IReleaseRulesService
     {
         ReleaseRulesResult Apply(Artist artist, IEnumerable<Album> albums, bool force = false);
-        ReleaseRulesResult ApplyToAlbums(IEnumerable<Album> albums, bool force = false);
+        ReleaseRulesResult ApplyToAlbums(IEnumerable<Album> albums, bool force = false, Action<int, int> progress = null);
         int ActiveRuleCount();
         ReleaseCheckResult Check();
         SetReleaseResult SetRelease(int albumId, int releaseId, bool removeFiles = false);
@@ -316,7 +316,16 @@ namespace Lidarr.Plugin.AlbumManager.Rules
                 albums = _albumService.GetAllAlbums();
             }
 
-            var total = ApplyToAlbums(albums, message.Force);
+            // Progress for Lidarr's task toast and the Albums view (it polls the command's message).
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var total = ApplyToAlbums(albums, message.Force, (done, count) =>
+            {
+                if (done < count && clock.ElapsedMilliseconds >= 1000)
+                {
+                    clock.Restart();
+                    _logger.ProgressInfo($"Applying release rules: {done} of {count} albums");
+                }
+            });
             var msg = $"Release rules: changed {total.Changed} of {total.Checked} album(s)";
             var how = new List<string>();
             if (total.Remapped > 0)
@@ -363,7 +372,8 @@ namespace Lidarr.Plugin.AlbumManager.Rules
         // Albums of any artists: each artist's albums go through Apply with that artist's rules. Read
         // again first, so the Automatically Switch Release flag is current (e.g. Manual Import turns it
         // off just before importing).
-        public ReleaseRulesResult ApplyToAlbums(IEnumerable<Album> albums, bool force = false)
+        // progress(done, count): called after each artist's albums.
+        public ReleaseRulesResult ApplyToAlbums(IEnumerable<Album> albums, bool force = false, Action<int, int> progress = null)
         {
             var total = new ReleaseRulesResult();
             if (ActiveRuleCount() == 0)
@@ -373,11 +383,14 @@ namespace Lidarr.Plugin.AlbumManager.Rules
 
             var ids = albums.Select(a => a.Id).Distinct().ToList();
             var fresh = ids.Count > 0 ? _albumService.GetAlbums(ids) : new List<Album>();
+            var done = 0;
             foreach (var group in fresh.GroupBy(a => a.ArtistMetadataId))
             {
+                done += group.Count();
                 var artist = _artistService.GetArtistByMetadataId(group.Key);
                 if (artist == null)
                 {
+                    progress?.Invoke(done, fresh.Count);
                     continue;
                 }
 
@@ -391,6 +404,7 @@ namespace Lidarr.Plugin.AlbumManager.Rules
                 total.NoMatch += r.NoMatch;
                 total.ReplacedIds.AddRange(r.ReplacedIds);
                 total.Failed += r.Failed;
+                progress?.Invoke(done, fresh.Count);
             }
 
             return total;
