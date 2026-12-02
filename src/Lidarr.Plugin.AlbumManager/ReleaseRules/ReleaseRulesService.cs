@@ -1023,13 +1023,12 @@ namespace Lidarr.Plugin.AlbumManager.Rules
                 .First().Release;
         }
 
-        // The track count most of the album's releases share; ties go to the earliest release's
-        // count, then to the smaller count (a deluxe edition usually adds tracks).
+        // The track count most of the album's releases share; when several counts are shared by
+        // equally many releases, the fewest tracks (a deluxe edition usually adds tracks).
         private static int MostCommonTrackCount(List<AlbumRelease> releases)
         {
             return releases.GroupBy(r => r.TrackCount)
                 .OrderByDescending(g => g.Count())
-                .ThenBy(g => g.Min(r => r.ReleaseDate ?? DateTime.MaxValue))
                 .ThenBy(g => g.Key)
                 .First().Key;
         }

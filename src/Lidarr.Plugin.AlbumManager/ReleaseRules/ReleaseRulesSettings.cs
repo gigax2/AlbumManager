@@ -78,7 +78,7 @@ namespace Lidarr.Plugin.AlbumManager.Rules
         public IEnumerable<KeyValuePair<string, string>> Preferred { get; set; }
 
         [FieldDefinition(3, Label = "Track Count", Type = FieldType.Select, SelectOptions = typeof(TrackCountPreference),
-            HelpText = "Most common: the track count most of the album's releases share (usually the standard edition).")]
+            HelpText = "Most common: the track count most of the album's releases share (usually the standard edition); on a tie, the fewest tracks.")]
         public int TrackCount { get; set; }
 
         [FieldDefinition(4, Label = "Score", Type = FieldType.Number,

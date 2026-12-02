@@ -78,8 +78,8 @@ differently, for example the CD release, the standard edition, or a release with
    - **Must Not Contain**: releases matching any of these terms are not chosen.
    - **Preferred**: a term and a score (for example `Deluxe` = `-10`). Scores of matching terms add up.
    - **Track Count**: *Most tracks* (Lidarr's default), *Fewest tracks*, or *Most common track count*
-     (the count most of the album's releases share, usually the standard edition). Its **Score** is
-     added to releases with that track count; with 0 it only breaks ties.
+     (the count most of the album's releases share, usually the standard edition; on a tie, the fewest
+     tracks). Its **Score** is added to releases with that track count; with 0 it only breaks ties.
    - **Prefer Latin Script**: prefer releases whose title uses only Latin letters ("Hoshi" over "星").
      Its **Score** works the same way.
    - **Download Track Count**: see [Downloading the right edition](#downloading-the-right-edition).
