@@ -1,11 +1,11 @@
 /*
- * AlbumManager for Lidarr: Albums and Tracks views for the Library, the release rules' markers and
+ * AlbumManager for Lidarr: an Albums view for the Library, the release rules' markers and
  * controls in Lidarr's own pages, and download status indicators.
  *
  * Injected by Lidarr.Plugin.AlbumManager into Lidarr's index.html. Lidarr's UI is a compiled React
  * app, so this script works from the outside:
- *   - adds "Albums" and "Tracks" to the Library > View menu and as sidebar entries below Library;
- *     when one is chosen, hides the artist index and renders that view in its place
+ *   - adds "Albums" to the Library > View menu and as a sidebar entry below Library;
+ *     when it is chosen, hides the artist index and renders that view in its place
  *   - decorates Lidarr's pages (artist and album pages, Edit Album, Manual Import, Wanted, the
  *     artist index, Unmapped Files, the Release Rules settings) on every DOM change (see sync)
  *   - reuses Lidarr's own CSS module classes (looked up from the loaded stylesheets) and theme
@@ -39,11 +39,8 @@
   ];
   var prefs = loadPrefs();
   var data = {
-    albums: null, loadedAt: 0, loading: false, error: null,
-    tracks: null, tracksLoadedAt: 0, tracksLoading: false, tracksError: null, tracksProgress: ''
+    albums: null, loadedAt: 0, loading: false, error: null
   };
-  var TRACK_PAGE = 500;
-  var trackLimit = TRACK_PAGE;
   var savedScroll = 0;
   var openMenu = null;
   var viewMenuArmedAt = 0;
@@ -57,8 +54,7 @@
 
   function loadPrefs() {
     var d = {
-      view: 'artists', layout: 'posters', sortKey: 'artist', sortDir: 'asc', filter: 'all', type: 'any', size: 'medium', search: '',
-      tSortKey: 'artist', tSortDir: 'asc', tFilter: 'all',
+      view: 'artists', layout: 'posters', sortKey: 'artist', sortDir: 'asc', filter: 'all', type: 'any', size: 'medium',
       // Artist page search behaviour (Options menu); off = Lidarr's own.
       artistSearchPerAlbum: false, artistInteractivePicker: false,
       // Hide filters (icons in the header bar), per page kind: artist, albums (our view), wanted.
@@ -78,7 +74,7 @@
     d.hide = hide;
     if (!SIZES[d.size]) d.size = 'medium';
     if (d.layout !== 'table') d.layout = 'posters';
-    if (['artists', 'albums', 'tracks'].indexOf(d.view) < 0) d.view = 'artists';
+    if (d.view !== 'albums') d.view = 'artists';
     return d;
   }
 
@@ -105,12 +101,11 @@
 
   // True when the Library screen should show one of our views instead of Lidarr's artist index.
   function isOurView() {
-    return prefs.view === 'albums' || prefs.view === 'tracks';
+    return prefs.view === 'albums';
   }
 
   function ensureData() {
-    if (prefs.view === 'tracks') loadTracks(false);
-    else loadAlbums(false);
+    loadAlbums(false);
   }
 
   // ---------------------------------------------------------------- Lidarr CSS module classes
@@ -447,7 +442,7 @@
   function onQueueChanged(membershipChanged) {
     paintQueue();
     schedule();
-    if (membershipChanged && isLibrary() && isOurView() && prefs.view !== 'tracks' && prefs.filter === 'downloading') {
+    if (membershipChanged && isLibrary() && isOurView() && prefs.filter === 'downloading') {
       var act = document.activeElement;
       if (!(act && act.tagName === 'SELECT' && act.closest('#av-root')) && !document.querySelector('.av-modal-bg')) keepScroll(renderContent);
     }
@@ -679,88 +674,6 @@
     return t;
   }
 
-  // Lidarr's track API only answers per artist, so fetch tracks + track files for every artist
-  // (a few at a time) and join them with the album list.
-  function loadTracks(force) {
-    if (data.tracksLoading) return;
-    if (!force && data.tracks && Date.now() - data.tracksLoadedAt < 5 * 60000) return;
-    data.tracksLoading = true;
-    data.tracksError = null;
-    data.tracksProgress = 'Loading artists…';
-    render();
-
-    var albumsById = {};
-    var rows = [];
-    loadAlbums(force)
-      .then(function (albums) {
-        (albums || []).forEach(function (a) { albumsById[a.id] = a; });
-        return api('GET', '/artist').then(function (r) { return r.json(); });
-      })
-      .then(function (artists) {
-        var queue = artists.slice();
-        var done = 0;
-        function worker() {
-          var artist = queue.shift();
-          if (!artist) return Promise.resolve();
-          return Promise.all([
-            api('GET', '/track?artistId=' + artist.id).then(function (r) { return r.json(); }),
-            api('GET', '/trackfile?artistId=' + artist.id).then(function (r) { return r.json(); })
-          ]).then(function (res) {
-            var files = {};
-            res[1].forEach(function (f) { files[f.id] = f; });
-            res[0].forEach(function (t) { rows.push(trackRow(t, artist, albumsById[t.albumId], files[t.trackFileId])); });
-            done++;
-            data.tracksProgress = 'Loading tracks… ' + done + ' / ' + artists.length + ' artists';
-            if (prefs.view === 'tracks') renderContent();
-          }).then(worker);
-        }
-        var workers = [];
-        for (var i = 0; i < Math.min(6, artists.length); i++) workers.push(worker());
-        return Promise.all(workers);
-      })
-      .then(function () {
-        data.tracks = rows;
-        data.tracksLoadedAt = Date.now();
-      })
-      .catch(function (e) {
-        data.tracksError = e.message || String(e);
-        if (window.console) console.warn('[AlbumManager]', e);
-      })
-      .then(function () {
-        data.tracksLoading = false;
-        render();
-      });
-  }
-
-  function trackRow(t, artist, album, file) {
-    var media = (file && file.mediaInfo) || {};
-    var quality = file && file.quality && file.quality.quality ? file.quality.quality.name : '';
-    return {
-      id: t.id,
-      title: t.title || '',
-      number: t.trackNumber || String(t.absoluteTrackNumber || ''),
-      abs: t.absoluteTrackNumber || 0,
-      medium: t.mediumNumber || 1,
-      duration: t.duration || 0,
-      hasFile: !!t.hasFile,
-      artistName: artist.artistName || '',
-      artistSort: artist.sortName || artist.artistName || '',
-      artistFid: artist.foreignArtistId || '',
-      albumTitle: album ? album.title : '',
-      albumFid: album ? album.foreignAlbumId : '',
-      albumId: album ? album.id : 0,
-      albumMonitored: album ? !!album.monitored : false,
-      albumDate: album ? releaseTime(album) : null,
-      quality: quality,
-      qualityWeight: file ? file.qualityWeight || 0 : -1,
-      codec: media.audioCodec || '',
-      bitrate: media.audioBitRate || '',
-      size: file ? file.size || 0 : 0,
-      path: file ? file.path || '' : '',
-      search: fold((t.title || '') + '\n' + (artist.artistName || '') + '\n' + (album ? album.title : ''))
-    };
-  }
-
   // ---------------------------------------------------------------- helpers
 
   function esc(s) {
@@ -882,17 +795,6 @@
   }
 
   function pickSort(key) {
-    if (prefs.view === 'tracks') {
-      if (prefs.tSortKey === key) {
-        prefs.tSortDir = prefs.tSortDir === 'asc' ? 'desc' : 'asc';
-      } else {
-        prefs.tSortKey = key;
-        prefs.tSortDir = key === 'duration' || key === 'size' || key === 'quality' ? 'desc' : 'asc';
-      }
-      savePrefs();
-      renderContent();
-      return;
-    }
     if (prefs.sortKey === key) {
       prefs.sortDir = prefs.sortDir === 'asc' ? 'desc' : 'asc';
     } else {
@@ -978,9 +880,6 @@
       '#av-root .av-icon{display:flex;justify-content:center;align-items:center;height:21px;font-size:21px}',
       '#av-root .av-icon svg{height:21px;width:auto}',
       '#av-root .av-sep{width:1px;height:40px;margin:0 10px;background:currentColor;opacity:.25}',
-      '#av-search{width:220px;height:32px;padding:0 10px;margin:0 10px;border:1px solid var(--inputBorderColor,#555);border-radius:4px;',
-      '  background:var(--inputBackgroundColor,#333);color:var(--textColor,#ccc);font-size:14px;outline:none}',
-      '#av-search:focus{border-color:var(--inputFocusBorderColor,#66afe9)}',
       '#av-body{flex:1 0 1px;min-height:0;overflow-y:auto;overflow-x:hidden;padding:20px;',
       '  scrollbar-color:var(--scrollbarBackgroundColor) transparent;scrollbar-width:thin}',
       '#av-table-wrap{overflow-x:auto}',
@@ -1070,13 +969,6 @@
       '#av-table a{color:inherit;text-decoration:none}',
       '#av-table a:hover{color:var(--linkHoverColor,#5d9cec);text-decoration:underline}',
       '#av-table .av-c-num{text-align:right}',
-      '#av-table .av-c-album{max-width:300px;overflow:hidden;text-overflow:ellipsis}',
-      '#av-table.av-tracks td{padding:5px 8px}',
-      '#av-table tr.av-t-missing .av-c-title{color:var(--helpTextColor,#909293)}',
-      '.av-t-ok{color:var(--successColor,#27c24c);display:inline-flex}',
-      '.av-t-miss{color:var(--dangerColor,#f05050);font-size:10px}',
-      '#av-table tr.av-t-missing .av-t-miss[title*="not monitored"]{color:var(--warningColor,#ffa500)}',
-      '.av-more{padding:16px}',
       '.av-mon{display:inline-flex;cursor:pointer;color:var(--textColor,#ccc);opacity:.9}',
       '.av-mon:hover{opacity:1;color:var(--linkHoverColor,#5d9cec)}',
       '.av-mon.av-busy{opacity:.4;pointer-events:none}',
@@ -1162,7 +1054,6 @@
       '.av-dlslot:empty{display:none}',
       '.av-cover .av-dlslot{position:absolute;left:6px;bottom:6px;z-index:1}',
       '.av-c-tracks{white-space:nowrap}.av-c-tracks .av-tpb{display:inline-block;vertical-align:middle}.av-c-tracks .av-dlslot{margin-left:8px}',
-      '.av-dlslot:not(:empty) + .av-t-miss{display:none}',
       '.av-dl-ext{display:inline-block;margin-left:8px;vertical-align:middle}',
       '.av-dl-ext.av-dl-ext-mini{margin-left:0}.av-dl-ext-mini + span{display:none !important}',
       '.av-hdr.av-hdr-dl{cursor:pointer}',
@@ -1193,7 +1084,7 @@
       '.av-mi-bad .av-mi-count{color:var(--dangerColor,#f05050)}',
       '.av-mi-pick{color:var(--successColor,#27c24c)}.av-mi-notpick{color:var(--warningColor,#ffa500);cursor:help}',
       '.av-rescan.av-busy-btn svg{animation:av-spin 1s linear infinite}.av-rescan.av-busy-btn{pointer-events:none;opacity:.7}',
-      // Library entry while our Albums/Tracks view is shown (see ensureSidebarItem)
+      // Library entry while our Albums view is shown (see ensureSidebarItem)
       '[data-av-inactive]{border-left-color:transparent !important}',
       '[data-av-inactive] > a{background-color:transparent !important;color:var(--sidebarColor) !important}',
       '[data-av-inactive] > a:hover{color:var(--themeBlue) !important}',
@@ -1223,7 +1114,7 @@
       '.av-menu .av-check{width:14px;text-align:right}',
       '.av-menu .av-msep{height:1px;margin:4px 0;background:var(--borderColor,#555)}',
       '.av-menu .av-mhead{padding:6px 15px 2px;font-size:11px;text-transform:uppercase;color:var(--helpTextColor,#909293)}',
-      '@media (max-width:768px){#av-search{width:120px}#av-body{padding:10px}#av-grid{gap:10px}#av-root .av-label{display:none}}'
+      '@media (max-width:768px){#av-body{padding:10px}#av-grid{gap:10px}#av-root .av-label{display:none}}'
     ].join('\n');
     var el = document.createElement('style');
     el.id = 'av-style';
@@ -1273,7 +1164,6 @@
             '<span class="av-icon"><span class="av-sel av-sel-tb"></span></span>' +
             '<div class="' + cls('PageToolbarButton-labelContainer') + '"><div class="av-label ' + cls('PageToolbarButton-label') + '">Select All</div></div></a>' +
           '<div id="av-actions" hidden></div>' +
-          '<input id="av-search" type="search" placeholder="Search tracks, albums or artists" autocomplete="off">' +
         '</div>' +
         '<div class="av-tb-section">' +
           button('av-options', 'options', 'Options') +
@@ -1285,31 +1175,7 @@
       '</div>' +
       '<div id="av-body"><div id="av-content"></div></div>';
 
-    var search = root.querySelector('#av-search');
-    search.value = prefs.search;
-    // Debounced: every render rebuilds the whole grid/table, which is slow for big libraries.
-    var searchTimer = 0;
-    search.addEventListener('input', function () {
-      clearTimeout(searchTimer);
-      searchTimer = setTimeout(function () {
-        prefs.search = search.value;
-        savePrefs();
-        renderContent();
-      }, 150);
-    });
-
-    root.querySelector('#av-refresh').addEventListener('click', function () {
-      if (prefs.view === 'tracks') loadTracks(true); else loadAlbums(true);
-    });
-    // Tracks table renders in pages; load the next page when scrolled near the bottom.
-    root.querySelector('#av-body').addEventListener('scroll', function (e) {
-      if (prefs.view !== 'tracks' || !data.tracks) return;
-      var b = e.currentTarget;
-      if (b.scrollTop + b.clientHeight > b.scrollHeight - 600 && trackLimit < lastTrackCount) {
-        trackLimit += TRACK_PAGE;
-        renderContent(true);
-      }
-    });
+    root.querySelector('#av-refresh').addEventListener('click', function () { loadAlbums(true); });
     root.querySelector('#av-select').addEventListener('click', function () { setSelectMode(!select.on); });
     root.querySelector('#av-selall').addEventListener('click', function () { if (!select.busy) toggleSelectAllVisible(); });
     root.querySelector('#av-actions').addEventListener('click', onActionClick);
@@ -1385,26 +1251,14 @@
   function render() {
     var root = document.getElementById('av-root');
     if (!root) return;
-    var tracks = prefs.view === 'tracks';
     root.classList.toggle('av-selmode', select.on);
-    root.querySelector('#av-refresh').classList.toggle('av-disabled', tracks ? data.tracksLoading : data.loading);
-    root.querySelector('#av-select').hidden = tracks;
-    // Albums view: no search box (the Hide icons and Filter menu narrow it down).
-    root.querySelector('#av-search').hidden = !tracks;
+    root.querySelector('#av-refresh').classList.toggle('av-disabled', data.loading);
     renderContent();
   }
 
-  // keepLimit: true only when paging further down the tracks table.
-  function renderContent(keepLimit) {
+  function renderContent() {
     var host = document.getElementById('av-content');
     if (!host) return;
-    if (keepLimit !== true) trackLimit = TRACK_PAGE;
-
-    if (prefs.view === 'tracks') {
-      renderActions();
-      host.innerHTML = renderTracksView();
-      return;
-    }
 
     if (data.error && !data.albums) {
       host.innerHTML = '<div class="av-message">Unable to load albums: ' + esc(data.error) + '</div>';
@@ -1803,12 +1657,12 @@
     var album = byId(albumId);
     if (!album || !album.releases) return;
     var prev = selectedRelease(album);
-    if (prev && prev.id === releaseId) { delete releasePending[albumId]; renderContent(true); schedule(); return; }
+    if (prev && prev.id === releaseId) { delete releasePending[albumId]; renderContent(); schedule(); return; }
     var next = relById(album, releaseId);
     function undo() {
       delete releasePending[albumId];
       if (el && prev) el.value = String(prev.id);
-      renderContent(true);
+      renderContent();
       schedule();
     }
     // A download in the queue was grabbed for the current release; say what switching means for it
@@ -1868,7 +1722,7 @@
       })
       .then(function () {
         delete releaseBusy[albumId];
-        renderContent(true);
+        renderContent();
         schedule();
       });
   }
@@ -1958,7 +1812,7 @@
     if (!root) return;
     root.classList.toggle('av-selmode', select.on);
     var host = document.getElementById('av-content');
-    if (host && prefs.view !== 'tracks') {
+    if (host) {
       host.querySelectorAll('.av-card[data-id], #av-table tr[data-id]').forEach(function (el) {
         var on = !!select.ids[el.getAttribute('data-id')];
         var row = el.tagName === 'TR';
@@ -2070,13 +1924,13 @@
     var allBtn = document.getElementById('av-selall');
     if (allBtn) {
       var all = select.on && lastVisible.length > 0 && lastVisible.every(function (a) { return select.ids[a.id]; });
-      allBtn.hidden = !select.on || prefs.view === 'tracks';
+      allBtn.hidden = !select.on;
       allBtn.classList.toggle('av-selected', all);
       allBtn.classList.toggle('av-disabled', !!select.busy);
       allBtn.setAttribute('aria-pressed', all ? 'true' : 'false');
       allBtn.querySelector('.av-sel').innerHTML = all ? CHECK : '';
     }
-    bar.hidden = !select.on || prefs.view === 'tracks';
+    bar.hidden = !select.on;
     if (bar.hidden) { bar.innerHTML = ''; bar.removeAttribute('data-av-key'); return; }
     var n = selectedIds().length;
     var none = n === 0 || select.busy;
@@ -2275,156 +2129,6 @@
     '</div>';
   }
 
-  // ---------------------------------------------------------------- tracks view
-
-  var TRACK_FILTERS = [
-    ['all', 'All'],
-    ['downloaded', 'Downloaded'],
-    ['missing', 'Missing (album monitored)'],
-    ['missingAll', 'Missing (all)']
-  ];
-
-  var TRACK_SORTS = [
-    ['artist', 'Artist'],
-    ['title', 'Track Title'],
-    ['album', 'Album'],
-    ['duration', 'Duration'],
-    ['quality', 'Quality'],
-    ['size', 'Size']
-  ];
-
-  var lastTrackCount = 0;
-
-  function formatDuration(ms) {
-    if (!ms) return '';
-    var s = Math.round(ms / 1000);
-    var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
-    var mm = h ? String(m).padStart(2, '0') : String(m);
-    return (h ? h + ':' : '') + mm + ':' + String(sec).padStart(2, '0');
-  }
-
-  function visibleTracks() {
-    var term = fold(prefs.search).trim();
-    var list = (data.tracks || []).filter(function (t) {
-      switch (prefs.tFilter) {
-        case 'downloaded': if (!t.hasFile) return false; break;
-        case 'missing': if (t.hasFile || !t.albumMonitored) return false; break;
-        case 'missingAll': if (t.hasFile) return false; break;
-      }
-      if (term && t.search.indexOf(term) < 0) return false;
-      return true;
-    });
-
-    var dir = prefs.tSortDir === 'desc' ? -1 : 1;
-    // Natural album order: release date, then disc, then track number.
-    function inAlbum(x, y) {
-      var dx = x.albumDate === null ? Infinity : x.albumDate, dy = y.albumDate === null ? Infinity : y.albumDate;
-      return (dx - dy) || byText(x.albumTitle, y.albumTitle) || (x.medium - y.medium) || (x.abs - y.abs);
-    }
-    list.sort(function (x, y) {
-      var r;
-      switch (prefs.tSortKey) {
-        case 'title': r = byText(x.title, y.title); break;
-        case 'album': r = byText(x.albumTitle, y.albumTitle) || (x.medium - y.medium) || (x.abs - y.abs); break;
-        case 'duration': r = x.duration - y.duration; break;
-        case 'quality': r = x.qualityWeight - y.qualityWeight; break;
-        case 'size': r = x.size - y.size; break;
-        default:
-          r = byText(x.artistSort, y.artistSort);
-          if (r === 0) return inAlbum(x, y);
-      }
-      return r * dir || byText(x.artistSort, y.artistSort) || inAlbum(x, y);
-    });
-    return list;
-  }
-
-  function renderTracksView() {
-    if (data.tracksError && !data.tracks) {
-      return '<div class="av-message">Unable to load tracks: ' + esc(data.tracksError) + '</div>';
-    }
-    if (!data.tracks) {
-      return '<div class="av-message">' + esc(data.tracksProgress || 'Loading tracks…') + '</div>';
-    }
-
-    var list = visibleTracks();
-    lastTrackCount = list.length;
-    var html = [];
-
-    if (!list.length) {
-      html.push('<div class="av-message">' + (data.tracks.length ? 'No tracks match the current filter.' : 'No tracks yet.') + '</div>');
-    } else {
-      var cols = [
-        ['#', null, 'av-c-num'],
-        ['Title', 'title', ''],
-        ['Artist', 'artist', ''],
-        ['Album', 'album', ''],
-        ['Duration', 'duration', 'av-c-num'],
-        ['Quality', 'quality', ''],
-        ['Format', null, ''],
-        ['Size', 'size', 'av-c-num'],
-        ['', null, '']
-      ];
-      var head = cols.map(function (c) {
-        if (!c[1]) return '<th class="av-nosort ' + c[2] + '">' + esc(c[0]) + '</th>';
-        var arrow = prefs.tSortKey === c[1] ? '<span class="av-arrow">' + (prefs.tSortDir === 'asc' ? '▲' : '▼') + '</span>' : '';
-        return '<th data-sort="' + c[1] + '" class="' + c[2] + '">' + esc(c[0]) + arrow + '</th>';
-      }).join('');
-
-      var rows = list.slice(0, trackLimit).map(function (t) {
-        var albumLink = t.albumFid
-          ? '<a href="' + esc(urlBase + '/album/' + t.albumFid) + '" data-nav="/album/' + esc(t.albumFid) + '" title="' + esc(t.albumTitle) + '">' + esc(t.albumTitle) + '</a>'
-          : esc(t.albumTitle);
-        var format = [t.codec, t.bitrate].filter(Boolean).join(' · ');
-        var status = t.hasFile
-          ? '<span class="av-t-ok" title="Downloaded">' + CHECK + '</span>'
-          : (t.albumId ? dlSlot(t.albumId, true) : '') + '<span class="av-t-miss" title="' + (t.albumMonitored ? 'Missing (album monitored)' : 'Missing (album not monitored)') + '">●</span>';
-        return '<tr' + (t.hasFile ? '' : ' class="av-t-missing"') + '>' +
-          '<td class="av-c-num av-meta">' + esc(t.number) + '</td>' +
-          '<td class="av-c-title"' + (t.path ? ' title="' + esc(t.path) + '"' : '') + '>' + esc(t.title) + '</td>' +
-          '<td class="av-c-artist">' + (t.artistFid
-            ? '<a href="' + esc(urlBase + '/artist/' + t.artistFid) + '" data-nav="/artist/' + esc(t.artistFid) + '">' + esc(t.artistName) + '</a>'
-            : esc(t.artistName)) + '</td>' +
-          '<td class="av-c-album">' + albumLink + '</td>' +
-          '<td class="av-c-num">' + esc(formatDuration(t.duration)) + '</td>' +
-          '<td>' + esc(t.quality) + '</td>' +
-          '<td class="av-meta">' + esc(format) + '</td>' +
-          '<td class="av-c-num">' + (t.size ? esc(formatBytes(t.size)) : '') + '</td>' +
-          '<td>' + status + '</td>' +
-        '</tr>';
-      }).join('');
-
-      html.push('<div id="av-table-wrap"><table id="av-table" class="av-tracks"><thead><tr>' + head + '</tr></thead><tbody>' + rows + '</tbody></table></div>');
-      if (list.length > trackLimit) {
-        html.push('<div class="av-message av-more">Showing ' + trackLimit + ' of ' + list.length + ' tracks — scroll for more</div>');
-      }
-    }
-
-    html.push(renderTracksFooter(list));
-    return html.join('');
-  }
-
-  function renderTracksFooter(list) {
-    var all = data.tracks || [];
-    var have = 0, size = 0, duration = 0, missingMon = 0;
-    all.forEach(function (t) {
-      if (t.hasFile) have++;
-      else if (t.albumMonitored) missingMon++;
-      size += t.size;
-      duration += t.duration;
-    });
-    return '<div class="av-footer">' +
-      '<div class="av-legend">' +
-        '<div><span class="av-k-complete"></span>Downloaded</div>' +
-        '<div><span class="av-k-missing"></span>Missing (album monitored)</div>' +
-        '<div><span class="av-k-unmonitored"></span>Missing (album not monitored)</div>' +
-      '</div>' +
-      '<div class="av-stats">' + statRow('Tracks', all.length) + statRow('Shown', list.length) + '</div>' +
-      '<div class="av-stats">' + statRow('Downloaded', have) + statRow('Missing', all.length - have) + '</div>' +
-      '<div class="av-stats">' + statRow('Missing (monitored)', missingMon) + statRow('Total Duration', formatDuration(duration)) + '</div>' +
-      '<div class="av-stats">' + statRow('Total File Size', formatBytes(size)) + '</div>' +
-    '</div>';
-  }
-
   // ---------------------------------------------------------------- menus
 
   function item(label, selected, onPick, extra, tip) {
@@ -2438,28 +2142,20 @@
       'sep',
       'Albums',
       item('Posters', albums && prefs.layout === 'posters', function () { setView('albums', 'posters'); }),
-      item('Table', albums && prefs.layout === 'table', function () { setView('albums', 'table'); }),
-      'sep',
-      item('Tracks', prefs.view === 'tracks', function () { setView('tracks'); })
+      item('Table', albums && prefs.layout === 'table', function () { setView('albums', 'table'); })
     ];
   }
 
   function sortMenu() {
-    var tracks = prefs.view === 'tracks';
-    var key = tracks ? prefs.tSortKey : prefs.sortKey;
-    var dir = tracks ? prefs.tSortDir : prefs.sortDir;
-    return (tracks ? TRACK_SORTS : SORTS).map(function (s) {
+    var key = prefs.sortKey;
+    var dir = prefs.sortDir;
+    return SORTS.map(function (s) {
       var sel = key === s[0];
       return item(s[1], sel, function () { pickSort(s[0]); }, sel ? (dir === 'asc' ? '▲' : '▼') : '');
     });
   }
 
   function filterMenu() {
-    if (prefs.view === 'tracks') {
-      return TRACK_FILTERS.map(function (f) {
-        return item(f[1], prefs.tFilter === f[0], function () { prefs.tFilter = f[0]; savePrefs(); renderContent(); });
-      });
-    }
     var items = FILTERS.map(function (f) {
       return item(f[1], prefs.filter === f[0], function () { prefs.filter = f[0]; savePrefs(); renderContent(); });
     });
@@ -2486,7 +2182,7 @@
 
   function optionsMenu() {
     var items = [];
-    if (prefs.view === 'tracks' || prefs.layout === 'table') {
+    if (prefs.layout === 'table') {
       items.push('Sort by clicking a column header');
     } else {
       items.push('Poster size');
@@ -2577,7 +2273,8 @@
   function injectViewMenuItem() {
     if (!viewMenuArmedAt) return;
     if (Date.now() - viewMenuArmedAt > 2000) { viewMenuArmedAt = 0; return; }
-    var menus = qa('MenuContent-menuContent').filter(notOurs);
+    // Lidarr keeps the closed menus' (empty) containers in the page: take the open one, with items.
+    var menus = qa('MenuContent-menuContent').filter(function (m) { return notOurs(m) && qa('MenuItem-menuItem', m).length; });
     var menu = menus[menus.length - 1];
     if (!menu || menu.querySelector('.av-view-item')) return;
     var items = qa('MenuItem-menuItem', menu);
@@ -2585,7 +2282,7 @@
     if (!last) return;
     viewMenuArmedAt = 0;
 
-    [['albums', 'Albums'], ['tracks', 'Tracks']].forEach(function (v) {
+    [['albums', 'Albums']].forEach(function (v) {
       var clone = last.cloneNode(true);
       clone.classList.add('av-view-item');
       clone.removeAttribute('href');
@@ -2614,15 +2311,13 @@
     }
   }
 
-  // Sidebar: "Albums" and "Tracks" as top-level entries right below Library (cloned from the
-  // Calendar entry, with their own icons). While one of them is shown, Library is drawn as
+  // Sidebar: "Albums" as a top-level entry right below Library (cloned from the
+  // Calendar entry, with its own icon). While it is shown, Library is drawn as
   // inactive (React still considers it active, since the path is "/"), and its "Library" link
   // switches back to the artist view.
   var SIDE_ITEMS = [
     ['albums', 'Albums', '0 0 512 512',
-      '<path fill="currentColor" fill-rule="evenodd" d="M256 16a240 240 0 1 0 0 480 240 240 0 1 0 0-480zm0 176a64 64 0 1 1 0 128 64 64 0 1 1 0-128zm0 40a24 24 0 1 0 0 48 24 24 0 1 0 0-48z"/>'],
-    ['tracks', 'Tracks', '0 0 512 512',
-      '<path fill="currentColor" d="M48 88a40 40 0 1 0 0 80 40 40 0 1 0 0-80zm128 16h320v48H176zM48 216a40 40 0 1 0 0 80 40 40 0 1 0 0-80zm128 16h320v48H176zM48 344a40 40 0 1 0 0 80 40 40 0 1 0 0-80zm128 16h320v48H176z"/>']
+      '<path fill="currentColor" fill-rule="evenodd" d="M256 16a240 240 0 1 0 0 480 240 240 0 1 0 0-480zm0 176a64 64 0 1 1 0 128 64 64 0 1 1 0-128zm0 40a24 24 0 1 0 0 48 24 24 0 1 0 0-48z"/>']
   ];
 
   function ensureSidebarItem() {

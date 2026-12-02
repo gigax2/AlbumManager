@@ -1,6 +1,6 @@
 # AlbumManager for Lidarr
 
-A Lidarr plugin that adds album and track views to the Library, and release rules that choose which
+A Lidarr plugin that adds an album view to the Library, and release rules that choose which
 release (edition) of each album Lidarr uses.
 
 ## Install
@@ -11,25 +11,22 @@ Requires a Lidarr build with plugin support, **3.1.6.5079 or newer**.
 2. Enter this repository's GitHub URL and click **Install**
 3. Restart Lidarr, then hard-refresh the browser (Ctrl+F5)
 
-## Albums and Tracks views
+## Albums view
 
-Open them from **Library → View** or from the **Albums** and **Tracks** entries below Library in the
-sidebar. Clicking **Library** goes back to the artist view.
+Open it from **Library → View** or from the **Albums** entry below Library in the sidebar. Clicking
+**Library** goes back to the artist view.
 
 **Albums** shows every album in your library, as posters or as a table.
 - **Posters**: cover, track progress bar, title, artist, year and type, in three sizes.
 - **Table**: monitored toggle, album, artist, type, release date, Auto Release, the selected release
   (a dropdown), track progress and size. Click a column header to sort.
-- **Search** by album or artist, **sort** (artist, title, type, release date, release, tracks, size) and
+- **Sort** (artist, title, type, release date, release, tracks, size) and
   **filter**: monitored, unmonitored, missing tracks, all tracks downloaded, wrong release, fixed release,
   in download queue, and album type.
 - **Select Albums**: monitor, unmonitor, search, refresh metadata, turn Auto Release on or off, apply the
   release rules, or delete the selected albums (optionally with their files).
 
-**Tracks** lists every track of every artist, with duration, quality, format and size. Filter by
-downloaded or missing, and sort by any column.
-
-Both views follow Lidarr's theme and update when Lidarr changes something (imports, edits, refreshes).
+The view follows Lidarr's theme and updates when Lidarr changes something (imports, edits, refreshes).
 
 ## Additions to Lidarr's own pages
 
@@ -156,7 +153,7 @@ import by hand or remove.
 
 ## Options
 
-In the Albums or Tracks view, **Options** holds:
+In the Albums view, **Options** holds:
 - **Poster size** (poster view).
 - **Artist page** settings, both off by default, so Lidarr's own buttons work as usual:
   - **Search Monitored: one search per album**. Lidarr's Search Monitored runs one search for the
