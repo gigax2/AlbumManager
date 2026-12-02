@@ -986,8 +986,11 @@
       '#av-table-wrap{overflow-x:auto}',
       // select mode
       '#av-root .av-btn.av-active{color:var(--primaryColor,#5d9cec)}',
-      '.av-card.av-selecting{cursor:pointer}',
-      '.av-card.av-selecting .av-cover,.av-card.av-selecting a{pointer-events:none}',
+      // Select mode is a class on #av-root: the boxes are always rendered, so turning it on/off and
+      // selecting albums only patch classes instead of rebuilding every card.
+      '#av-root:not(.av-selmode) .av-card > .av-sel,#av-root:not(.av-selmode) .av-selcol{display:none}',
+      '#av-root.av-selmode .av-card{cursor:pointer}',
+      '#av-root.av-selmode .av-card .av-cover,#av-root.av-selmode .av-card a{pointer-events:none}',
       '.av-card.av-selected{outline:3px solid var(--primaryColor,#5d9cec);outline-offset:-3px}',
       '.av-sel{position:absolute;top:6px;right:6px;z-index:2;display:flex;align-items:center;justify-content:center;width:22px;height:22px;',
       '  border:2px solid #fff;border-radius:4px;background:rgba(0,0,0,.5);color:#fff;box-shadow:0 0 4px rgba(0,0,0,.6)}',
@@ -1383,6 +1386,7 @@
     var root = document.getElementById('av-root');
     if (!root) return;
     var tracks = prefs.view === 'tracks';
+    root.classList.toggle('av-selmode', select.on);
     root.querySelector('#av-refresh').classList.toggle('av-disabled', tracks ? data.tracksLoading : data.loading);
     root.querySelector('#av-select').hidden = tracks;
     // Albums view: no search box (the Hide icons and Filter menu narrow it down).
@@ -1434,8 +1438,8 @@
         var artist = a.artist || {};
         var src = cover.local || cover.remote;
         html.push(
-          '<div class="av-card' + (select.on ? ' av-selecting' : '') + (select.ids[a.id] ? ' av-selected' : '') + '" data-id="' + a.id + '">' +
-            (select.on ? '<span class="av-sel">' + (select.ids[a.id] ? CHECK : '') + '</span>' : '') +
+          '<div class="av-card' + (select.ids[a.id] ? ' av-selected' : '') + '" data-id="' + a.id + '">' +
+            '<span class="av-sel">' + (select.ids[a.id] ? CHECK : '') + '</span>' +
             '<a class="av-cover' + (src ? '' : ' av-noimg') + '" href="' + esc(urlBase + '/album/' + a.foreignAlbumId) + '"' +
               ' data-nav="/album/' + esc(a.foreignAlbumId) + '" title="' + esc(a.title) + '">' +
               (src
@@ -1884,8 +1888,8 @@
     var head = cols.map(function (c) {
       if (!c[1]) {
         var all = list.length && list.every(function (a) { return select.ids[a.id]; });
-        return (select.on ? '<th class="av-nosort" style="width:30px"><span class="av-cb' + (all ? ' av-on-cb' : '') + '" data-select-all title="Select all">' +
-          (all ? CHECK : '') + '</span></th>' : '') + '<th class="av-nosort" style="width:30px"></th>';
+        return '<th class="av-nosort av-selcol" style="width:30px"><span class="av-cb' + (all ? ' av-on-cb' : '') + '" data-select-all title="Select all">' +
+          (all ? CHECK : '') + '</span></th>' + '<th class="av-nosort" style="width:30px"></th>';
       }
       var arrow = prefs.sortKey === c[1] ? '<span class="av-arrow">' + (prefs.sortDir === 'asc' ? '▲' : '▼') + '</span>' : '';
       return '<th data-sort="' + c[1] + '" class="' + c[2] + '"' + (c[3] ? ' title="' + esc(c[3]) + '"' : '') + '>' + esc(c[0]) + arrow + '</th>';
@@ -1900,7 +1904,7 @@
       var sel = !!select.ids[a.id];
       var rowCls = [sel ? 'av-selected-row' : '', wrongRelease(a) ? 'av-wrong-row' : ''].filter(Boolean).join(' ');
       return '<tr data-id="' + a.id + '"' + (rowCls ? ' class="' + rowCls + '"' : '') + '>' +
-        (select.on ? '<td><span class="av-cb' + (sel ? ' av-on-cb' : '') + '">' + (sel ? CHECK : '') + '</span></td>' : '') +
+        '<td class="av-selcol"><span class="av-cb' + (sel ? ' av-on-cb' : '') + '">' + (sel ? CHECK : '') + '</span></td>' +
         '<td>' + monitorToggle(a) + '</td>' +
         '<td class="av-c-title"><a href="' + esc(urlBase + '/album/' + a.foreignAlbumId) + '" data-nav="/album/' + esc(a.foreignAlbumId) + '" title="' + esc(a.title) + '">' + esc(a.title) + '</a></td>' +
         '<td class="av-c-artist">' + (artist.foreignArtistId
@@ -1945,7 +1949,32 @@
     select.message = '';
     var btn = document.getElementById('av-select');
     if (btn) btn.classList.toggle('av-active', on);
-    renderContent();
+    syncSelection();
+  }
+
+  // Show select mode and the selection on the rendered cards/rows without re-rendering them.
+  function syncSelection() {
+    var root = document.getElementById('av-root');
+    if (!root) return;
+    root.classList.toggle('av-selmode', select.on);
+    var host = document.getElementById('av-content');
+    if (host && prefs.view !== 'tracks') {
+      host.querySelectorAll('.av-card[data-id], #av-table tr[data-id]').forEach(function (el) {
+        var on = !!select.ids[el.getAttribute('data-id')];
+        var row = el.tagName === 'TR';
+        if (el.classList.contains(row ? 'av-selected-row' : 'av-selected') === on) return;
+        el.classList.toggle(row ? 'av-selected-row' : 'av-selected', on);
+        var box = el.querySelector(row ? '.av-selcol .av-cb' : '.av-sel');
+        if (box) { box.classList.toggle('av-on-cb', on); box.innerHTML = on ? CHECK : ''; }
+      });
+      var head = host.querySelector('[data-select-all]');
+      if (head) {
+        var all = lastVisible.length > 0 && lastVisible.every(function (a) { return select.ids[a.id]; });
+        head.classList.toggle('av-on-cb', all);
+        head.innerHTML = all ? CHECK : '';
+      }
+    }
+    renderActions();
   }
 
   function selectedIds() {
@@ -1978,7 +2007,7 @@
     }
     select.last = id;
     select.message = '';
-    keepScroll(renderContent);
+    syncSelection();
   }
 
   function toggleSelectAllVisible() {
@@ -1986,7 +2015,7 @@
     select.ids = {};
     if (!all) lastVisible.forEach(function (a) { select.ids[a.id] = true; });
     select.message = '';
-    keepScroll(renderContent);
+    syncSelection();
   }
 
   function keepScroll(fn) {
@@ -2048,7 +2077,7 @@
       allBtn.querySelector('.av-sel').innerHTML = all ? CHECK : '';
     }
     bar.hidden = !select.on || prefs.view === 'tracks';
-    if (bar.hidden) { bar.innerHTML = ''; return; }
+    if (bar.hidden) { bar.innerHTML = ''; bar.removeAttribute('data-av-key'); return; }
     var n = selectedIds().length;
     var none = n === 0 || select.busy;
     var html =
