@@ -126,6 +126,9 @@ namespace Lidarr.Plugin.AlbumManager.Rules
         ReleaseRulesResult ApplyToAlbums(IEnumerable<Album> albums, bool force = false, Action<int, int> progress = null);
         int ActiveRuleCount();
         ReleaseCheckResult Check();
+
+        // The same with the library already loaded (the album list endpoint reads it anyway).
+        ReleaseCheckResult Check(IEnumerable<Album> albums, IEnumerable<Artist> artists, ILookup<int, AlbumRelease> releasesByAlbum, IReadOnlyDictionary<int, int> trackFiles);
         SetReleaseResult SetRelease(int albumId, int releaseId, bool removeFiles = false);
         SetManagedResult SetManaged(List<int> albumIds, bool managed);
         AlbumRelease RequiredDownloadRelease(Album album);
@@ -787,22 +790,34 @@ namespace Lidarr.Plugin.AlbumManager.Rules
         // with files only when its files can move (FilesCanMove), so the UI flags these.
         public ReleaseCheckResult Check()
         {
+            if (ActiveRuleCount() == 0)
+            {
+                return new ReleaseCheckResult { RecycleBin = _configService.RecycleBin ?? string.Empty };
+            }
+
+            return Check(_albumService.GetAllAlbums(), _artistService.GetAllArtists(), _releaseService.GetAllReleases().ToLookup(r => r.AlbumId),
+                TrackFileCounts(_statistics.ArtistStatistics()));
+        }
+
+        // Track files per album, from Lidarr's statistics (one query for the whole library).
+        public static Dictionary<int, int> TrackFileCounts(IEnumerable<ArtistStatistics> statistics)
+        {
+            return statistics
+                .SelectMany(a => a.AlbumStatistics ?? new List<AlbumStatistics>())
+                .GroupBy(a => a.AlbumId)
+                .ToDictionary(g => g.Key, g => g.Sum(a => a.TrackFileCount));
+        }
+
+        public ReleaseCheckResult Check(IEnumerable<Album> albums, IEnumerable<Artist> artists, ILookup<int, AlbumRelease> releasesByAlbum, IReadOnlyDictionary<int, int> fileCounts)
+        {
             var result = new ReleaseCheckResult { Rules = ActiveRuleCount(), RecycleBin = _configService.RecycleBin ?? string.Empty };
             if (result.Rules == 0)
             {
                 return result;
             }
 
-            var releasesByAlbum = _releaseService.GetAllReleases().ToLookup(r => r.AlbumId);
-            var albumsByMetadata = _albumService.GetAllAlbums().ToLookup(a => a.ArtistMetadataId);
-
-            // Track files per album, from Lidarr's statistics (one query for the whole library).
-            var fileCounts = _statistics.ArtistStatistics()
-                .SelectMany(a => a.AlbumStatistics ?? new List<AlbumStatistics>())
-                .GroupBy(a => a.AlbumId)
-                .ToDictionary(g => g.Key, g => g.Sum(a => a.TrackFileCount));
-
-            foreach (var artist in _artistService.GetAllArtists())
+            var albumsByMetadata = albums.ToLookup(a => a.ArtistMetadataId);
+            foreach (var artist in artists)
             {
                 var rules = RulesFor(artist);
                 if (rules.Count == 0)

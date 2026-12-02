@@ -61,8 +61,9 @@
       view: 'artists', layout: 'posters', sortKey: 'artist', sortDir: 'asc', filter: 'all', type: 'any', size: 'medium',
       // Artist page search behaviour (Options menu); off = Lidarr's own.
       artistSearchPerAlbum: false, artistInteractivePicker: false,
-      // Activity → History: one row per album and event instead of per track.
-      historyAlbums: false,
+      // Activity → History: Lidarr's list (one row per track) instead of ours (one row per album and
+      // event); ours is the default. Albums per page in ours.
+      historyTracks: false, historyPageSize: 20,
       // Hide filters (icons in the header bar): filter key -> true, the same on every page.
       hide: {},
       // The Library shows Lidarr's "Monitored Only" filter because of the Unmonitored hide filter.
@@ -74,7 +75,9 @@
     } catch (e) { /* ignore */ }
     d.artistSearchPerAlbum = d.artistSearchPerAlbum === true;
     d.artistInteractivePicker = d.artistInteractivePicker === true;
-    d.historyAlbums = d.historyAlbums === true;
+    d.historyTracks = d.historyTracks === true;
+    var perPage = Math.round(Number(d.historyPageSize));
+    d.historyPageSize = perPage >= 1 && perPage <= 250 ? perPage : 20;
     // Earlier versions kept one set per page ({ artist: {...}, albums: {...}, wanted: {...} }): merged.
     var old = d.hide || {};
     var sets = ['artist', 'albums', 'wanted'].some(function (pg) { return old[pg] && typeof old[pg] === 'object'; })
@@ -149,14 +152,25 @@
     }
   }
 
+  var clsRetry = 0;
+
   function cls(name) {
     // Rescan for a missing class when a stylesheet came or went (lazy-loaded pages), else every 10s.
     if (!classMap[name]) {
       var age = Date.now() - lastScan;
-      if (age > 10000 || (age > 1000 && document.styleSheets.length !== scannedSheets)) scanStyles();
+      var changed = document.styleSheets.length !== scannedSheets;
+      if (age > 10000 || (age > 1000 && changed)) scanStyles();
+      // A stylesheet came less than a second after the last scan: look again once that second is
+      // over, even if nothing on the page changes by then.
+      else if (changed && !clsRetry) clsRetry = setTimeout(function () { clsRetry = 0; schedule(); }, 1050 - age);
     }
     return classMap[name] || '';
   }
+
+  // A stylesheet that finished loading changes no element: sync for it.
+  document.addEventListener('load', function (e) {
+    if (e.target && e.target.tagName === 'LINK') schedule();
+  }, true);
 
   function qa(name, root) {
     var c = cls(name);
@@ -167,8 +181,13 @@
     return qa(name, root).filter(notOurs)[0] || null;
   }
 
+  // Our own nodes: never taken for Lidarr's (some carry its classes), and DOM changes inside them
+  // don't need a sync.
+  var OWN_NODES = '#av-root, .av-menu, .av-modal-bg, #av-toasts, .av-artist-rel, .av-artist-auto, .av-wanted-auto, ' +
+    '.av-relnote, .av-edit-proxy, .av-hdr, .av-hfilters, .av-rr-info, .av-mi, .av-mi-fit, .av-dl-ext, .av-ibadge, .av-auto-note, #av-hist, #av-hist-btn';
+
   function notOurs(el) {
-    return !(el.closest('#av-root') || el.closest('.av-menu'));
+    return !el.closest(OWN_NODES);
   }
 
   // ---------------------------------------------------------------- routing
@@ -276,14 +295,27 @@
     data.error = null;
     render();
     var startedAt = Date.now();
-    albumsPromise = api('GET', '/album')
+    // The plugin's album list comes with the release check (one read of the library, without what
+    // we don't use). Should it fail (e.g. a Lidarr update changed what it's built with): Lidarr's
+    // own list, with the release check alongside.
+    albumsPromise = pluginApi('albums')
+      .then(okOrThrow)
       .then(function (r) { return r.json(); })
+      .then(function (j) {
+        applyReleaseCheck(j.check || {});
+        return j.albums;
+      }, function (e) {
+        if (window.console) console.warn('[AlbumManager] album list, using Lidarr\'s', e);
+        var check = loadReleaseCheck();
+        return api('GET', '/album')
+          .then(function (r) { return r.json(); })
+          .then(function (albums) { return check.then(function () { return albums; }); });
+      })
       .then(function (albums) {
         reapplyHubAlbums(albums, startedAt);
         data.albums = albums;
         data.loadedAt = Date.now();
         data.loadMs = data.loadedAt - startedAt;
-        return loadReleaseCheck();
       })
       .catch(function (e) { data.error = e.message || String(e); })
       .then(function () {
@@ -301,19 +333,33 @@
   data.rulesActive = 0;
   data.recycleBin = ''; // Lidarr's recycle bin folder ('': deleted files are gone for good)
 
+  function applyReleaseCheck(j) {
+    var map = {};
+    (j.mismatches || []).forEach(function (m) { map[m.albumId] = m; });
+    data.mismatch = map;
+    data.verdicts = j.albums || {};
+    data.rulesActive = j.rules || 0;
+    data.recycleBin = j.recycleBin || '';
+  }
+
+  // After a failure again in 5s, 10s … at most a minute, until it works (the rules' markers would
+  // be missing until the next reload otherwise).
+  var checkRetry = { wait: 0, timer: 0 };
+
   function loadReleaseCheck() {
     return pluginApi('release-check')
       .then(okOrThrow)
       .then(function (r) { return r.json(); })
       .then(function (j) {
-        var map = {};
-        (j.mismatches || []).forEach(function (m) { map[m.albumId] = m; });
-        data.mismatch = map;
-        data.verdicts = j.albums || {};
-        data.rulesActive = j.rules || 0;
-        data.recycleBin = j.recycleBin || '';
+        applyReleaseCheck(j);
+        checkRetry.wait = 0;
       })
-      .catch(function (e) { if (window.console) console.warn('[AlbumManager] release check failed', e); });
+      .catch(function (e) {
+        if (window.console) console.warn('[AlbumManager] release check failed', e);
+        checkRetry.wait = Math.min(60000, checkRetry.wait ? checkRetry.wait * 2 : 5000);
+        clearTimeout(checkRetry.timer);
+        checkRetry.timer = setTimeout(function () { loadReleaseCheck().then(function () { render(); schedule(); }); }, checkRetry.wait);
+      });
   }
 
   // ---------------------------------------------------------------- download queue
@@ -342,7 +388,10 @@
           onQueueChanged(Object.keys(before).sort().join() !== Object.keys(map).sort().join());
         }
       })
-      .catch(function (e) { if (window.console) console.warn('[AlbumManager] queue', e); })
+      .catch(function (e) {
+        if (window.console) console.warn('[AlbumManager] queue', e);
+        setTimeout(queueSoon, 10000);
+      })
       .then(function () {
         queueLoading = false;
         if (queueAgain) { queueAgain = false; queueSoon(); }
@@ -354,8 +403,12 @@
     queueTimer = setTimeout(function () { queueTimer = 0; loadQueue(); }, 1500);
   }
 
+  // Progress while something is queued; and every 20s while Lidarr's live updates don't come
+  // through (SignalR pings every 15s: none for a minute means another transport, e.g. behind a
+  // proxy without WebSockets, or no connection).
   setInterval(function () {
-    if (document.visibilityState === 'visible' && Object.keys(data.queue).length && Date.now() - queueLoadedAt > 15000) loadQueue();
+    var hubQuiet = Date.now() - hubSeenAt > 60000;
+    if (document.visibilityState === 'visible' && (Object.keys(data.queue).length || hubQuiet) && Date.now() - queueLoadedAt > 15000) loadQueue();
   }, 20000);
 
   // One queue item -> what to show. kind: downloading, queued, importing, importFailed, failed.
@@ -1073,6 +1126,9 @@
       '#av-hist .av-h-src{color:var(--helpTextColor,#909293)}',
       '#av-hist .av-h-pager .av-arc{width:20px;height:20px}',
       '#av-hist .av-h-pgtxt{font-size:16px}',
+      '#av-hist .av-h-recs{align-items:center;flex-wrap:wrap;row-gap:4px}',
+      '#av-hist .av-h-total{white-space:nowrap}',
+      '#av-hist .av-h-size{width:auto;margin:0 12px 0 0}',
       // download indicators (see dlChip)
       '.av-dl{display:inline-flex;align-items:center;gap:4px;padding:0 6px;border-radius:3px;font-size:11px;font-weight:600;line-height:18px;',
       '  white-space:nowrap;cursor:pointer;vertical-align:middle;color:#fff;background:var(--primaryColor,#5d9cec)}',
@@ -3306,9 +3362,15 @@
     hubAlbums[res.id] = { album: res, at: Date.now() };
     if (!data.albums) return;
     applyHubAlbum(res, data.albums);
-    render();
-    schedule();
+    // Refreshing an artist sends one message per album: one render for all of them.
+    if (hubRender) return;
+    hubRender = requestAnimationFrame(function () {
+      hubRender = 0;
+      render();
+      schedule();
+    });
   }
+  var hubRender = 0;
 
   // Called by loadAlbums with the list it got: re-apply messages that came after it started.
   function reapplyHubAlbums(albums, startedAt) {
@@ -3342,12 +3404,18 @@
   }
 
   // Lidarr creates its SignalR WebSocket after the app has loaded, i.e. after this script runs.
+  var hubSeenAt = Date.now();
+
   function hookWebSocket() {
     var Orig = window.WebSocket;
     if (!Orig || Orig.__avHooked) return;
     function Hooked(url, protocols) {
       var ws = protocols === undefined ? new Orig(url) : new Orig(url, protocols);
-      try { if (/\/signalr\//i.test(String(url))) ws.addEventListener('message', onHubMessage); } catch (e) { /* ignore */ }
+      try {
+        if (/\/signalr\//i.test(String(url))) {
+          ws.addEventListener('message', function (e) { hubSeenAt = Date.now(); onHubMessage(e); });
+        }
+      } catch (e) { /* ignore */ }
       return ws;
     }
     Hooked.prototype = Orig.prototype;
@@ -3490,14 +3558,23 @@
     return albums.filter(function (a) { return a && wrongRelease(a); });
   }
 
-  // Load the album list for a page that needs it (retried at most every 30s).
-  var needLoadAt = 0;
+  // Load the album list for a page that needs it. After a failure again in 2s, 4s … at most 30s,
+  // also when nothing on the page changes in between.
+  var needLoad = { at: 0, wait: 0, timer: 0 };
 
   function needAlbums() {
-    if (data.albums) return true;
-    if (!data.loading && Date.now() - needLoadAt > 30000) {
-      needLoadAt = Date.now();
-      loadAlbums().then(schedule);
+    if (data.albums) { needLoad.wait = 0; return true; }
+    if (!data.loading && Date.now() >= needLoad.at) {
+      needLoad.at = Date.now() + 30000;
+      loadAlbums().then(function () {
+        if (!data.albums) {
+          needLoad.wait = Math.min(30000, needLoad.wait ? needLoad.wait * 2 : 2000);
+          needLoad.at = Date.now() + needLoad.wait;
+          clearTimeout(needLoad.timer);
+          needLoad.timer = setTimeout(schedule, needLoad.wait + 50);
+        }
+        schedule();
+      });
     }
     return false;
   }
@@ -4041,13 +4118,15 @@
 
   // ---------------------------------------------------------------- Activity → History by album
 
-  // "Show Albums" in the History toolbar: Lidarr's table (one row per track) is hidden and ours lists
-  // one row per album and event (the plugin's history-albums endpoint groups and pages them: see
-  // HistoryAlbumsService). Rows open to show their tracks. Lidarr's filter, sort direction and page
-  // size carry over: its own history requests are watched (hookXhr), and each one (filter, sort,
-  // Refresh, new events) reloads ours. The pager is built like Lidarr's, with its icons.
-  var hist = { query: '', pageSize: 20, page: 1, data: null, loading: false, seq: 0, error: '', open: {}, icons: {},
-    lidarrTypes: null, pagerIcons: {}, pageSelect: false, timer: 0 };
+  // By default (and after "Show Albums" in the History toolbar) Lidarr's table (one row per track) is
+  // hidden and ours lists one row per album and event (the plugin's history-albums endpoint groups
+  // and pages them: see HistoryAlbumsService). Rows open to show their tracks. Lidarr's filter and
+  // sort direction carry over: its own history requests are watched (hookXhr), and each one (filter,
+  // sort, Refresh, new events) reloads ours. The pager is built like Lidarr's, with its icons, plus
+  // the albums per page (also set by a change of Lidarr's own page size, in its Options).
+  var hist = { query: '', pageSize: prefs.historyPageSize, lidarrPageSize: 0, page: 1, data: null, loading: false, startedQ: '', startedAt: 0,
+    seq: 0, error: '', open: {}, icons: {}, lidarrTypes: null, pagerIcons: {}, pageSelect: false, timer: 0 };
+  var HIST_PAGE_SIZES = [20, 50, 100, 250];
 
   // Lidarr's own event wording (HistoryEventTypeCell).
   var HIST_TITLES = {
@@ -4090,7 +4169,9 @@
     try { u = new URL(url, location.href); } catch (e) { return; }
     if (!/\/api\/v1\/history$/.test(u.pathname) || u.searchParams.has('albumId') || u.searchParams.has('artistId')) return;
     var lidarrPage = Number(u.searchParams.get('page')) || 1;
-    hist.pageSize = Number(u.searchParams.get('pageSize')) || hist.pageSize;
+    var lidarrSize = Number(u.searchParams.get('pageSize')) || 0;
+    if (hist.lidarrPageSize && lidarrSize && lidarrSize !== hist.lidarrPageSize) histPageSize(lidarrSize);
+    hist.lidarrPageSize = lidarrSize || hist.lidarrPageSize;
     ['page', 'pageSize', 'includeArtist', 'includeAlbum', 'includeTrack'].forEach(function (k) { u.searchParams.delete(k); });
     var query = u.searchParams.toString();
     if (query !== hist.query) { hist.query = query; hist.page = 1; }
@@ -4098,17 +4179,23 @@
     xhr.addEventListener('load', function () {
       try { if (lidarrPage === 1) hist.lidarrTypes = (JSON.parse(xhr.responseText).records || []).map(function (r) { return r.eventType; }); } catch (e) { /* ignore */ }
     });
-    if (!prefs.historyAlbums) return;
+    if (prefs.historyTracks) return;
+    var at = Date.now();
     clearTimeout(hist.timer);
-    hist.timer = setTimeout(loadHist, 300);
+    hist.timer = setTimeout(function () { loadHist(at); }, 300);
   }
 
-  function loadHist() {
-    var seq = ++hist.seq;
+  // since: not when the same request started after that time (the page opened, then Lidarr's own
+  // request came).
+  function loadHist(since) {
     var params = new URLSearchParams(hist.query);
     var q = 'page=' + hist.page + '&pageSize=' + hist.pageSize + '&sortDirection=' + (params.get('sortDirection') || 'descending') +
       (params.get('eventType') ? '&eventType=' + encodeURIComponent(params.get('eventType')) : '');
+    if (since && hist.startedQ === q && hist.startedAt >= since) return;
+    var seq = ++hist.seq;
     hist.loading = true;
+    hist.startedQ = q;
+    hist.startedAt = Date.now();
     renderHist();
     pluginApi('history-albums?' + q)
       .then(okOrThrow)
@@ -4222,7 +4309,12 @@
         '<div class="' + cls('TablePager-pageNumber') + '">' + number + '</div>' +
         link(page + 1, 'forward', '›', page >= pages) + link(pages, 'forward-fast', '»', page >= pages) +
       '</div></div>' +
-      '<div class="' + cls('TablePager-recordsContainer') + '"><div class="' + cls('TablePager-records') + '">Total records: ' + d.totalRecords + '</div></div>' +
+      '<div class="' + cls('TablePager-recordsContainer') + ' av-h-recs">' +
+        '<select class="' + cls('TablePager-pageSelect') + ' ' + cls('SelectInput-select') + ' ' + cls('Input-input') + ' av-h-size" data-h-size title="Albums per page">' +
+          HIST_PAGE_SIZES.concat(HIST_PAGE_SIZES.indexOf(hist.pageSize) < 0 ? [hist.pageSize] : []).sort(function (a, b) { return a - b; })
+            .map(function (n) { return '<option value="' + n + '"' + (n === hist.pageSize ? ' selected' : '') + '>' + n + ' per page</option>'; }).join('') +
+        '</select>' +
+        '<div class="' + cls('TablePager-records') + ' av-h-total">Total records: ' + d.totalRecords + '</div></div>' +
     '</div>';
   }
 
@@ -4277,6 +4369,17 @@
     if (sel) sel.focus();
   }
 
+  // Albums per page: the first album shown stays on the page.
+  function histPageSize(size) {
+    size = Math.max(1, Math.min(250, Math.round(size) || 20));
+    if (size === hist.pageSize) return;
+    var first = (hist.page - 1) * hist.pageSize;
+    hist.pageSize = prefs.historyPageSize = size;
+    savePrefs();
+    hist.page = Math.floor(first / size) + 1;
+    if (!prefs.historyTracks && document.getElementById('av-hist')) loadHist();
+  }
+
   function histGo(page) {
     hist.pageSelect = false;
     if (!hist.data || page < 1 || page > hist.data.totalPages || page === hist.page) { renderHist(); return; }
@@ -4321,7 +4424,7 @@
     var bcls = cls('PageToolbarButton-toolbarButton');
     if (!section || !bcls) return;
     ensureStyle();
-    var on = !!prefs.historyAlbums;
+    var on = !prefs.historyTracks;
     var label = on ? 'Show Tracks' : 'Show Albums';
     if (!btn || btn.parentNode !== section) {
       if (btn) btn.remove();
@@ -4336,9 +4439,9 @@
       btn.id = 'av-hist-btn';
       btn.className = bcls + ' ' + cls('Link-link');
       btn.addEventListener('click', function () {
-        prefs.historyAlbums = !prefs.historyAlbums;
+        prefs.historyTracks = !prefs.historyTracks;
         savePrefs();
-        if (prefs.historyAlbums) loadHist();
+        if (!prefs.historyTracks) loadHist();
         schedule();
       });
       section.appendChild(btn);
@@ -4353,6 +4456,8 @@
     var container = q('Table-tableContainer');
     var pager = q('TablePager-pager');
     [container, pager].forEach(function (el) { if (el) el.classList.toggle('av-lidarr-hidden', on); });
+    // Ours loads while Lidarr's does.
+    if (on && !hist.data && !hist.loading) loadHist();
     // Lidarr shows no table (loading, or "No history found"): neither do we.
     if (!on || !container) {
       if (view) view.remove();
@@ -4365,14 +4470,14 @@
         view.addEventListener('click', onHistClick);
         view.addEventListener('change', function (e) {
           if (e.target.matches('[data-h-pagesel]')) histGo(Number(e.target.value));
+          if (e.target.matches('[data-h-size]')) histPageSize(Number(e.target.value));
         });
         view.addEventListener('focusout', function (e) {
           if (e.target.matches('[data-h-pagesel]')) setTimeout(function () { if (hist.pageSelect) { hist.pageSelect = false; renderHist(); } }, 0);
         });
       }
       container.parentNode.insertBefore(view, container);
-      if (!hist.data && !hist.loading) loadHist();
-      else renderHist();
+      renderHist();
     }
     harvestHistIcons(container);
   }
@@ -4592,6 +4697,8 @@
   // Manual Import: per album, the release the import will use, its track count and how many of
   // its tracks the selected files cover (from each row's props: album, albumReleaseId, tracks),
   // and the files that don't match.
+  var miReloadAt = 0;
+
   function decorateManualImport() {
     var box = document.querySelector('[class*="InteractiveImportModalContent-filterContainer"]');
     if (!box) return;
@@ -4622,8 +4729,8 @@
     ensureStyle();
     needAlbums(); // for the rules markers; the summary itself works without
     // Albums added since our list was loaded: reload (at most every 30s) to get their verdicts.
-    if (data.albums && order.some(function (id) { return !byId(id); }) && !data.loading && Date.now() - needLoadAt > 30000) {
-      needLoadAt = Date.now();
+    if (data.albums && order.some(function (id) { return !byId(id); }) && !data.loading && Date.now() - miReloadAt > 30000) {
+      miReloadAt = Date.now();
       loadAlbums(true).then(schedule);
     }
     var html = order.map(function (id) {
@@ -4835,10 +4942,6 @@
   hookWebSocket();
   hookXhr();
   flushReleaseQueue();
-
-  // Our own nodes: DOM changes inside them don't need a sync.
-  var OWN_NODES = '#av-root, .av-menu, .av-modal-bg, #av-toasts, .av-artist-rel, .av-artist-auto, .av-wanted-auto, ' +
-    '.av-relnote, .av-edit-proxy, .av-hdr, .av-hfilters, .av-rr-info, .av-mi, .av-mi-fit, .av-dl-ext, .av-ibadge, .av-auto-note, #av-hist, #av-hist-btn';
 
   function start() {
     new MutationObserver(function (records) {

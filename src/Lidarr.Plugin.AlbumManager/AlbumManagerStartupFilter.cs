@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -54,6 +55,7 @@ namespace Lidarr.Plugin.AlbumManager
         private static readonly JsonSerializerOptions Json = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
         private static IServiceProvider _services;
+        private static bool _albumListFailed;
 
         public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
         {
@@ -188,6 +190,32 @@ namespace Lidarr.Plugin.AlbumManager
             var post = HttpMethods.IsPost(context.Request.Method);
             switch (name)
             {
+                // The album list with the release check (Library/AlbumList).
+                // Built with Lidarr's API types: should a Lidarr update change them, the frontend
+                // falls back to Lidarr's own list (logged once).
+                case "albums" when !post:
+                    byte[] albums;
+                    try
+                    {
+                        albums = Library.AlbumList.Get(_services, Json);
+                    }
+                    catch (Exception ex)
+                    {
+                        if (!_albumListFailed)
+                        {
+                            _albumListFailed = true;
+                            NLog.LogManager.GetCurrentClassLogger().Warn(ex, "AlbumManager: album list failed, the pages use Lidarr's");
+                        }
+
+                        context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+                        await WriteAsync(context, JsonSerializer.SerializeToUtf8Bytes(new { error = ex.Message }, Json), "application/json; charset=utf-8");
+                        return;
+                    }
+
+                    context.Response.Headers.CacheControl = "no-store";
+                    await WriteAsync(context, albums, "application/json; charset=utf-8");
+                    return;
+
                 case "release-check" when !post:
                     payload = _services.GetRequiredService<IReleaseRulesService>().Check();
                     break;
@@ -311,9 +339,39 @@ namespace Lidarr.Plugin.AlbumManager
                     return;
             }
 
-            context.Response.ContentType = "application/json; charset=utf-8";
             context.Response.Headers.CacheControl = "no-store";
-            await context.Response.WriteAsync(JsonSerializer.Serialize(payload, Json));
+            await WriteAsync(context, JsonSerializer.SerializeToUtf8Bytes(payload, Json), "application/json; charset=utf-8");
+        }
+
+        // Gzipped when the browser takes it and it's worth it: this middleware runs before Lidarr's
+        // response compression.
+        private static async Task WriteAsync(HttpContext context, byte[] body, string contentType, byte[] gzipped = null)
+        {
+            var response = context.Response;
+            response.ContentType = contentType;
+            response.Headers.Vary = "Accept-Encoding";
+            if (body.Length > 1024 && context.Request.Headers.AcceptEncoding.ToString().Contains("gzip", StringComparison.OrdinalIgnoreCase))
+            {
+                body = gzipped ?? Gzip(body);
+                response.Headers.ContentEncoding = "gzip";
+            }
+
+            response.ContentLength = body.Length;
+            if (!HttpMethods.IsHead(context.Request.Method))
+            {
+                await response.Body.WriteAsync(body);
+            }
+        }
+
+        private static byte[] Gzip(byte[] body)
+        {
+            using var output = new MemoryStream();
+            using (var gzip = new GZipStream(output, CompressionLevel.Fastest))
+            {
+                gzip.Write(body, 0, body.Length);
+            }
+
+            return output.ToArray();
         }
 
         private static bool HasValidApiKey(HttpContext context)
@@ -370,30 +428,47 @@ namespace Lidarr.Plugin.AlbumManager
             public bool Search { get; set; }
         }
 
+        // Embedded files, read and gzipped once.
+        private static readonly Dictionary<string, (byte[] Body, byte[] Gzipped)> Assets = new Dictionary<string, (byte[], byte[])>();
+
         private static async Task ServeAssetAsync(HttpContext context, string name)
         {
-            var assembly = typeof(AlbumManagerStartupFilter).Assembly;
-            using var stream = assembly.GetManifestResourceStream("AlbumManager." + name);
+            (byte[] Body, byte[] Gzipped) asset;
+            lock (Assets)
+            {
+                if (!Assets.TryGetValue(name, out asset))
+                {
+                    using var stream = name.Contains('/') || name.Contains("..")
+                        ? null
+                        : typeof(AlbumManagerStartupFilter).Assembly.GetManifestResourceStream("AlbumManager." + name);
+                    if (stream != null)
+                    {
+                        using var copy = new MemoryStream();
+                        stream.CopyTo(copy);
+                        asset = (copy.ToArray(), Gzip(copy.ToArray()));
+                        Assets[name] = asset;
+                    }
+                }
+            }
 
-            if (stream == null || name.Contains('/') || name.Contains(".."))
+            if (asset.Body == null)
             {
                 context.Response.StatusCode = StatusCodes.Status404NotFound;
                 return;
             }
 
-            context.Response.ContentType = Path.GetExtension(name).ToLowerInvariant() switch
+            // The page asks for the script with its content hash (Loader): that URL never changes
+            // content, so the browser keeps it instead of downloading it on every page load.
+            context.Response.Headers.CacheControl = context.Request.Query["v"] == Version
+                ? "public, max-age=31536000, immutable"
+                : "no-cache";
+            var type = Path.GetExtension(name).ToLowerInvariant() switch
             {
                 ".js" => "application/javascript; charset=utf-8",
                 ".css" => "text/css; charset=utf-8",
                 _ => "application/octet-stream"
             };
-            context.Response.Headers.CacheControl = "no-cache";
-            context.Response.ContentLength = stream.Length;
-
-            if (!HttpMethods.IsHead(context.Request.Method))
-            {
-                await stream.CopyToAsync(context.Response.Body);
-            }
+            await WriteAsync(context, asset.Body, type, asset.Gzipped);
         }
     }
 }

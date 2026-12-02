@@ -62,19 +62,26 @@ namespace Lidarr.Plugin.AlbumManager.History
     {
         private static readonly TimeSpan Gap = TimeSpan.FromMinutes(30);
 
+        // Records changed in place (no new ones, none deleted) show after this at the latest.
+        private static readonly TimeSpan MaxAge = TimeSpan.FromMinutes(15);
+
+        private readonly IHistoryRepository _historyRepository;
         private readonly IHistoryService _historyService;
         private readonly IAlbumService _albumService;
         private readonly IArtistService _artistService;
         private readonly ITrackService _trackService;
 
-        // The groups of the last request: paging through them doesn't read the whole history again
-        // until it changes (newest record or record count) or the filter does.
+        // The whole history (oldest first) and its groups per event filter, so a page doesn't read the
+        // whole history again: each request counts the records and reads only the new ones.
         private readonly object _lock = new object();
-        private string _cacheKey;
-        private List<List<EntityHistory>> _cache;
+        private List<EntityHistory> _records;
+        private int _maxId;
+        private DateTime _loaded;
+        private readonly Dictionary<string, List<List<EntityHistory>>> _groups = new Dictionary<string, List<List<EntityHistory>>>();
 
-        public HistoryAlbumsService(IHistoryService historyService, IAlbumService albumService, IArtistService artistService, ITrackService trackService)
+        public HistoryAlbumsService(IHistoryRepository historyRepository, IHistoryService historyService, IAlbumService albumService, IArtistService artistService, ITrackService trackService)
         {
+            _historyRepository = historyRepository;
             _historyService = historyService;
             _albumService = albumService;
             _artistService = artistService;
@@ -131,20 +138,68 @@ namespace Lidarr.Plugin.AlbumManager.History
 
         private List<List<EntityHistory>> Groups(EntityHistoryEventType? eventType)
         {
-            var all = _historyService.Since(DateTime.MinValue, eventType);
-            var key = $"{eventType}|{all.Count}|{(all.Count > 0 ? all.Max(h => h.Id) : 0)}";
             lock (_lock)
             {
-                if (key == _cacheKey)
+                Refresh();
+                var key = eventType?.ToString() ?? string.Empty;
+                if (!_groups.TryGetValue(key, out var groups))
                 {
-                    return _cache;
+                    groups = Build(eventType.HasValue ? _records.Where(h => h.EventType == eventType.Value).ToList() : _records);
+                    _groups[key] = groups;
+                }
+
+                return groups;
+            }
+        }
+
+        // The History table alone (Lidarr's Since() also reads every record's artist, album and track):
+        // all of it the first time, after records were deleted and after MaxAge; otherwise only the
+        // records since the newest one.
+        private void Refresh()
+        {
+            var count = _historyRepository.Count();
+            if (_records != null && DateTime.UtcNow - _loaded < MaxAge)
+            {
+                if (count == _records.Count)
+                {
+                    return;
+                }
+
+                if (count > _records.Count)
+                {
+                    var newest = _records.Count > 0 ? _records[_records.Count - 1].Date : DateTime.MinValue;
+                    var added = _historyService.Since(newest, null).Where(h => h.Id > _maxId).OrderBy(h => h.Date).ThenBy(h => h.Id).ToList();
+                    if (_records.Count + added.Count == count)
+                    {
+                        foreach (var h in added)
+                        {
+                            h.Artist = null;
+                            h.Album = null;
+                            h.Track = null;
+                        }
+
+                        _records.AddRange(added);
+                        _maxId = _records.Count > 0 ? _records.Max(h => h.Id) : 0;
+                        _groups.Clear();
+                        return;
+                    }
                 }
             }
 
+            _records = _historyRepository.All().OrderBy(h => h.Date).ThenBy(h => h.Id).ToList();
+            _maxId = _records.Count > 0 ? _records.Max(h => h.Id) : 0;
+            _loaded = DateTime.UtcNow;
+            _groups.Clear();
+        }
+
+        // Newest first.
+        private static List<List<EntityHistory>> Build(List<EntityHistory> records)
+        {
             var groups = new List<List<EntityHistory>>();
             List<EntityHistory> cur = null;
-            foreach (var h in all.OrderByDescending(h => h.Date).ThenByDescending(h => h.Id))
+            for (var i = records.Count - 1; i >= 0; i--)
             {
+                var h = records[i];
                 var last = cur?[cur.Count - 1];
                 if (last != null && last.AlbumId == h.AlbumId && Family(last.EventType) == Family(h.EventType) &&
                     (last.DownloadId ?? string.Empty) == (h.DownloadId ?? string.Empty) && last.Date - h.Date < Gap)
@@ -155,12 +210,6 @@ namespace Lidarr.Plugin.AlbumManager.History
 
                 cur = new List<EntityHistory> { h };
                 groups.Add(cur);
-            }
-
-            lock (_lock)
-            {
-                _cacheKey = key;
-                _cache = groups;
             }
 
             return groups;

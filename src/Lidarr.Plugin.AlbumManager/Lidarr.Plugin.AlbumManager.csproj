@@ -39,6 +39,15 @@
       <HintPath>$(LidarrPath)/NLog.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <!-- Lidarr's API resources and their mappers: the album list is built as Lidarr's own (Library/AlbumList). -->
+    <Reference Include="Lidarr.Api.V1">
+      <HintPath>$(LidarrPath)/Lidarr.Api.V1.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Lidarr.Http">
+      <HintPath>$(LidarrPath)/Lidarr.Http.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
   </ItemGroup>
 
   <ItemGroup>
