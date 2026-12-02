@@ -285,6 +285,27 @@ namespace Lidarr.Plugin.AlbumManager
                     }
 
                     break;
+
+                // Manual Import: files that don't match their track or the target release (ImportFit).
+                case "import-fit" when post:
+                    ImportFitRequest fitRequest;
+                    try
+                    {
+                        fitRequest = await JsonSerializer.DeserializeAsync<ImportFitRequest>(context.Request.Body, Json);
+                    }
+                    catch (JsonException)
+                    {
+                        fitRequest = null;
+                    }
+
+                    if (fitRequest == null)
+                    {
+                        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                        return;
+                    }
+
+                    payload = ImportFit.Check(_services.GetRequiredService<NzbDrone.Core.Music.ITrackService>(), fitRequest);
+                    break;
                 default:
                     context.Response.StatusCode = StatusCodes.Status404NotFound;
                     return;

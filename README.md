@@ -62,8 +62,10 @@ these pages, saved in the browser. Hidden albums are never selected.
 - **Edit Album**: the plugin's release dropdown replaces Lidarr's, with the rules' pick (★) first and
   releases that fail the rules (✗) last, and a note on the release chosen.
 - **Manual Import**: a summary per album: the release it imports into, how many of its tracks the
-  selected files cover, and whether that release is the rules' pick. If not, **Use rules pick** puts
-  the files on the rules' pick.
+  selected files cover, and whether that release is the rules' pick (with Auto Release off: the fixed
+  release). If not, **Use rules pick** (**Use fixed release**) puts the files on it. A ⚠ after a file's
+  track number marks a file that doesn't match: another song or version than that track (by its tags
+  and length), or than the song's track on the fixed release or the rules' pick; its tooltip says which.
 - **Wanted**: ⚠ before albums on the wrong release, and an Auto column.
 - **Activity → History**: **Show Albums** switches from one row per track to one row per album and
   event (a download's imported tracks, deleted tracks etc. are merged; click a row for its tracks).
@@ -181,7 +183,8 @@ matches one disc of a multi-disc release is accepted.
 yet and the download is another edition with the same number of tracks and the same songs (for example
 the same album released in another country), the plugin imports it into the fixed release, each file on
 the track with its song, as you would in Manual Import. Otherwise it stays in the queue for you to
-import by hand or remove.
+import by hand or remove. In Manual Import, **Use fixed release** puts the files on the fixed release;
+importing them as another release makes that one the fixed release.
 
 **Bigger editions.** With Auto Release on, Lidarr imports a download as whichever release the files fit
 best. When the files' tags name a bigger edition (for example disc 1 of a deluxe box set), Lidarr

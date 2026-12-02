@@ -1125,6 +1125,7 @@
       '.av-mi-warn .av-mi-count{color:var(--warningColor,#ffa500)}',
       '.av-mi-bad .av-mi-count{color:var(--dangerColor,#f05050)}',
       '.av-mi-pick{color:var(--successColor,#27c24c)}.av-mi-notpick{color:var(--warningColor,#ffa500);cursor:help}',
+      '.av-mi-fit{margin-left:6px;color:var(--warningColor,#ffa500);cursor:help}',
       '.av-mi button{margin-left:8px;padding:0 8px;border:1px solid var(--warningColor,#ffa500);border-radius:3px;background:transparent;color:var(--warningColor,#ffa500);font-size:12px;line-height:1.5;cursor:pointer}',
       '.av-rescan.av-busy-btn svg{animation:av-spin 1s linear infinite}.av-rescan.av-busy-btn{pointer-events:none;opacity:.7}',
       // Library entry while our Albums view is shown (see ensureSidebarItem)
@@ -3002,12 +3003,20 @@
       var chosen = byFid[sel.value];
       var kind, text;
       var savedRel = selectedRelease(album);
+      var target = pick, targetLabel = 'Use rules pick'; // what the note's button switches to
       if (!chosen || !pick) { kind = ''; text = ''; }
-      else if (!importing && !managed(album) && savedRel && chosen.id === savedRel.id) {
+      else if (!managed(album) && savedRel && chosen.id === savedRel.id) {
         // Auto Release off: this is the user's fixed release, not a problem.
         kind = '';
         text = '📌 Fixed release (Automatically Switch Release off): the rules leave it alone.' +
           (chosen.id !== pick.id ? ' Rules pick: ' + releaseOption(album, pick) + '.' : '');
+      }
+      else if (importing && !managed(album) && savedRel) {
+        // Manual Import of a fixed album onto another release: that one becomes the fixed release.
+        kind = 'av-rel-warn';
+        text = 'Not the fixed release: ' + releaseOption(album, savedRel) + '. Importing makes this the fixed release.';
+        target = savedRel;
+        targetLabel = 'Use fixed release';
       }
       else if (chosen.id === pick.id) {
         kind = noMatch ? 'av-rel-fallback' : 'av-rel-pick';
@@ -3037,7 +3046,7 @@
       }
       ['av-rel-bad', 'av-rel-warn', 'av-rel-pick', 'av-rel-fallback'].forEach(function (k) { proxy.classList.toggle(k, k === kind); });
 
-      var key = JSON.stringify([kind, text, pick && relKey(pick), sel.disabled]);
+      var key = JSON.stringify([kind, text, target && relKey(target), sel.disabled]);
       if (!text) { if (note) note.remove(); return; }
       if (!note) {
         note = document.createElement('div');
@@ -3047,11 +3056,11 @@
       note.setAttribute('data-av-key', key);
       note.className = 'av-relnote ' + kind;
       note.textContent = text;
-      if (chosen && pick && chosen.id !== pick.id && !sel.disabled) {
+      if (chosen && target && chosen.id !== target.id && !sel.disabled) {
         var btn = document.createElement('button');
         btn.type = 'button';
-        btn.textContent = 'Use rules pick';
-        btn.setAttribute('data-av-pick', relKey(pick));
+        btn.textContent = targetLabel;
+        btn.setAttribute('data-av-pick', relKey(target));
         note.appendChild(btn);
       }
     });
@@ -4494,8 +4503,95 @@
     return null;
   }
 
+  // Manual Import: files that don't match their track or the target release (the server's
+  // import-fit check), per request; the answer comes in later and redraws.
+  var fitCache = {};
+  var fitCount = 0;
+
+  function fitFor(targetId, rows) {
+    var files = rows.filter(function (x) { return (x.p.tracks || []).length; }).map(function (x) {
+      var tags = x.p.audioTags || {};
+      return { id: x.p.id, trackIds: x.p.tracks.map(function (t) { return t.id; }),
+        title: tags.title || '', recordingId: tags.recordingMBId || '', ms: tagMs(tags.duration) };
+    });
+    if (!files.length) return {};
+    var key = JSON.stringify([targetId || 0, files]);
+    var c = fitCache[key];
+    if (!c) {
+      if (++fitCount > 100) { fitCache = {}; fitCount = 1; }
+      c = fitCache[key] = { byId: null };
+      pluginApi('import-fit', { targetReleaseId: targetId || 0, files: files }).then(okOrThrow)
+        .then(function (r) { return r.json(); })
+        .then(function (list) {
+          var byId = {};
+          list.forEach(function (x) { byId[x.id] = x.issues; });
+          c.byId = byId;
+          schedule();
+        })
+        .catch(function () { c.byId = {}; });
+    }
+    return c.byId || {};
+  }
+
+  // An audio tag length ("00:03:55.1230000", TimeSpan) in ms.
+  function tagMs(s) {
+    var m = /^(?:(\d+)\.)?(\d+):(\d+):(\d+(?:\.\d+)?)$/.exec(s || '');
+    return m ? Math.round((((Number(m[1] || 0) * 24 + Number(m[2])) * 60 + Number(m[3])) * 60 + Number(m[4])) * 1000) : 0;
+  }
+
+  function mmss(ms) {
+    var s = Math.round(ms / 1000);
+    return Math.floor(s / 60) + ':' + ('0' + s % 60).slice(-2);
+  }
+
+  function fitText(issues, p, label) {
+    var tags = p.audioTags || {};
+    var ms = tagMs(tags.duration);
+    return issues.map(function (i) {
+      var t = i.medium + 'x' + i.number + ' "' + i.title + '"' + (i.ms ? ' (' + mmss(i.ms) + ')' : '');
+      if (i.scope === 'track') {
+        return i.kind === 'song'
+          ? '⚠ Another song than track ' + t + ': the file\'s tags say "' + tags.title + '"' + (ms ? ' (' + mmss(ms) + ')' : '') + '.'
+          : '⚠ Another version than track ' + t + ': the file is ' + mmss(ms) + '.';
+      }
+      return i.kind === 'missing'
+        ? '⚠ ' + label.charAt(0).toUpperCase() + label.slice(1) + ' has no track with this song.'
+        : '⚠ Another version than on ' + label + ', track ' + t + (ms ? ': the file is ' + mmss(ms) : '') + '.';
+    }).join('\n');
+  }
+
+  // The row's Tracks cell ("1x14"), found by its text.
+  function miTracksCell(tr, p) {
+    var want = (p.tracks || []).map(function (t) { return t.mediumNumber + 'x' + t.trackNumber; }).sort().join(',');
+    if (!want) return null;
+    for (var i = 0; i < tr.children.length; i++) {
+      var cell = tr.children[i];
+      var mark = cell.querySelector('.av-mi-fit');
+      var text = cell.textContent.replace(mark ? mark.textContent : '', '');
+      if (text.split(',').map(function (x) { return x.trim(); }).sort().join(',') === want) return cell;
+    }
+    return null;
+  }
+
+  // ⚠ after the track numbers of a file that doesn't match; the reasons in its tooltip.
+  function miMarkRow(tr, p, issues, label) {
+    var mark = tr.querySelector('.av-mi-fit');
+    var text = issues && issues.length ? fitText(issues, p, label) : '';
+    var cell = text && miTracksCell(tr, p);
+    if (!cell) { if (mark) mark.remove(); return; }
+    if (!mark || mark.parentNode !== cell) {
+      if (mark) mark.remove();
+      mark = document.createElement('span');
+      mark.className = 'av-mi-fit';
+      mark.textContent = '⚠';
+      cell.appendChild(mark);
+    }
+    if (mark.title !== text) mark.title = text;
+  }
+
   // Manual Import: per album, the release the import will use, its track count and how many of
-  // its tracks the selected files cover (from each row's props: album, albumReleaseId, tracks).
+  // its tracks the selected files cover (from each row's props: album, albumReleaseId, tracks),
+  // and the files that don't match.
   function decorateManualImport() {
     var box = document.querySelector('[class*="InteractiveImportModalContent-filterContainer"]');
     if (!box) return;
@@ -4507,9 +4603,10 @@
       if (!p || !p.album) return;
       var g = groups[p.album.id];
       if (!g) {
-        g = groups[p.album.id] = { album: p.album, release: null, files: 0, tracks: {}, noTrack: 0 };
+        g = groups[p.album.id] = { album: p.album, release: null, files: 0, tracks: {}, noTrack: 0, rows: [] };
         order.push(p.album.id);
       }
+      g.rows.push({ tr: tr, p: p });
       if (p.isSelected) {
         g.files++;
         (p.tracks || []).forEach(function (t) { g.tracks[t.id] = true; });
@@ -4539,7 +4636,20 @@
       var kind = !g.files ? '' : !need ? 'av-mi-warn' : have === need && !g.noTrack ? 'av-mi-ok' : have > need ? 'av-mi-bad' : 'av-mi-warn';
       var v = data.verdicts[id];
       var pick = v && releases.filter(function (x) { return x.id === v.preferredReleaseId; })[0];
-      var rules = !v || !r ? '' : known && !managed(known) ? ' <span class="av-mi-pick" title="Auto Release is off: the plugin keeps the release you choose.">📌 fixed release</span>'
+      var fixed = known && !managed(known) ? selectedRelease(known) : null;
+      var target = fixed || (known && managed(known) && pick) || null;
+      g.fit = fitFor(target ? target.id : 0, g.rows);
+      g.fitLabel = fixed ? 'the fixed release' : 'the rules pick';
+      var bad = g.rows.filter(function (x) { return x.p.isSelected && g.fit[x.p.id]; }).length;
+      var rules = !r ? '' : known && !managed(known)
+        ? (!fixed || fixed.id === r.id
+          ? ' <span class="av-mi-pick" title="Auto Release is off: Lidarr imports only this release.">📌 fixed release</span>'
+          : ' <span class="av-mi-notpick" title="' + esc('Fixed release (Auto Release off): ' + releaseOption(known, fixed) +
+            '.\nLidarr imports only the fixed release, so it rejects these files ("Album release not requested"). ' +
+            'Importing them anyway makes this release the fixed release.\n"Use fixed release" puts the files on the fixed release.') +
+            '">⚠ not the fixed release</span>' +
+            '<button type="button" data-av-album="' + id + '" data-av-release="' + fixed.id + '">Use fixed release</button>')
+        : !v ? ''
         : r.id === v.preferredReleaseId ? ' <span class="av-mi-pick">★ rules pick</span>'
         : ' <span class="av-mi-notpick" title="' + esc('Rules pick: ' + (pick ? releaseOption(known || g.album, pick) : '?') +
           '.\nChoosing this release in "Select Album Release" turns Auto Release off, and the plugin keeps it. ' +
@@ -4550,7 +4660,9 @@
       return '<div class="av-mi-row ' + kind + '"><b>' + esc(g.album.title) + '</b> — ' +
         (r ? 'Release: ' + esc(releaseOption(g.album, r)) + rules : 'no release selected') +
         '<span class="av-mi-count">' + (need ? have + ' / ' + need + ' tracks' : have + ' tracks') + ' selected' +
-        (g.noTrack ? ', ' + plural(g.noTrack, 'file') + ' without a track' : '') + '</span></div>';
+        (g.noTrack ? ', ' + plural(g.noTrack, 'file') + ' without a track' : '') + '</span>' +
+        (bad ? ' <span class="av-mi-notpick" title="The reasons: ⚠ in the Tracks column.">⚠ ' +
+          (bad === 1 ? '1 file doesn\'t' : bad + ' files don\'t') + ' match</span>' : '') + '</div>';
     }).join('');
     if (!panel) {
       panel = document.createElement('div');
@@ -4561,11 +4673,16 @@
       panel.setAttribute('data-av-key', html);
       panel.innerHTML = html;
     }
+    order.forEach(function (id) {
+      var g = groups[id];
+      g.rows.forEach(function (x) { miMarkRow(x.tr, x.p, g.fit[x.p.id], g.fitLabel); });
+    });
   }
 
   // Manual Import: put an album's files on a release the way Lidarr's "Select Album Release" does
   // (p: props of a Lidarr component given its interactive import actions), except that the rules
-  // pick of a managed album keeps Auto Release on. Lidarr's own choice turns it off on import.
+  // pick of a managed album keeps Auto Release on. Lidarr's own choice turns it off on import
+  // (for a fixed album's fixed release it is off already).
   function miUseRelease(p, albumId, releaseId, ids) {
     var album = byId(albumId);
     var v = data.verdicts[albumId];
@@ -4581,7 +4698,7 @@
     return typeof x.updateInteractiveImportItem === 'function' && typeof x.saveInteractiveImportItem === 'function';
   }
 
-  // "Use rules pick" in the summary: every file of the album.
+  // "Use rules pick" / "Use fixed release" in the summary: every file of the album.
   document.addEventListener('click', function (e) {
     var btn = e.target && e.target.closest && e.target.closest('.av-mi button[data-av-release]');
     if (!btn) return;
@@ -4721,7 +4838,7 @@
 
   // Our own nodes: DOM changes inside them don't need a sync.
   var OWN_NODES = '#av-root, .av-menu, .av-modal-bg, #av-toasts, .av-artist-rel, .av-artist-auto, .av-wanted-auto, ' +
-    '.av-relnote, .av-edit-proxy, .av-hdr, .av-hfilters, .av-rr-info, .av-mi, .av-dl-ext, .av-ibadge, .av-auto-note, #av-hist, #av-hist-btn';
+    '.av-relnote, .av-edit-proxy, .av-hdr, .av-hfilters, .av-rr-info, .av-mi, .av-mi-fit, .av-dl-ext, .av-ibadge, .av-auto-note, #av-hist, #av-hist-btn';
 
   function start() {
     new MutationObserver(function (records) {
