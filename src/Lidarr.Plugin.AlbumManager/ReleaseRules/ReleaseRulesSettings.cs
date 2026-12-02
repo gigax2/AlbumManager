@@ -35,6 +35,20 @@ namespace Lidarr.Plugin.AlbumManager.Rules
             RuleForEach(c => c.Preferred)
                 .Must(kv => !string.IsNullOrWhiteSpace(kv.Key) && int.TryParse(kv.Value, out _))
                 .WithMessage("Each preferred term needs a whole-number score (e.g. Deluxe = -10)");
+
+            // Regex terms must compile now: a broken one would otherwise just never match.
+            RuleForEach(c => c.Required).Custom((t, ctx) => CheckTerm(t, ctx));
+            RuleForEach(c => c.Ignored).Custom((t, ctx) => CheckTerm(t, ctx));
+            RuleForEach(c => c.Preferred).Custom((kv, ctx) => CheckTerm(kv.Key, ctx));
+        }
+
+        private static void CheckTerm(string term, FluentValidation.Validators.CustomContext ctx)
+        {
+            var error = RuleTerm.Error(term);
+            if (error != null)
+            {
+                ctx.AddFailure(error);
+            }
         }
     }
 
@@ -52,15 +66,15 @@ namespace Lidarr.Plugin.AlbumManager.Rules
         }
 
         [FieldDefinition(0, Label = "Must Contain", Type = FieldType.Tag,
-            HelpText = "The release must match at least one term. Terms match format (CD, Digital Media, Vinyl…), country, label, status, title and disambiguation; /regex/i for a regular expression.")]
+            HelpText = "The release must match at least one term. Terms match format (CD, Digital Media, Vinyl, 2xCD…), country, label, status, title and disambiguation. Not case-sensitive. A comma separates terms; to match one, use /regex/ (case-sensitive unless written /regex/i).")]
         public IEnumerable<string> Required { get; set; }
 
         [FieldDefinition(1, Label = "Must Not Contain", Type = FieldType.Tag,
-            HelpText = "Releases matching any of these terms are not picked.")]
+            HelpText = "Releases matching any of these terms are not picked. Not case-sensitive. A comma separates terms; to match one, use /regex/ (case-sensitive unless written /regex/i).")]
         public IEnumerable<string> Ignored { get; set; }
 
         [FieldDefinition(2, Label = "Preferred", Type = FieldType.KeyValueList,
-            HelpText = "Term and score; the highest total score wins. Use a negative score to avoid a term.")]
+            HelpText = "Term and score; the highest total score wins. Use a negative score to avoid a term. Not case-sensitive; a /regex/ is case-sensitive unless written /regex/i.")]
         public IEnumerable<KeyValuePair<string, string>> Preferred { get; set; }
 
         [FieldDefinition(3, Label = "Track Count", Type = FieldType.Select, SelectOptions = typeof(TrackCountPreference),

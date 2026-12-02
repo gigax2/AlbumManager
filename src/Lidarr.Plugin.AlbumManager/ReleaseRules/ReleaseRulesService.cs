@@ -1,5 +1,3 @@
-using System.Collections.Concurrent;
-using System.Text.RegularExpressions;
 using NLog;
 using NzbDrone.Common.Instrumentation.Extensions;
 using NzbDrone.Core.ArtistStats;
@@ -1013,53 +1011,9 @@ namespace Lidarr.Plugin.AlbumManager.Rules
             return fields;
         }
 
-        // /regex/flags terms, built once per term (null: not a valid regular expression). Rules are
-        // evaluated for every release of every album, so building them per comparison adds up.
-        private static readonly ConcurrentDictionary<string, Regex> RegexCache = new ConcurrentDictionary<string, Regex>();
-
-        private static Regex TermRegex(string term)
-        {
-            if (RegexCache.Count > 1000)
-            {
-                RegexCache.Clear();
-            }
-
-            return RegexCache.GetOrAdd(term, t =>
-            {
-                var end = t.LastIndexOf('/');
-                var options = t.Substring(end + 1).Contains('i') ? RegexOptions.IgnoreCase : RegexOptions.None;
-                try
-                {
-                    return new Regex(t.Substring(1, end - 1), options, TimeSpan.FromMilliseconds(200));
-                }
-                catch (ArgumentException)
-                {
-                    return null;
-                }
-            });
-        }
-
         private static bool Matches(string term, List<string> fields)
         {
-            if (term.Length > 2 && term[0] == '/' && term.LastIndexOf('/') > 0)
-            {
-                var regex = TermRegex(term);
-                if (regex == null)
-                {
-                    return false;
-                }
-
-                try
-                {
-                    return fields.Any(f => regex.IsMatch(f));
-                }
-                catch (RegexMatchTimeoutException)
-                {
-                    return false;
-                }
-            }
-
-            return fields.Any(f => f.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0);
+            return RuleTerm.Matches(term, fields);
         }
     }
 }

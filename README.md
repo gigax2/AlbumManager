@@ -84,8 +84,11 @@ differently, for example the CD release, the standard edition, or a release with
      On by default.
 
 **What terms match.** Terms are case-insensitive and match a release's format (CD, Digital Media,
-2xCD, Vinyl…), country, label, status, title and disambiguation. Write `/regex/i` for a regular
-expression.
+2xCD, Vinyl…), country, label, status, title and disambiguation. Write `/regex/` for a regular
+expression; it is case-sensitive unless written `/regex/i` (flags `i`, `m`, `s`, `x`). Anything
+else starting with `/` is plain text. Backreferences, lookarounds and atomic groups aren't supported,
+and a regex that doesn't compile is rejected when you save the rule. In Must Contain and Must Not
+Contain a comma separates terms, so use a regex to match one (`/2xCD, Vinyl/`).
 
 **Several rules for one artist.** Every applicable rule's Must Contain list has to be satisfied, the
 Must Not Contain terms of all of them apply, and all scores add up. Track Count and Download Track Count
