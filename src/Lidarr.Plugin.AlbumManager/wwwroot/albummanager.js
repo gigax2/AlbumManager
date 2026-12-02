@@ -42,6 +42,9 @@
     albums: null, loadedAt: 0, loading: false, error: null
   };
   var savedScroll = 0;
+  // The table's horizontal scroll (wide table, narrow window). Redrawing or moving the table resets
+  // it, so it is kept here and restored (restoreTableX).
+  var tableScrollX = 0;
   var openMenu = null;
   var viewMenuArmedAt = 0;
 
@@ -93,6 +96,7 @@
       if (changed) {
         var body = document.getElementById('av-body');
         if (body) body.scrollTop = 0;
+        tableScrollX = 0;
       }
       ensureData();
       render();
@@ -927,7 +931,8 @@
       '#av-table tbody tr:hover{background-color:var(--tableRowHoverBackgroundColor,rgba(255,255,255,.05))}',
       '#av-table .av-c-title{max-width:420px;overflow:hidden;text-overflow:ellipsis}',
       '#av-table .av-c-artist{max-width:260px;overflow:hidden;text-overflow:ellipsis}',
-      '#av-table .av-c-release{max-width:300px;overflow:hidden;text-overflow:ellipsis}',
+      // Fixed width: which albums the filters leave shown must not resize the column.
+      '#av-table .av-c-release{width:300px;min-width:300px;max-width:300px;overflow:hidden;text-overflow:ellipsis}',
       '.av-rel-select{width:100%;max-width:300px;height:28px;padding:0 6px;border:1px solid var(--inputBorderColor,#555);border-radius:4px;',
       '  background:var(--inputBackgroundColor,#333);color:var(--textColor,#ccc);font-size:13px;cursor:pointer;text-overflow:ellipsis}',
       '.av-rel-select:disabled{opacity:.5;cursor:progress}',
@@ -947,8 +952,8 @@
       '.av-rel-select.av-rel-bad,td.av-rel-bad{color:var(--dangerColor,#f05050)}',
       '.av-rel-select option{color:var(--textColor,#ccc);background:var(--inputBackgroundColor,#333)}',
       '.av-rel-select option.av-opt-bad,.av-rel-select optgroup.av-opt-bad{color:var(--dangerColor,#f05050)}',
-      '.av-rel-select option.av-opt-pick{color:var(--successColor,#27c24c);font-weight:600}',
-      '.av-rel-select option.av-opt-fallback{color:#e6c200;font-weight:600}',
+      '.av-rel-select option.av-opt-pick,.av-rel-select optgroup.av-opt-pick{color:var(--successColor,#27c24c);font-weight:600}',
+      '.av-rel-select option.av-opt-fallback,.av-rel-select optgroup.av-opt-fallback{color:#e6c200;font-weight:600}',
       '.av-rel-select.av-rel-fallback,td.av-rel-fallback{color:#e6c200}',
       '.av-rel-select optgroup{color:var(--helpTextColor,#909293);font-style:normal}',
       'select.av-edit-rel option.av-opt-bad{color:var(--dangerColor,#f05050)}',
@@ -1325,6 +1330,7 @@
     html.push(renderFooter(list));
     renderActions();
     host.innerHTML = html.join('');
+    restoreTableX();
     decorateHideIcons(); // hidden count
   }
 
@@ -1438,17 +1444,25 @@
         var star = v && x.id === v.preferredReleaseId;
         var mine = !managed(a) && x === r && !star;
         var bad = failing[x.id];
-        var label = (star ? '★ ' : '') + (mine ? '📌 ' : '') + (bad ? '✗ ' : '') + releaseOption(a, x) +
-          (star ? (bad ? '  (fallback pick)' : '  (rules pick)') : mine ? '  (fixed, Auto Release off)' : '');
+        // The pick has its own group at the top, which names it (phones ignore option colours).
+        var label = (star ? '★ ' : '') + (mine ? '📌 ' : '') + (bad && !star ? '✗ ' : '') + releaseOption(a, x) +
+          (mine ? '  (fixed, Auto Release off)' : '');
         var sel = pendingId !== undefined ? x.id === pendingId : x === r;
         return '<option value="' + x.id + '"' + (sel ? ' selected' : '') + (star && bad ? ' class="av-opt-fallback"' : star ? ' class="av-opt-pick"' : bad ? ' class="av-opt-bad"' : '') +
           '>' + esc(label) + '</option>';
       };
       var opts = r ? '' : '<option value="" selected disabled>— choose a release —</option>';
       if (v) {
-        var good = rs.filter(function (x) { return !failing[x.id]; });
-        var bad = rs.filter(function (x) { return failing[x.id]; });
-        if (good.length) opts += '<optgroup label="Matches release rules">' + good.map(option).join('') + '</optgroup>';
+        var pick = relById(a, v.preferredReleaseId);
+        var rest = rs.filter(function (x) { return x !== pick; });
+        var good = rest.filter(function (x) { return !failing[x.id]; });
+        var bad = rest.filter(function (x) { return failing[x.id]; });
+        if (pick) {
+          opts += failing[pick.id]
+            ? '<optgroup label="★ Fallback pick (no release matches the rules)" class="av-opt-fallback">' + option(pick) + '</optgroup>'
+            : '<optgroup label="★ Rules pick" class="av-opt-pick">' + option(pick) + '</optgroup>';
+        }
+        if (good.length) opts += '<optgroup label="' + (pick && !failing[pick.id] ? 'Also matches' : 'Matches') + ' release rules">' + good.map(option).join('') + '</optgroup>';
         if (bad.length) opts += '<optgroup label="Does not match release rules" class="av-opt-bad">' + bad.map(option).join('') + '</optgroup>';
       } else {
         opts += rs.map(option).join('');
@@ -1871,6 +1885,26 @@
     select.message = '';
     syncSelection();
   }
+
+  // A table narrower than before (fewer albums shown) clamps the restore; its scroll event is ours,
+  // not the user's, so it must not overwrite tableScrollX.
+  var restoredWrap = null;
+
+  function restoreTableX() {
+    var wrap = tableScrollX && document.getElementById('av-table-wrap');
+    if (!wrap || wrap.scrollLeft === tableScrollX) return;
+    var before = wrap.scrollLeft;
+    wrap.scrollLeft = tableScrollX;
+    if (wrap.scrollLeft !== before) restoredWrap = wrap;
+  }
+
+  // Scroll events don't bubble: listen in the capture phase (the table is redrawn often).
+  document.addEventListener('scroll', function (e) {
+    var t = e.target;
+    if (!t || t.id !== 'av-table-wrap' || !t.isConnected) return;
+    if (t === restoredWrap) { restoredWrap = null; return; }
+    tableScrollX = t.scrollLeft;
+  }, true);
 
   function keepScroll(fn) {
     var body = document.getElementById('av-body');
@@ -2405,7 +2439,12 @@
         });
       }
     } else if (root.parentNode !== main) {
+      // Moving the view resets its scroll positions: put them back.
+      var body = document.getElementById('av-body');
+      var top = body ? body.scrollTop : 0;
       main.appendChild(root);
+      if (body) body.scrollTop = top;
+      restoreTableX();
     }
     if (!main.classList.contains('av-on')) main.classList.add('av-on');
     refreshIcons(root);

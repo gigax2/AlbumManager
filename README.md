@@ -105,7 +105,9 @@ Each step only decides between the releases that the steps above it leave tied:
 5. **Track Count** preference.
 6. **Official** status, then the currently selected release, then the earliest release date.
 
-The release dropdowns mark the rules' pick with ★ and releases that fail the filters with ✗.
+The plugin's release dropdowns list the rules' pick first, marked ★ (a fallback pick when no
+release passes the filters), then the other releases that match, then those that fail the filters (✗).
+Lidarr's Edit Album keeps its own order, with the same ★ and ✗ marks.
 
 ### Auto Release: which albums the rules manage
 
