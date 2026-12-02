@@ -41,7 +41,7 @@ jobs:
         with:
           files: dist/*.zip
           body: |
-            Adds **Albums** and **Tracks** views to Lidarr's Library, download status on Lidarr's pages, and **release rules** that choose which release (edition) of each album Lidarr uses. See the README for details.
+            Adds an **Albums** view to Lidarr's Library, download status on Lidarr's pages, and **release rules** that choose which release (edition) of each album Lidarr uses. See the README for details.
 
             Install: Lidarr → System → Plugins → enter `https://github.com/${{ github.repository }}` → Install, then restart Lidarr.
 

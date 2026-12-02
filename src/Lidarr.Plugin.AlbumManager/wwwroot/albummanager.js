@@ -246,7 +246,7 @@
   var albumsPromise = null;
   var reloadQueued = null;
 
-  // Resolves with the album list; shared by the albums view and the tracks view (album titles).
+  // Resolves with the album list.
   // A forced reload during a load runs once that load ends, since it may predate the change.
   function loadAlbums(force) {
     if (data.loading) {

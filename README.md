@@ -23,10 +23,24 @@ Open it from **Library → View** or from the **Albums** entry below Library in 
 - **Sort** (artist, title, type, release date, release, tracks, size) and
   **filter**: monitored, unmonitored, missing tracks, all tracks downloaded, wrong release, fixed release,
   in download queue, and album type.
-- **Select Albums**: monitor, unmonitor, search, refresh metadata, turn Auto Release on or off, apply the
-  release rules, or delete the selected albums (optionally with their files).
+- **Select Albums** shows a checkbox on every album, and **Select All** next to it. The toolbar then
+  offers, for the selected albums: monitor, unmonitor, search, refresh metadata, turn Auto Release on or
+  off, apply the release rules, or delete them (optionally with their files). Hover an icon for what it
+  does.
 
 The view follows Lidarr's theme and updates when Lidarr changes something (imports, edits, refreshes).
+
+## Hide icons
+
+The header bar (right of Lidarr's search box) holds **Hide** icons on the artist page, in the Albums
+view and on Wanted (Missing and Cutoff Unmet). Each one hides the albums it matches:
+- **Monitored**
+- **On the rules pick** (★): the selected release is the one the release rules pick
+- **Auto Release on**: the release rules manage the album's release
+- **All tracks downloaded** (not on Wanted → Missing, which only lists albums with missing tracks)
+
+The two rules icons only appear while a release rule is set up. The icons are saved in the browser,
+separately for the artist page, the Albums view and Wanted. Hidden albums are never selected.
 
 ## Additions to Lidarr's own pages
 
@@ -191,7 +205,7 @@ The plugin compiles against Lidarr's own binaries. Put a Lidarr build (the versi
 
 ```sh
 LIDARR_APPDATA=/path/to/lidarr/config ./deploy.sh   # build and copy into that Lidarr's plugins folder
-./package.sh 0.1.0 <owner> <repo>                   # build a release zip into dist/
+./package.sh 0.2.0 <owner> <repo>                   # build a release zip into dist/
 ```
 
 `deploy.sh` also reads `LIDARR_PATH` (the binaries folder) and `RESTART_CMD` (for example
