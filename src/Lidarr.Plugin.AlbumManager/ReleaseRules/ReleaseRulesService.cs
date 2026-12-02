@@ -13,10 +13,13 @@ using NzbDrone.Core.Notifications;
 namespace Lidarr.Plugin.AlbumManager.Rules
 {
     // POST /api/v1/command {"name":"ApplyReleaseRules","albumIds":[..]} (or artistIds; neither = whole library)
+    // force: also switch albums whose downloaded files can't move to the rules pick; their files are
+    // removed (Lidarr's recycle bin when set) and the album is searched for the new release.
     public class ApplyReleaseRulesCommand : Command
     {
         public List<int> AlbumIds { get; set; } = new List<int>();
         public List<int> ArtistIds { get; set; } = new List<int>();
+        public bool Force { get; set; }
 
         public override bool SendUpdatesToClient => true;
     }
@@ -30,6 +33,10 @@ namespace Lidarr.Plugin.AlbumManager.Rules
         public int SkippedWithFiles { get; set; }
         public int Remapped { get; set; }
         public int NoMatch { get; set; }
+
+        // Forced: switched after removing their files, to be searched for the new release.
+        public List<int> ReplacedIds { get; set; } = new List<int>();
+        public int Failed { get; set; }
 
         // Albums with Automatically Switch Release off: the plugin leaves their release alone.
         public int Unmanaged { get; set; }
@@ -115,8 +122,8 @@ namespace Lidarr.Plugin.AlbumManager.Rules
 
     public interface IReleaseRulesService
     {
-        ReleaseRulesResult Apply(Artist artist, IEnumerable<Album> albums);
-        ReleaseRulesResult ApplyToAlbums(IEnumerable<Album> albums);
+        ReleaseRulesResult Apply(Artist artist, IEnumerable<Album> albums, bool force = false);
+        ReleaseRulesResult ApplyToAlbums(IEnumerable<Album> albums, bool force = false);
         int ActiveRuleCount();
         ReleaseCheckResult Check();
         SetReleaseResult SetRelease(int albumId, int releaseId, bool removeFiles = false);
@@ -152,6 +159,7 @@ namespace Lidarr.Plugin.AlbumManager.Rules
         private readonly IArtistStatisticsService _statistics;
         private readonly IDeleteMediaFiles _deleteMediaFiles;
         private readonly IConfigService _configService;
+        private readonly IManageCommandQueue _commandQueue;
         private readonly Logger _logger;
 
         public ReleaseRulesService(INotificationFactory notificationFactory,
@@ -163,9 +171,11 @@ namespace Lidarr.Plugin.AlbumManager.Rules
                                    IArtistStatisticsService statistics,
                                    IDeleteMediaFiles deleteMediaFiles,
                                    IConfigService configService,
+                                   IManageCommandQueue commandQueue,
                                    IEventAggregator eventAggregator,
                                    Logger logger)
         {
+            _commandQueue = commandQueue;
             _statistics = statistics;
             _deleteMediaFiles = deleteMediaFiles;
             _configService = configService;
@@ -306,17 +316,35 @@ namespace Lidarr.Plugin.AlbumManager.Rules
                 albums = _albumService.GetAllAlbums();
             }
 
-            var total = ApplyToAlbums(albums);
+            var total = ApplyToAlbums(albums, message.Force);
             var msg = $"Release rules: changed {total.Changed} of {total.Checked} album(s)";
+            var how = new List<string>();
             if (total.Remapped > 0)
             {
-                msg += $" ({total.Remapped} with downloaded files, remapped to the new release)";
+                how.Add($"{total.Remapped} with downloaded files, remapped to the new release");
+            }
+
+            if (total.ReplacedIds.Count > 0)
+            {
+                how.Add($"{total.ReplacedIds.Count} with files that don't fit the new release, removed " +
+                    (string.IsNullOrWhiteSpace(_configService.RecycleBin) ? "permanently" : "to the recycle bin") + " and searched again");
+                _commandQueue.Push(new NzbDrone.Core.IndexerSearch.AlbumSearchCommand { AlbumIds = total.ReplacedIds });
+            }
+
+            if (how.Count > 0)
+            {
+                msg += $" ({string.Join("; ", how)})";
+            }
+
+            if (total.Failed > 0)
+            {
+                msg += $", failed to switch {total.Failed} (see the log)";
             }
 
             if (total.SkippedWithFiles > 0)
             {
                 var names = string.Join(", ", total.SkippedTitles.Take(5)) + (total.SkippedTitles.Count > 5 ? $" and {total.SkippedTitles.Count - 5} more" : "");
-                msg += $", kept {total.SkippedWithFiles} on their current release ({names}): their downloaded files can't move to the better release, which has a different track count or other songs (remove the files to switch)";
+                msg += $", kept {total.SkippedWithFiles} on their current release ({names}): their downloaded files can't move to the better release, which has a different track count or other songs (Force Rules replaces the files)";
             }
 
             if (total.NoMatch > 0)
@@ -335,7 +363,7 @@ namespace Lidarr.Plugin.AlbumManager.Rules
         // Albums of any artists: each artist's albums go through Apply with that artist's rules. Read
         // again first, so the Automatically Switch Release flag is current (e.g. Manual Import turns it
         // off just before importing).
-        public ReleaseRulesResult ApplyToAlbums(IEnumerable<Album> albums)
+        public ReleaseRulesResult ApplyToAlbums(IEnumerable<Album> albums, bool force = false)
         {
             var total = new ReleaseRulesResult();
             if (ActiveRuleCount() == 0)
@@ -353,7 +381,7 @@ namespace Lidarr.Plugin.AlbumManager.Rules
                     continue;
                 }
 
-                var r = Apply(artist, group);
+                var r = Apply(artist, group, force);
                 total.Checked += r.Checked;
                 total.Unmanaged += r.Unmanaged;
                 total.Changed += r.Changed;
@@ -361,12 +389,14 @@ namespace Lidarr.Plugin.AlbumManager.Rules
                 total.SkippedTitles.AddRange(r.SkippedTitles);
                 total.Remapped += r.Remapped;
                 total.NoMatch += r.NoMatch;
+                total.ReplacedIds.AddRange(r.ReplacedIds);
+                total.Failed += r.Failed;
             }
 
             return total;
         }
 
-        public ReleaseRulesResult Apply(Artist artist, IEnumerable<Album> albums)
+        public ReleaseRulesResult Apply(Artist artist, IEnumerable<Album> albums, bool force = false)
         {
             var result = new ReleaseRulesResult();
             var rules = RulesFor(artist);
@@ -413,6 +443,34 @@ namespace Lidarr.Plugin.AlbumManager.Rules
                 {
                     if (selected == null || !SwitchKeepingFiles(album, selected, choice, false, out _))
                     {
+                        // Forced: the files go (recycle bin when set) and the album waits for a download
+                        // of the new release (Execute searches it).
+                        if (force)
+                        {
+                            try
+                            {
+                                var set = SwitchRelease(album.Id, choice.Id, true);
+                                if (set != null && set.Mode == "filesRemoved")
+                                {
+                                    result.Changed++;
+                                    result.ReplacedIds.Add(album.Id);
+                                    continue;
+                                }
+
+                                if (set != null && set.Mode != "unchanged")
+                                {
+                                    result.Changed++;
+                                    continue;
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                _logger.Error(ex, "Release rules: could not replace the files of {0} to switch to {1}", album, choice);
+                                result.Failed++;
+                                continue;
+                            }
+                        }
+
                         result.SkippedWithFiles++;
                         result.SkippedTitles.Add(album.Title);
                         _logger.Debug("Release rules: the files of {0} can't move to {1} (other track count or songs); not switching", album, choice);

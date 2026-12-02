@@ -908,6 +908,9 @@
       // select-mode actions: toolbar buttons like Refresh/Select Albums, plus the count and last result
       '#av-actions{display:flex;align-items:center;min-width:0}',
       '#av-actions .av-btn.av-danger:hover{color:var(--dangerColor,#f05050)}',
+      '#av-actions .av-btn.av-warn .av-icon{color:var(--warningColor,#ffa500)}',
+      '#av-actions .av-btn.av-warn.av-disabled .av-icon{color:inherit}',
+      '#av-actions .av-btn.av-warn:hover{color:var(--warningColor,#ffa500)}',
       '.av-a-info{display:flex;flex-direction:column;justify-content:center;min-width:0;max-width:260px;margin-left:10px;line-height:1.3}',
       '.av-a-count{font-weight:bold;white-space:nowrap}',
       '.av-a-msg{font-size:12px;opacity:.75;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
@@ -1922,7 +1925,10 @@
   var ACTION_TIPS = {
     autoOn: 'The release rules manage these albums and switch them to their pick when the files can move along.',
     autoOff: 'Fix the current release of these albums; the release rules leave them alone.',
-    rules: 'Switch these albums to the rules pick (only albums with Auto Release on).'
+    rules: 'Switch these albums to the rules pick (only albums with Auto Release on).\n' +
+      'Never deletes files: albums whose files can\'t move to the pick keep their release.',
+    rulesForce: 'Switch these albums to the rules pick (only albums with Auto Release on), also those whose ' +
+      'files can\'t move to it: their files are removed and the album is searched for the new release.'
   };
 
   function actionButton(action, label, kind, disabled) {
@@ -1942,6 +1948,9 @@
     autoOn: HIDE_ICONS.auto,
     autoOff: HIDE_ICONS.auto.replace('</svg>', '<path d="M2 22L22 2" stroke="currentColor" stroke-width="2.6"/></svg>'),
     rules: HIDE_ICONS.matching,
+    // The star with a download arrow: the rules pick, downloaded again.
+    rulesForce: '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M10 1.2l2.6 5.3 5.8.85-4.2 4.1 1 5.8L10 14.5l-5.2 2.75 1-5.8-4.2-4.1 5.8-.85z"/>' +
+      '<path d="M18.5 12.5v8.5M15 17.6l3.5 3.6 3.5-3.6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     'delete': '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M8.5 1.5h7l1 2.5H21v3H3V4h4.5zM4.5 8.5h15l-1.3 13a2 2 0 0 1-2 1.8H7.8a2 2 0 0 1-2-1.8z"/></svg>'
     };
     return ACTION_ICONS[action] || '';
@@ -1952,7 +1961,7 @@
     var icon = actionIcon(action);
     var tip = (longLabel || label) + (ACTION_TIPS[action] ? '\n' + ACTION_TIPS[action] : '');
     return '<a data-action="' + action + '" class="av-btn ' + cls('PageToolbarButton-toolbarButton') +
-      (action === 'delete' ? ' av-danger' : '') + (disabled ? ' av-disabled' : '') + '" title="' + esc(tip) + '"' +
+      (action === 'delete' ? ' av-danger' : action === 'rulesForce' ? ' av-warn' : '') + (disabled ? ' av-disabled' : '') + '" title="' + esc(tip) + '"' +
       (disabled ? ' aria-disabled="true"' : '') + '>' +
       '<span class="av-icon">' + icon + '</span>' +
       '<div class="' + cls('PageToolbarButton-labelContainer') + '"><div class="av-label ' + cls('PageToolbarButton-label') + '">' + esc(label) + '</div></div></a>';
@@ -1983,7 +1992,8 @@
       '<div class="av-sep"></div>' +
       toolbarAction('autoOn', 'Auto On', none, 'Auto Release On') +
       toolbarAction('autoOff', 'Auto Off', none, 'Auto Release Off') +
-      toolbarAction('rules', 'Apply Rules', none, 'Apply Release Rules') +
+      toolbarAction('rules', 'Apply Rules', none, 'Apply Release Rules (keep files)') +
+      toolbarAction('rulesForce', 'Force Rules', none, 'Force Release Rules (replace files)') +
       '<div class="av-sep"></div>' +
       toolbarAction('delete', 'Delete', none) +
       '<div class="av-a-info"><span class="av-a-count">' + plural(n, 'album') + ' selected</span>' +
@@ -2002,6 +2012,7 @@
     var ids = selectedIds();
     if (!ids.length) return;
     if (action === 'delete') { confirmDelete(ids); return; }
+    if (action === 'rulesForce') { confirmForceRules(ids); return; }
     runAction(action, ids);
   }
 
@@ -2053,13 +2064,16 @@
         });
         break;
       case 'rules':
+      case 'rulesForce':
         // Plugin command (ReleaseRulesService): picks each album's release from the
         // "Release Rules (AlbumManager)" connections; albums with files switch only when the
         // better release has the same songs (the files move along).
-        job = api('POST', '/command', { name: 'ApplyReleaseRules', albumIds: ids })
+        // Force Rules: also albums whose files can't move; their files go and they're searched.
+        job = api('POST', '/command', { name: 'ApplyReleaseRules', albumIds: ids, force: action === 'rulesForce' })
           .then(function (r) { return r.json(); })
-          .then(function (cmd) { return waitForCommand(cmd.id); })
+          .then(function (cmd) { return waitForCommand(cmd.id, 600); })
           .then(function (cmd) {
+            data.tracksLoadedAt = 0;
             return loadAlbums(true).then(function () {
               return (cmd.message || 'Release rules applied') + '.';
             });
@@ -2112,6 +2126,35 @@
         });
     }
     return poll();
+  }
+
+  // Force Rules: names the albums whose files would be replaced (the server's release check knows
+  // which downloaded albums' files can't move to the rules pick). None: same as Apply Rules, no question.
+  function confirmForceRules(ids) {
+    var hit = ids.map(byId).filter(function (a) { var m = a && wrongRelease(a); return m && m.downloaded && !m.canMove; });
+    if (!hit.length) { runAction('rulesForce', ids); return; }
+    var names = hit.slice(0, 8).map(function (a) {
+      var m = wrongRelease(a);
+      var cur = relById(a, m.current), pick = relById(a, m.preferred);
+      return '<li>' + esc(a.title) + ' <span class="av-meta">— ' + esc(artistName(a)) + ', ' + esc(plural(stats(a).have, 'file')) +
+        (cur && pick && cur.trackCount !== pick.trackCount ? ', ' + cur.trackCount + ' → ' + pick.trackCount + ' tracks'
+          : m.unmatched ? ', ' + plural(m.unmatched, 'song') + ' not on the new release' : '') + '</span></li>';
+    }).join('') + (hit.length > 8 ? '<li>… and ' + (hit.length - 8) + ' more</li>' : '');
+    openDialog({
+      title: 'Force release rules on ' + plural(ids.length, 'album') + '?',
+      body: '<p>The downloaded files of ' + esc(plural(hit.length, 'album')) + ' can\'t move to the rules pick. ' +
+          'Their files are removed and the albums are searched for the new release:</p><ul>' + names + '</ul>' +
+        '<p class="' + (data.recycleBin ? '' : 'av-del-warn') + '">' + esc(data.recycleBin
+          ? 'The files go to Lidarr\'s recycle bin (' + data.recycleBin + ').'
+          : 'Lidarr has no recycle bin set, so the files are deleted permanently. This cannot be undone.') + '</p>' +
+        '<p>The other albums switch as with Apply Rules, keeping their files.</p>',
+      foot: actionButton('cancel', 'Cancel', 'default') + actionButton('confirm', 'Replace & Search', 'danger'),
+      onAction: function (act, dlg) {
+        if (act !== 'confirm') return;
+        dlg.close();
+        runAction('rulesForce', ids);
+      }
+    });
   }
 
   function confirmDelete(ids) {

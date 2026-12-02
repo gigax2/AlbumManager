@@ -25,8 +25,10 @@ Open it from **Library → View** or from the **Albums** entry below Library in 
   in download queue, and album type.
 - **Select Albums** shows a checkbox on every album, and **Select All** next to it. The toolbar then
   offers, for the selected albums: monitor, unmonitor, search, refresh metadata, turn Auto Release on or
-  off, apply the release rules, or delete them (optionally with their files). Hover an icon for what it
-  does.
+  off, apply the release rules, or delete them (optionally with their files). **Apply Rules** never
+  deletes files: an album whose files can't move to the rules pick keeps its release. **Force Rules**
+  switches those too, after asking: their files are removed (to Lidarr's recycle bin, if set) and the
+  album is searched for the new release. Hover an icon for what it does.
 
 The view follows Lidarr's theme and updates when Lidarr changes something (imports, edits, refreshes).
 
