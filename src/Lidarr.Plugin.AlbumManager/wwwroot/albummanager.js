@@ -60,6 +60,8 @@
       view: 'artists', layout: 'posters', sortKey: 'artist', sortDir: 'asc', filter: 'all', type: 'any', size: 'medium',
       // Artist page search behaviour (Options menu); off = Lidarr's own.
       artistSearchPerAlbum: false, artistInteractivePicker: false,
+      // Activity → History: one row per album and event instead of per track.
+      historyAlbums: false,
       // Hide filters (icons in the header bar), per page kind: artist, albums (our view), wanted.
       hide: {}
     };
@@ -69,6 +71,7 @@
     } catch (e) { /* ignore */ }
     d.artistSearchPerAlbum = d.artistSearchPerAlbum === true;
     d.artistInteractivePicker = d.artistInteractivePicker === true;
+    d.historyAlbums = d.historyAlbums === true;
     var hide = {};
     HIDE_PAGES.forEach(function (pg) {
       hide[pg] = {};
@@ -1045,6 +1048,29 @@
       '  font-size:11px;font-weight:600;line-height:16px;cursor:help;vertical-align:middle}',
       '.av-ibadge-over{position:absolute;left:4px;bottom:4px;z-index:3;margin:0}',
       '.av-wmark{margin-right:6px;color:var(--warningColor,#ffa500);cursor:pointer}',
+      // Activity → History by album (decorateHistory)
+      '.av-lidarr-hidden{display:none !important}',
+      '.av-hist-sep{width:1px;height:40px;margin:0 10px;background:currentColor;opacity:.25}',
+      '#av-hist-btn .av-hist-icon{display:flex;justify-content:center;align-items:center;height:21px}',
+      '#av-hist-btn .av-hist-icon svg{height:21px;width:auto}',
+      '#av-hist .av-h-table{width:100%}',
+      '#av-hist .av-h-group[data-h-key]{cursor:pointer}',
+      '#av-hist .av-h-group[data-h-key]:hover{background-color:var(--tableRowHoverBackgroundColor,rgba(255,255,255,.06))}',
+      '#av-hist .av-h-ic{width:35px;text-align:center}',
+      '#av-hist .av-h-icon{display:inline-flex;vertical-align:middle}',
+      '#av-hist .av-h-icon svg{width:14px;height:14px}',
+      '#av-hist .av-h-count{opacity:.75}',
+      '#av-hist .av-h-date{white-space:nowrap}',
+      '#av-hist .av-h-tog{width:30px;text-align:center;opacity:.7}',
+      '#av-hist .av-h-item td{padding-top:4px;padding-bottom:4px;font-size:13px;border-top:0}',
+      '#av-hist .av-h-item td:first-child{opacity:.7}',
+      '#av-hist .av-h-open td{border-bottom:0}',
+      // Phones: the table scrolls sideways, like Lidarr's.
+      '#av-hist .av-h-scroll{overflow-x:auto}',
+      '#av-hist .av-h-table td{white-space:nowrap}',
+      '#av-hist .av-h-src{color:var(--helpTextColor,#909293)}',
+      '#av-hist .av-h-pager .av-arc{width:20px;height:20px}',
+      '#av-hist .av-h-pgtxt{font-size:16px}',
       // download indicators (see dlChip)
       '.av-dl{display:inline-flex;align-items:center;gap:4px;padding:0 6px;border-radius:3px;font-size:11px;font-weight:600;line-height:18px;',
       '  white-space:nowrap;cursor:pointer;vertical-align:middle;color:#fff;background:var(--primaryColor,#5d9cec)}',
@@ -3205,6 +3231,7 @@
     var proto = XMLHttpRequest.prototype;
     var open = proto.open, send = proto.send;
     proto.open = function (method, url) {
+      if (/^GET$/i.test(method) && /\/api\/v1\/history\?/.test(String(url))) onLidarrHistoryRequest(this, String(url));
       this.__avWrite = /^(POST|PUT|DELETE)$/i.test(method) &&
         /\/api\/v1\/(album|artist|trackfile|track|release|manualimport)\b/i.test(String(url));
       return open.apply(this, arguments);
@@ -3882,6 +3909,344 @@
     if (ibtn) queueLock(ibtn, a && a.id);
   }
 
+  // ---------------------------------------------------------------- Activity → History by album
+
+  // "Show Albums" in the History toolbar: Lidarr's table (one row per track) is hidden and ours lists
+  // one row per album and event (the plugin's history-albums endpoint groups and pages them: see
+  // HistoryAlbumsService). Rows open to show their tracks. Lidarr's filter, sort direction and page
+  // size carry over: its own history requests are watched (hookXhr), and each one (filter, sort,
+  // Refresh, new events) reloads ours. The pager is built like Lidarr's, with its icons.
+  var hist = { query: '', pageSize: 20, page: 1, data: null, loading: false, seq: 0, error: '', open: {}, icons: {},
+    lidarrTypes: null, pagerIcons: {}, pageSelect: false, timer: 0 };
+
+  // Lidarr's own event wording (HistoryEventTypeCell).
+  var HIST_TITLES = {
+    grabbed: 'Album grabbed from indexer and sent to download client',
+    downloadFailed: 'Album download failed',
+    trackFileImported: 'Track downloaded successfully and picked up from download client',
+    downloadImported: 'Download completed and successfully imported',
+    albumImportIncomplete: 'Download completed but not all tracks imported',
+    trackFileDeleted: 'Track file deleted',
+    trackFileRenamed: 'Track file renamed',
+    trackFileRetagged: 'Track file tags updated',
+    downloadIgnored: 'Album download ignored',
+    artistFolderImported: 'Artist folder imported'
+  };
+
+  // Until Lidarr's own row shows the icon for an event (then that one is used: see harvestHistIcons).
+  var HIST_ICONS = (function () {
+    var dl = '<path d="M12 3v11M7 10l5 5 5-5M4 17v3h16v-3" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>';
+    var cloud = '<path d="M7 18a5 5 0 0 1-.6-10A6.5 6.5 0 0 1 19 9.5a4.3 4.3 0 0 1-1 8.5z" fill="currentColor"/>' +
+      '<path d="M12 9.5v6M9.5 13l2.5 2.6 2.5-2.6" fill="none" stroke="var(--pageBackground,#202020)" stroke-width="2" stroke-linecap="round"/>';
+    var svg = function (body, color) {
+      return '<svg viewBox="0 0 24 24" width="14" height="14"' + (color ? ' style="color:' + color + '"' : '') + '>' + body + '</svg>';
+    };
+    return {
+      grabbed: svg(cloud),
+      downloadFailed: svg(cloud, 'var(--dangerColor,#f05050)'),
+      trackFileImported: svg(dl),
+      downloadImported: svg(dl),
+      albumImportIncomplete: svg(dl, 'var(--warningColor,#ffa500)'),
+      trackFileDeleted: svg('<path fill="currentColor" d="M8.5 2h7l1 2.5H21v3H3v-3h4.5zM4.5 9h15l-1.3 12.2a2 2 0 0 1-2 1.8H7.8a2 2 0 0 1-2-1.8z"/>'),
+      trackFileRenamed: svg('<path fill="currentColor" d="M5 2h9l5 5v15H5zm8 1.5V8h4.5z"/>'),
+      trackFileRetagged: svg('<path fill="currentColor" d="M2 3v8l10.5 10.5 9-9L11 2H3zm4.5 2.5a2 2 0 1 1 0 4 2 2 0 0 1 0-4z"/>'),
+      downloadIgnored: svg('<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2.6"/><path d="M8 8l8 8M16 8l-8 8" stroke="currentColor" stroke-width="2.6"/>')
+    };
+  })();
+
+  // Lidarr's request for its history table: keep its filter and sort; a new filter starts at page 1.
+  function onLidarrHistoryRequest(xhr, url) {
+    var u;
+    try { u = new URL(url, location.href); } catch (e) { return; }
+    if (!/\/api\/v1\/history$/.test(u.pathname) || u.searchParams.has('albumId') || u.searchParams.has('artistId')) return;
+    var lidarrPage = Number(u.searchParams.get('page')) || 1;
+    hist.pageSize = Number(u.searchParams.get('pageSize')) || hist.pageSize;
+    ['page', 'pageSize', 'includeArtist', 'includeAlbum', 'includeTrack'].forEach(function (k) { u.searchParams.delete(k); });
+    var query = u.searchParams.toString();
+    if (query !== hist.query) { hist.query = query; hist.page = 1; }
+    // Its answer: which event each of its rows shows, to borrow their icons (harvestHistIcons).
+    xhr.addEventListener('load', function () {
+      try { if (lidarrPage === 1) hist.lidarrTypes = (JSON.parse(xhr.responseText).records || []).map(function (r) { return r.eventType; }); } catch (e) { /* ignore */ }
+    });
+    if (!prefs.historyAlbums) return;
+    clearTimeout(hist.timer);
+    hist.timer = setTimeout(loadHist, 300);
+  }
+
+  function loadHist() {
+    var seq = ++hist.seq;
+    var params = new URLSearchParams(hist.query);
+    var q = 'page=' + hist.page + '&pageSize=' + hist.pageSize + '&sortDirection=' + (params.get('sortDirection') || 'descending') +
+      (params.get('eventType') ? '&eventType=' + encodeURIComponent(params.get('eventType')) : '');
+    hist.loading = true;
+    renderHist();
+    pluginApi('history-albums?' + q)
+      .then(okOrThrow)
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (seq !== hist.seq) return;
+        hist.data = j;
+        hist.page = j.page;
+        hist.error = '';
+      }, function (e) {
+        if (seq === hist.seq) hist.error = e.message || String(e);
+      })
+      .then(function () {
+        if (seq !== hist.seq) return;
+        hist.loading = false;
+        renderHist();
+      });
+  }
+
+  // Lidarr's icons, from its (hidden) first page: its rows in the order of its answer.
+  function harvestHistIcons(container) {
+    var types = hist.lidarrTypes;
+    if (!container || !types) return;
+    var rows = container.querySelectorAll('tbody > tr');
+    var added = false;
+    for (var i = 0; i < rows.length && i < types.length; i++) {
+      var td = rows[i].cells[0], svg = td && td.querySelector('svg');
+      if (svg && td.title && !hist.icons[types[i]]) { hist.icons[types[i]] = { svg: svg.outerHTML, title: td.title }; added = true; }
+    }
+    var pager = q('TablePager-pager');
+    if (pager) {
+      pager.querySelectorAll('svg[data-icon]').forEach(function (svg) {
+        if (!hist.pagerIcons[svg.getAttribute('data-icon')]) { hist.pagerIcons[svg.getAttribute('data-icon')] = svg.outerHTML; added = true; }
+      });
+    }
+    if (added) renderHist();
+  }
+
+  function histIcon(type) {
+    var own = hist.icons[type];
+    return '<span class="av-h-icon" title="' + esc(own ? own.title : HIST_TITLES[type] || type) + '">' +
+      (own ? own.svg : HIST_ICONS[type] || HIST_ICONS.downloadImported) + '</span>';
+  }
+
+  // Dates as Lidarr shows them (Settings → UI: date and time formats, relative dates).
+  var uiConfig = null;
+  function loadUiConfig() {
+    if (uiConfig) return;
+    uiConfig = { shortDateFormat: 'MMM D YYYY', longDateFormat: 'dddd, MMMM D YYYY', timeFormat: 'h(:mm)a', showRelativeDates: true };
+    api('GET', '/config/ui').then(function (r) { return r.json(); })
+      .then(function (c) { uiConfig = c; renderHist(); }, function () { /* keep the defaults */ });
+  }
+
+  // The moment.js tokens Lidarr's format settings use.
+  function formatMoment(d, fmt) {
+    var en = 'en-US';
+    var h = d.getHours(), m = d.getMinutes();
+    var pad = function (n) { return (n < 10 ? '0' : '') + n; };
+    var tokens = {
+      YYYY: d.getFullYear(), MMMM: d.toLocaleDateString(en, { month: 'long' }), MMM: d.toLocaleDateString(en, { month: 'short' }),
+      MM: pad(d.getMonth() + 1), M: d.getMonth() + 1, DD: pad(d.getDate()), D: d.getDate(),
+      dddd: d.toLocaleDateString(en, { weekday: 'long' }), ddd: d.toLocaleDateString(en, { weekday: 'short' }),
+      HH: pad(h), H: h, hh: pad(h % 12 || 12), h: h % 12 || 12, mm: pad(m), ss: pad(d.getSeconds()), a: h < 12 ? 'am' : 'pm', A: h < 12 ? 'AM' : 'PM'
+    };
+    return fmt.replace(/YYYY|MMMM|MMM|MM|M|DD|D|dddd|ddd|HH|H|hh|h|mm|ss|a|A/g, function (t) { return tokens[t]; });
+  }
+
+  function formatTimeLidarr(d) {
+    return formatMoment(d, uiConfig.timeFormat.replace('(:mm)', d.getMinutes() ? ':mm' : ''));
+  }
+
+  function histDate(iso) {
+    var d = new Date(iso);
+    if (isNaN(d)) return { text: '', title: '' };
+    loadUiConfig();
+    var day = new Date(d); day.setHours(0, 0, 0, 0);
+    var today = new Date(); today.setHours(0, 0, 0, 0);
+    var ago = Math.round((today - day) / 86400000);
+    var text = !uiConfig.showRelativeDates ? formatMoment(d, uiConfig.shortDateFormat)
+      : ago === 0 ? formatTimeLidarr(d) : ago === 1 ? 'Yesterday' : ago > 1 && ago < 7 ? formatMoment(d, 'dddd')
+      : formatMoment(d, uiConfig.shortDateFormat);
+    return { text: text, title: formatMoment(d, uiConfig.longDateFormat) + ' ' + formatMoment(d, uiConfig.timeFormat.replace('(:mm)', ':mm')) };
+  }
+
+  function histQuality(names) {
+    return (names || []).filter(Boolean)
+      .map(function (n) { return '<span class="' + cls('Label-label') + ' ' + cls('Label-default') + ' ' + cls('Label-small') + '">' + esc(n) + '</span>'; })
+      .join(' ');
+  }
+
+  // Lidarr's pager (TablePager): first, previous, "page / pages" (a click turns it into a select),
+  // next, last, and the record count.
+  function histPager(d) {
+    var pages = d.totalPages || 1, page = d.page || 1;
+    var icon = function (name, text) { return hist.pagerIcons[name] || '<span class="av-h-pgtxt">' + text + '</span>'; };
+    var link = function (to, name, text, off) {
+      return '<button type="button" class="' + cls('TablePager-pageLink') + ' ' + cls('Link-link') +
+        (off ? ' ' + cls('TablePager-disabledPageButton') + ' isDisabled" disabled' : '" data-h-page="' + to + '"') +
+        ' aria-label="' + text + '">' + icon(name, text) + '</button>';
+    };
+    var number = hist.pageSelect
+      ? '<select class="' + cls('TablePager-pageSelect') + ' ' + cls('SelectInput-select') + ' ' + cls('Input-input') + '" data-h-pagesel>' +
+        Array.apply(null, Array(pages)).map(function (x, i) {
+          return '<option value="' + (i + 1) + '"' + (i + 1 === page ? ' selected' : '') + '>' + (i + 1) + '</option>';
+        }).join('') + '</select>'
+      : '<button type="button" class="' + cls('Link-link') + '" data-h-pagenum>' + page + ' / ' + pages + '</button>';
+    return '<div class="' + cls('TablePager-pager') + ' av-h-pager">' +
+      '<div class="' + cls('TablePager-loadingContainer') + '">' + (hist.loading ? ARC : '') + '</div>' +
+      '<div class="' + cls('TablePager-controlsContainer') + '"><div class="' + cls('TablePager-controls') + '">' +
+        link(1, 'backward-fast', '«', page <= 1) + link(page - 1, 'backward', '‹', page <= 1) +
+        '<div class="' + cls('TablePager-pageNumber') + '">' + number + '</div>' +
+        link(page + 1, 'forward', '›', page >= pages) + link(pages, 'forward-fast', '»', page >= pages) +
+      '</div></div>' +
+      '<div class="' + cls('TablePager-recordsContainer') + '"><div class="' + cls('TablePager-records') + '">Total records: ' + d.totalRecords + '</div></div>' +
+    '</div>';
+  }
+
+  function renderHist() {
+    var host = document.getElementById('av-hist');
+    if (!host) return;
+    var d = hist.data;
+    var cell = cls('TableRowCell-cell'), row = cls('TableRow-row'), th = cls('TableHeaderCell-headerCell');
+    if (!d) {
+      host.innerHTML = '<div class="av-message">' + (hist.error ? 'Unable to load history: ' + esc(hist.error) : 'Loading…') + '</div>';
+      return;
+    }
+    if (!d.records.length) {
+      host.innerHTML = '<div class="av-message">No history found</div>';
+      return;
+    }
+    var link = function (path, text) {
+      return '<a class="' + cls('Link-link') + '" href="' + esc(urlBase + path) + '" data-nav="' + esc(path) + '" title="' + esc(text) + '">' + esc(text) + '</a>';
+    };
+    var rows = d.records.map(function (g) {
+      var al = g.album || {}, ar = g.artist || {};
+      var date = histDate(g.date);
+      var open = !!hist.open[g.id];
+      var single = g.trackCount === 1 && g.items.filter(function (x) { return x.trackTitle; })[0];
+      var what = g.trackCount > 1 ? plural(g.trackCount, 'track') : single ? esc(single.trackTitle) : '';
+      var canOpen = g.items.length > 1 || !!g.sourceTitle;
+      var out = '<tr class="' + row + ' av-h-group' + (open ? ' av-h-open' : '') + '"' + (canOpen ? ' data-h-key="' + g.id + '"' : '') +
+        (g.sourceTitle ? ' title="' + esc(g.sourceTitle) + '"' : '') + '>' +
+        '<td class="' + cell + ' av-h-ic">' + histIcon(g.eventType) + '</td>' +
+        '<td class="' + cell + '">' + (ar.foreignArtistId ? link('/artist/' + ar.foreignArtistId, ar.artistName) : esc(ar.artistName || '')) + '</td>' +
+        '<td class="' + cell + '">' + (al.foreignAlbumId ? link('/album/' + al.foreignAlbumId, al.title) : esc(al.title || '')) + '</td>' +
+        '<td class="' + cell + (g.trackCount > 1 ? ' av-h-count' : '') + '">' + what + '</td>' +
+        '<td class="' + cell + '">' + histQuality(g.qualities) + '</td>' +
+        '<td class="' + cell + ' av-h-date" title="' + esc(date.title) + '">' + esc(date.text) + '</td>' +
+        '<td class="' + cell + ' av-h-tog">' + (canOpen ? '<span class="av-h-chev">' + (open ? '▾' : '▸') + '</span>' : '') + '</td></tr>';
+      if (open) {
+        out += g.items.map(function (x) {
+          var dd = histDate(x.date);
+          return '<tr class="' + row + ' av-h-item"><td class="' + cell + ' av-h-ic">' + histIcon(x.eventType) + '</td>' +
+            '<td class="' + cell + '" colspan="3">' + (x.trackTitle ? esc(x.trackTitle) : '<span class="av-h-src">' + esc(x.sourceTitle || '') + '</span>') + '</td>' +
+            '<td class="' + cell + '">' + histQuality([x.quality]) + '</td>' +
+            '<td class="' + cell + ' av-h-date" title="' + esc(dd.title) + '">' + esc(dd.text) + '</td><td class="' + cell + '"></td></tr>';
+        }).join('');
+      }
+      return out;
+    }).join('');
+    host.innerHTML =
+      '<div class="av-h-scroll"><table class="' + cls('Table-table') + ' av-h-table"><thead><tr>' +
+        ['', 'Artist', 'Album Title', 'Tracks', 'Quality', 'Date', ''].map(function (h) { return '<th class="' + th + '">' + h + '</th>'; }).join('') +
+      '</tr></thead><tbody>' + rows + '</tbody></table></div>' + histPager(d);
+    var sel = host.querySelector('[data-h-pagesel]');
+    if (sel) sel.focus();
+  }
+
+  function histGo(page) {
+    hist.pageSelect = false;
+    if (!hist.data || page < 1 || page > hist.data.totalPages || page === hist.page) { renderHist(); return; }
+    hist.page = page;
+    loadHist();
+    var body = q('PageContentBody-contentBody');
+    if (body) body.scrollTop = 0;
+  }
+
+  function onHistClick(e) {
+    var nav = e.target.closest('[data-nav]');
+    if (nav) {
+      if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      e.preventDefault();
+      navigate(nav.getAttribute('data-nav'));
+      return;
+    }
+    var pg = e.target.closest('[data-h-page]');
+    if (pg) { histGo(Number(pg.getAttribute('data-h-page'))); return; }
+    if (e.target.closest('[data-h-pagenum]')) { hist.pageSelect = true; renderHist(); return; }
+    var tr = e.target.closest('tr[data-h-key]');
+    if (!tr || (window.getSelection && String(window.getSelection()))) return;
+    var key = tr.getAttribute('data-h-key');
+    if (hist.open[key]) delete hist.open[key]; else hist.open[key] = true;
+    renderHist();
+  }
+
+  var HIST_BTN_ICONS = {
+    albums: '<svg viewBox="0 0 512 512"><path fill="currentColor" fill-rule="evenodd" d="' +
+      'M256 16a240 240 0 1 0 0 480 240 240 0 1 0 0-480zm0 176a64 64 0 1 1 0 128 64 64 0 1 1 0-128zm0 40a24 24 0 1 0 0 48 24 24 0 1 0 0-48z"/></svg>',
+    tracks: '<svg viewBox="0 0 24 24"><path d="M3 5h3M9 5h12M3 12h3M9 12h12M3 19h3M9 19h12" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"/></svg>'
+  };
+
+  function decorateHistory() {
+    var view = document.getElementById('av-hist');
+    var btn = document.getElementById('av-hist-btn');
+    if (relPath() !== '/activity/history') {
+      if (view) view.remove();
+      return;
+    }
+    var section = q('PageToolbarSection-left');
+    var bcls = cls('PageToolbarButton-toolbarButton');
+    if (!section || !bcls) return;
+    ensureStyle();
+    var on = !!prefs.historyAlbums;
+    var label = on ? 'Show Tracks' : 'Show Albums';
+    if (!btn || btn.parentNode !== section) {
+      if (btn) btn.remove();
+      var sep = section.querySelector(':scope > .av-hist-sep');
+      if (!sep) {
+        sep = document.createElement('div');
+        sep.className = 'av-hist-sep';
+        section.appendChild(sep);
+      }
+      btn = document.createElement('button');
+      btn.type = 'button';
+      btn.id = 'av-hist-btn';
+      btn.className = bcls + ' ' + cls('Link-link');
+      btn.addEventListener('click', function () {
+        prefs.historyAlbums = !prefs.historyAlbums;
+        savePrefs();
+        if (prefs.historyAlbums) loadHist();
+        schedule();
+      });
+      section.appendChild(btn);
+    }
+    if (btn.getAttribute('data-on') !== String(on)) {
+      btn.setAttribute('data-on', String(on));
+      btn.title = on ? 'Show each track (Lidarr\'s list)' : 'Show one row per album and event';
+      btn.innerHTML = '<span class="av-hist-icon">' + HIST_BTN_ICONS[on ? 'tracks' : 'albums'] + '</span>' +
+        '<div class="' + cls('PageToolbarButton-labelContainer') + '"><div class="' + cls('PageToolbarButton-label') + '">' + label + '</div></div>';
+    }
+
+    var container = q('Table-tableContainer');
+    var pager = q('TablePager-pager');
+    [container, pager].forEach(function (el) { if (el) el.classList.toggle('av-lidarr-hidden', on); });
+    // Lidarr shows no table (loading, or "No history found"): neither do we.
+    if (!on || !container) {
+      if (view) view.remove();
+      return;
+    }
+    if (!view || view.nextElementSibling !== container) {
+      if (!view) {
+        view = document.createElement('div');
+        view.id = 'av-hist';
+        view.addEventListener('click', onHistClick);
+        view.addEventListener('change', function (e) {
+          if (e.target.matches('[data-h-pagesel]')) histGo(Number(e.target.value));
+        });
+        view.addEventListener('focusout', function (e) {
+          if (e.target.matches('[data-h-pagesel]')) setTimeout(function () { if (hist.pageSelect) { hist.pageSelect = false; renderHist(); } }, 0);
+        });
+      }
+      container.parentNode.insertBefore(view, container);
+      if (!hist.data && !hist.loading) loadHist();
+      else renderHist();
+    }
+    harvestHistIcons(container);
+  }
+
   // Wanted → Missing / Cutoff Unmet: ⚠ before the album title of wrong-release rows.
   function decorateWanted() {
     if (!/^\/wanted\//.test(relPath())) return;
@@ -4148,7 +4513,7 @@
     decorateArtistPage, decorateArtistHeader,
     decorateAlbumHeader, decorateAlbumTracks, decorateAlbumToolbar, openPendingInteractive,
     decorateEditRelease, decorateAutoSwitch, decorateManualImport,
-    decorateWanted, decorateUnmapped,
+    decorateWanted, decorateUnmapped, decorateHistory,
     decorateRulesForm, decorateRulesLinks, decorateHideIcons
   ];
 
@@ -4205,7 +4570,7 @@
 
   // Our own nodes: DOM changes inside them don't need a sync.
   var OWN_NODES = '#av-root, .av-menu, .av-modal-bg, #av-toasts, .av-artist-rel, .av-artist-auto, .av-wanted-auto, ' +
-    '.av-relnote, .av-hdr, .av-hfilters, .av-rr-info, .av-mi, .av-dl-ext, .av-ibadge, .av-auto-note';
+    '.av-relnote, .av-hdr, .av-hfilters, .av-rr-info, .av-mi, .av-dl-ext, .av-ibadge, .av-auto-note, #av-hist, #av-hist-btn';
 
   function start() {
     new MutationObserver(function (records) {

@@ -192,6 +192,17 @@ namespace Lidarr.Plugin.AlbumManager
                     payload = _services.GetRequiredService<IReleaseRulesService>().Check();
                     break;
 
+                // Activity → History by album: page, pageSize, sortDirection and eventType as Lidarr's
+                // own history request sends them.
+                case "history-albums" when !post:
+                    var hq = context.Request.Query;
+                    payload = _services.GetRequiredService<History.IHistoryAlbumsService>().Get(
+                        int.TryParse(hq["page"], out var hPage) ? hPage : 1,
+                        int.TryParse(hq["pageSize"], out var hSize) ? hSize : 20,
+                        string.Equals(hq["sortDirection"], "ascending", StringComparison.OrdinalIgnoreCase),
+                        int.TryParse(hq["eventType"], out var hType) ? (NzbDrone.Core.History.EntityHistoryEventType?)hType : null);
+                    break;
+
                 // Sent with fetch keepalive, so it completes even when the page is left or reloaded.
                 case "set-release" when post:
                     SetReleaseRequest request;

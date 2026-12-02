@@ -59,6 +59,9 @@ separately for the artist page, the Albums view and Wanted. Hidden albums are ne
 - **Manual Import**: a summary per album: the release it imports into, how many of its tracks the
   selected files cover, and whether that release is the rules' pick.
 - **Wanted**: ⚠ before albums on the wrong release, and an Auto column.
+- **Activity → History**: **Show Albums** switches from one row per track to one row per album and
+  event (a download's imported tracks, deleted tracks etc. are merged; click a row for its tracks).
+  Lidarr's Filter still applies. **Show Tracks** switches back.
 - **Unmapped Files**: **Rescan Unmapped** matches unmapped files against the albums in your library
   again, without adding new artists.
 
