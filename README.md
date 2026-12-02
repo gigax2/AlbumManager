@@ -59,9 +59,11 @@ these pages, saved in the browser. Hidden albums are never selected.
 - **Artist page**: a Release column (dropdown) and an Auto column in the album tables. The Rating
   column is hidden.
 - **Album page**: the selected release and whether it is the release rules' pick, next to Lidarr's labels.
-- **Edit Album**: the release list marks the rules' pick (★) and releases that fail the rules (✗).
+- **Edit Album**: the plugin's release dropdown replaces Lidarr's, with the rules' pick (★) first and
+  releases that fail the rules (✗) last, and a note on the release chosen.
 - **Manual Import**: a summary per album: the release it imports into, how many of its tracks the
-  selected files cover, and whether that release is the rules' pick.
+  selected files cover, and whether that release is the rules' pick. If not, **Use rules pick** puts
+  the files on the rules' pick.
 - **Wanted**: ⚠ before albums on the wrong release, and an Auto column.
 - **Activity → History**: **Show Albums** switches from one row per track to one row per album and
   event (a download's imported tracks, deleted tracks etc. are merged; click a row for its tracks).
@@ -117,9 +119,9 @@ Each step only decides between the releases that the steps above it leave tied:
 5. **Track Count** preference.
 6. **Official** status, then the currently selected release, then the earliest release date.
 
-The plugin's release dropdowns list the rules' pick first, marked ★ (a fallback pick when no
-release passes the filters), then the other releases that match, then those that fail the filters (✗).
-Lidarr's Edit Album keeps its own order, with the same ★ and ✗ marks.
+Every release dropdown (the Albums view, the artist page, Edit Album and Manual Import) lists the rules'
+pick first, marked ★ (a fallback pick when no release passes the filters), then the other releases that
+match, then those that fail the filters (✗).
 
 ### Auto Release: which albums the rules manage
 
@@ -132,10 +134,11 @@ artist page and Wanted.
   imports downloads of exactly that release.
 
 Choosing a release yourself turns Auto Release off, unless you choose the rules' pick, which turns
-it on. This applies to the plugin's dropdowns and to Lidarr's Edit Album. When you choose a release in
-Manual Import's "Select Album Release", Lidarr itself turns it off. **Select Albums → Auto Release
-On/Off** changes many albums at once, and an album page with a fixed release offers **Let the rules
-manage it**. Because it is Lidarr's own setting, it stays as it is if you remove the plugin.
+it on. This applies to the plugin's dropdowns and to Lidarr's Edit Album. In Manual Import, choosing
+another release in "Select Album Release" turns it off when the files are imported (Lidarr does that);
+choosing the rules' pick there, or **Use rules pick**, leaves it as it is. **Select Albums → Auto
+Release On/Off** changes many albums at once, and an album page with a fixed release offers **Let the
+rules manage it**. Because it is Lidarr's own setting, it stays as it is if you remove the plugin.
 
 ### When the rules run
 
@@ -144,6 +147,7 @@ For albums with Auto Release on, the rules' pick is selected:
 - before every search for the album: Search Album, Search Monitored, Wanted searches, the new search
   after a failed download, and Interactive Search;
 - after an album is imported, since Lidarr then selects the release the files were identified as;
+- when Lidarr rejects a download as an incomplete bigger edition (see **Bigger editions** below);
 - when you turn Auto Release on in the plugin's lists, use **Select Albums → Apply Release Rules**, or
   click **Use rules pick** / **Fix…** next to a ⚠ wrong-release marker.
 
@@ -178,6 +182,15 @@ yet and the download is another edition with the same number of tracks and the s
 the same album released in another country), the plugin imports it into the fixed release, each file on
 the track with its song, as you would in Manual Import. Otherwise it stays in the queue for you to
 import by hand or remove.
+
+**Bigger editions.** With Auto Release on, Lidarr imports a download as whichever release the files fit
+best. When the files' tags name a bigger edition (for example disc 1 of a deluxe box set), Lidarr
+identifies them as that edition and rejects them as incomplete ("Has missing tracks"): *Import failed*.
+If the album has no files yet and the download holds exactly the songs of the rules' pick, in the same
+versions (not live or demo takes), the plugin imports it into the rules' pick instead. Auto Release
+stays on. Otherwise use **Use rules pick** in Manual Import. Lidarr then shows "Album match is not
+close enough" on the files, because their tags still name the other edition; that is only a warning,
+and Import works.
 
 ## Options
 

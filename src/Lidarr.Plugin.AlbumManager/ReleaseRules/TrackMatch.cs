@@ -85,6 +85,19 @@ namespace Lidarr.Plugin.AlbumManager.Rules
             return a.Duration > 0 && b.Duration > 0 && Math.Abs(a.Duration - b.Duration) <= MaxLengthDifferenceMs;
         }
 
+        // For two tracks with the same song: the same version too, not a live or demo take of it. The
+        // same recording, or about the same length (when both lengths are known).
+        public static bool SameVersion(Track a, Track b)
+        {
+            if (!string.IsNullOrEmpty(a.ForeignRecordingId) &&
+                string.Equals(a.ForeignRecordingId, b.ForeignRecordingId, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return a.Duration <= 0 || b.Duration <= 0 || Math.Abs(a.Duration - b.Duration) <= MaxLengthDifferenceMs;
+        }
+
         // Lower-case words of letters and digits. Accents and apostrophes are dropped ("Don't" = "Dont"),
         // "&" reads as "and", full-width characters as normal ones.
         private static List<string> Words(string s)

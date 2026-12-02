@@ -129,6 +129,7 @@ namespace Lidarr.Plugin.AlbumManager.Rules
         SetReleaseResult SetRelease(int albumId, int releaseId, bool removeFiles = false);
         SetManagedResult SetManaged(List<int> albumIds, bool managed);
         AlbumRelease RequiredDownloadRelease(Album album);
+        AlbumRelease RulesPick(Album album);
     }
 
     // Which albums the plugin manages is Lidarr's own per-album "Automatically Switch Release" flag
@@ -750,6 +751,15 @@ namespace Lidarr.Plugin.AlbumManager.Rules
             }
 
             return _releaseService.GetReleasesByAlbum(album.Id).FirstOrDefault(r => r.Monitored);
+        }
+
+        // The release the rules pick for an album without files; null when no rules apply to it.
+        public AlbumRelease RulesPick(Album album)
+        {
+            var artist = _artistService.GetArtistByMetadataId(album.ArtistMetadataId);
+            var rules = artist == null ? new List<Rule>() : RulesFor(artist);
+            var releases = rules.Count == 0 ? new List<AlbumRelease>() : _releaseService.GetReleasesByAlbum(album.Id);
+            return releases.Count == 0 ? null : Choose(rules, releases, out _, 0);
         }
 
         public int ActiveRuleCount()

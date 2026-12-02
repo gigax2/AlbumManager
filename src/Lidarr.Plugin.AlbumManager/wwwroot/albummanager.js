@@ -973,14 +973,11 @@
       '.av-rel-select option.av-opt-fallback,.av-rel-select optgroup.av-opt-fallback{color:#e6c200;font-weight:600}',
       '.av-rel-select.av-rel-fallback,td.av-rel-fallback{color:#e6c200}',
       '.av-rel-select optgroup{color:var(--helpTextColor,#909293);font-style:normal}',
-      'select.av-edit-rel option.av-opt-bad{color:var(--dangerColor,#f05050)}',
-      'select.av-edit-rel option.av-opt-pick{color:var(--successColor,#27c24c);font-weight:600}',
-      'select.av-edit-rel option.av-opt-fallback{color:#e6c200;font-weight:600}',
-      'select.av-edit-rel.av-rel-bad{color:var(--dangerColor,#f05050)}',
-      'select.av-edit-rel.av-rel-warn{color:var(--warningColor,#ffa500)}',
-      'select.av-edit-rel.av-rel-pick{color:var(--successColor,#27c24c)}',
-      'select.av-edit-rel.av-rel-fallback{color:#e6c200}',
-      'select.av-edit-rel option:not([class]){color:var(--textColor,#ccc)}',
+      '.av-rel-select.av-edit-proxy{display:block;width:100%;max-width:none;height:35px}',
+      'select.av-edit-proxy.av-rel-bad{color:var(--dangerColor,#f05050)}',
+      'select.av-edit-proxy.av-rel-warn{color:var(--warningColor,#ffa500)}',
+      'select.av-edit-proxy.av-rel-pick{color:var(--successColor,#27c24c)}',
+      'select.av-edit-proxy.av-rel-fallback{color:#e6c200}',
       '.av-relnote{margin-top:6px;font-size:13px;line-height:1.45;white-space:pre-line}',
       '.av-relnote.av-rel-bad{color:var(--dangerColor,#f05050)}',
       '.av-relnote.av-rel-warn{color:var(--warningColor,#ffa500)}',
@@ -1128,6 +1125,7 @@
       '.av-mi-warn .av-mi-count{color:var(--warningColor,#ffa500)}',
       '.av-mi-bad .av-mi-count{color:var(--dangerColor,#f05050)}',
       '.av-mi-pick{color:var(--successColor,#27c24c)}.av-mi-notpick{color:var(--warningColor,#ffa500);cursor:help}',
+      '.av-mi button{margin-left:8px;padding:0 8px;border:1px solid var(--warningColor,#ffa500);border-radius:3px;background:transparent;color:var(--warningColor,#ffa500);font-size:12px;line-height:1.5;cursor:pointer}',
       '.av-rescan.av-busy-btn svg{animation:av-spin 1s linear infinite}.av-rescan.av-busy-btn{pointer-events:none;opacity:.7}',
       // Library entry while our Albums view is shown (see ensureSidebarItem)
       '[data-av-inactive]{border-left-color:transparent !important}',
@@ -1467,6 +1465,41 @@
     return t;
   }
 
+  // The options of every release picker (our lists, the artist page, Edit Album, Manual Import):
+  // the rules pick in its own group at the top, then the releases that match the rules, then those
+  // that don't; without rules, all releases. selId is the release shown as selected.
+  function releaseOptionsHtml(a, selId) {
+    var r = selectedRelease(a);
+    var rs = a.releases || [];
+    var v = data.verdicts[a.id];
+    var failing = {};
+    if (v) (v.failingReleaseIds || []).forEach(function (id) { failing[id] = true; });
+    var option = function (x) {
+      var star = v && x.id === v.preferredReleaseId;
+      var mine = !managed(a) && x === r && !star;
+      var bad = failing[x.id];
+      // The pick has its own group at the top, which names it (phones ignore option colours).
+      var label = (star ? '★ ' : '') + (mine ? '📌 ' : '') + (bad && !star ? '✗ ' : '') + releaseOption(a, x) +
+        (mine ? '  (fixed, Auto Release off)' : '');
+      return '<option value="' + x.id + '"' + (x.id === selId ? ' selected' : '') + (star && bad ? ' class="av-opt-fallback"' : star ? ' class="av-opt-pick"' : bad ? ' class="av-opt-bad"' : '') +
+        '>' + esc(label) + '</option>';
+    };
+    var opts = rs.some(function (x) { return x.id === selId; }) ? '' : '<option value="" selected disabled>— choose a release —</option>';
+    if (!v) return opts + rs.map(option).join('');
+    var pick = relById(a, v.preferredReleaseId);
+    var rest = rs.filter(function (x) { return x !== pick; });
+    var good = rest.filter(function (x) { return !failing[x.id]; });
+    var bad = rest.filter(function (x) { return failing[x.id]; });
+    if (pick) {
+      opts += failing[pick.id]
+        ? '<optgroup label="★ Fallback pick (no release matches the rules)" class="av-opt-fallback">' + option(pick) + '</optgroup>'
+        : '<optgroup label="★ Rules pick" class="av-opt-pick">' + option(pick) + '</optgroup>';
+    }
+    if (good.length) opts += '<optgroup label="' + (pick && !failing[pick.id] ? 'Also matches' : 'Matches') + ' release rules">' + good.map(option).join('') + '</optgroup>';
+    if (bad.length) opts += '<optgroup label="Does not match release rules" class="av-opt-bad">' + bad.map(option).join('') + '</optgroup>';
+    return opts;
+  }
+
   // confirm: our album list stages the pick (releasePending) until the ✓ button is pressed;
   // the artist page applies it right away.
   function releaseCell(a, confirm) {
@@ -1486,33 +1519,7 @@
 
     if (rs.length > 1) {
       var busy = releaseBusy[a.id];
-      var option = function (x) {
-        var star = v && x.id === v.preferredReleaseId;
-        var mine = !managed(a) && x === r && !star;
-        var bad = failing[x.id];
-        // The pick has its own group at the top, which names it (phones ignore option colours).
-        var label = (star ? '★ ' : '') + (mine ? '📌 ' : '') + (bad && !star ? '✗ ' : '') + releaseOption(a, x) +
-          (mine ? '  (fixed, Auto Release off)' : '');
-        var sel = pendingId !== undefined ? x.id === pendingId : x === r;
-        return '<option value="' + x.id + '"' + (sel ? ' selected' : '') + (star && bad ? ' class="av-opt-fallback"' : star ? ' class="av-opt-pick"' : bad ? ' class="av-opt-bad"' : '') +
-          '>' + esc(label) + '</option>';
-      };
-      var opts = r ? '' : '<option value="" selected disabled>— choose a release —</option>';
-      if (v) {
-        var pick = relById(a, v.preferredReleaseId);
-        var rest = rs.filter(function (x) { return x !== pick; });
-        var good = rest.filter(function (x) { return !failing[x.id]; });
-        var bad = rest.filter(function (x) { return failing[x.id]; });
-        if (pick) {
-          opts += failing[pick.id]
-            ? '<optgroup label="★ Fallback pick (no release matches the rules)" class="av-opt-fallback">' + option(pick) + '</optgroup>'
-            : '<optgroup label="★ Rules pick" class="av-opt-pick">' + option(pick) + '</optgroup>';
-        }
-        if (good.length) opts += '<optgroup label="' + (pick && !failing[pick.id] ? 'Also matches' : 'Matches') + ' release rules">' + good.map(option).join('') + '</optgroup>';
-        if (bad.length) opts += '<optgroup label="Does not match release rules" class="av-opt-bad">' + bad.map(option).join('') + '</optgroup>';
-      } else {
-        opts += rs.map(option).join('');
-      }
+      var opts = releaseOptionsHtml(a, pendingId !== undefined ? pendingId : r && r.id);
       var selectHtml = '<select class="av-rel-select' + (curBad ? ' av-rel-bad' : fallback ? ' av-rel-fallback' : '') +
         (pendingId !== undefined ? ' av-rel-pending' : '') +
         '" data-release-album="' + a.id + '"' + (busy ? ' disabled' : '') + '>' + opts + '</select>';
@@ -2924,7 +2931,7 @@
   // with the ✓ button next to them.
   document.addEventListener('change', function (e) {
     var sel = e.target;
-    if (!sel || !sel.matches || !sel.matches('.av-rel-select') || sel.closest('#av-root')) return;
+    if (!sel || !sel.matches || !sel.matches('.av-rel-select') || sel.closest('#av-root') || sel.classList.contains('av-edit-proxy')) return;
     stageRelease(sel);
   });
 
@@ -2940,10 +2947,10 @@
 
   // Lidarr's Edit Album dialog (album page and artist page) has a native <select name="releases">
   // whose option values are MusicBrainz release ids; Manual Import's "Select Album Release" dialog
-  // has one <select> per album, named by album id, with release ids as option values. We mark the
-  // options with the rule verdicts (★ rules pick, ✗ fails Must Contain / Must Not Contain, fallback
-  // in yellow) and add a note under the select explaining the release chosen in it. React owns the
-  // select, so we only touch option text/classes (recomputed from the original label) and the note.
+  // has one <select> per album, named by album id, with release ids as option values. React owns
+  // that select, so we hide it and show our own release picker in its place (the same options as
+  // everywhere else), which passes the choice on to Lidarr's select. A note under it explains the
+  // release chosen.
   var editRelLoadAt = 0;
 
   function decorateEditRelease() {
@@ -2955,6 +2962,12 @@
       if (!data.loading && Date.now() - editRelLoadAt > 30000) { editRelLoadAt = Date.now(); loadAlbums().then(schedule); }
       return;
     }
+
+    // A stand-in whose select React replaced.
+    Array.prototype.slice.call(document.querySelectorAll('select.av-edit-proxy')).forEach(function (p) {
+      var prev = p.previousElementSibling;
+      if (!prev || prev.tagName !== 'SELECT' || sels.indexOf(prev) < 0) p.remove();
+    });
 
     sels.forEach(function (sel) {
       var opts = Array.prototype.slice.call(sel.options);
@@ -2969,33 +2982,22 @@
       if (album && importing && !vals.every(function (x) { return album.releases.some(function (r) { return relKey(r) === x; }); })) album = null;
       var v = album && data.verdicts[album.id];
       var note = sel.parentNode.querySelector(':scope > .av-relnote');
-      if (!album || !v) {
-        // Album unknown (just added) or no rules apply: reload once in a while, show nothing.
-        if (!album && !data.loading && Date.now() - editRelLoadAt > 30000) { editRelLoadAt = Date.now(); loadAlbums(true).then(schedule); }
+      if (!album) {
+        // Album unknown (just added): Lidarr's own select; reload once in a while.
+        if (!data.loading && Date.now() - editRelLoadAt > 30000) { editRelLoadAt = Date.now(); loadAlbums(true).then(schedule); }
         if (note) note.remove();
+        unproxyRelease(sel);
         return;
       }
 
       var byFid = {};
       album.releases.forEach(function (r) { byFid[relKey(r)] = r; });
+      var proxy = proxyRelease(sel, album, byFid[sel.value], importing);
+      if (!v) { if (note) note.remove(); return; }
       var failing = {};
       (v.failingReleaseIds || []).forEach(function (id) { failing[id] = true; });
       var pick = relById(album, v.preferredReleaseId);
       var noMatch = !!(pick && failing[pick.id]);
-
-      sel.classList.add('av-edit-rel');
-      opts.forEach(function (o) {
-        var r = byFid[o.value];
-        if (!r) return;
-        if (!o.hasAttribute('data-av-orig')) o.setAttribute('data-av-orig', o.textContent);
-        var star = r.id === v.preferredReleaseId;
-        var bad = failing[r.id];
-        var label = (star ? '★ ' : '') + (bad ? '✗ ' : '') + o.getAttribute('data-av-orig') +
-          (star ? (bad ? '  (fallback pick)' : '  (rules pick)') : '');
-        if (o.textContent !== label) o.textContent = label;
-        var c = star && bad ? 'av-opt-fallback' : star ? 'av-opt-pick' : bad ? 'av-opt-bad' : '';
-        if ((o.getAttribute('class') || '') !== c) { if (c) o.setAttribute('class', c); else o.removeAttribute('class'); }
-      });
 
       var chosen = byFid[sel.value];
       var kind, text;
@@ -3033,7 +3035,7 @@
               (sel.disabled ? '. Lidarr locks this dropdown while the album has files.' : '.');
         }
       }
-      ['av-rel-bad', 'av-rel-warn', 'av-rel-pick', 'av-rel-fallback'].forEach(function (k) { sel.classList.toggle(k, k === kind); });
+      ['av-rel-bad', 'av-rel-warn', 'av-rel-pick', 'av-rel-fallback'].forEach(function (k) { proxy.classList.toggle(k, k === kind); });
 
       var key = JSON.stringify([kind, text, pick && relKey(pick), sel.disabled]);
       if (!text) { if (note) note.remove(); return; }
@@ -3055,15 +3057,78 @@
     });
   }
 
-  // "Use rules pick": set the React-controlled select through the native setter so React sees it.
+  // Our picker in place of Lidarr's select (hidden, still the one React reads). chosen: the release
+  // Lidarr's select is on.
+  function proxyRelease(sel, album, chosen, importing) {
+    var proxy = sel.nextElementSibling;
+    if (!proxy || !proxy.classList.contains('av-edit-proxy')) {
+      proxy = document.createElement('select');
+      proxy.className = 'av-rel-select av-edit-proxy';
+      sel.parentNode.insertBefore(proxy, sel.nextSibling);
+    }
+    sel.classList.add('av-edit-rel', 'av-lidarr-hidden');
+    proxy.setAttribute('data-av-album', album.id);
+    proxy.setAttribute('data-av-import', importing ? '1' : '');
+    var sr = selectedRelease(album);
+    var key = JSON.stringify([album.id, chosen && chosen.id, sr && sr.id, managed(album), (album.releases || []).length,
+      data.verdicts[album.id] || null]);
+    // Not while it is open: replacing the options would close it.
+    if (proxy.getAttribute('data-av-key') !== key && document.activeElement !== proxy) {
+      proxy.innerHTML = releaseOptionsHtml(album, chosen ? chosen.id : null);
+      proxy.setAttribute('data-av-key', key);
+    }
+    if (proxy.disabled !== sel.disabled) proxy.disabled = sel.disabled;
+    return proxy;
+  }
+
+  function unproxyRelease(sel) {
+    var proxy = sel.nextElementSibling;
+    if (proxy && proxy.classList.contains('av-edit-proxy')) proxy.remove();
+    sel.classList.remove('av-edit-rel', 'av-lidarr-hidden');
+  }
+
+  // Set the React-controlled select through the native setter so React sees it.
+  function setLidarrSelect(sel, value) {
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, value);
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    schedule();
+  }
+
+  document.addEventListener('change', function (e) {
+    var proxy = e.target;
+    if (!proxy || !proxy.matches || !proxy.matches('select.av-edit-proxy')) return;
+    var sel = proxy.previousElementSibling;
+    var album = byId(Number(proxy.getAttribute('data-av-album')));
+    var r = album && relById(album, Number(proxy.value));
+    if (!sel || !r) return;
+    if (proxy.getAttribute('data-av-import')) chooseImportRelease(sel, album, r);
+    else setLidarrSelect(sel, r.foreignReleaseId);
+  });
+
+  // Manual Import's Select Album Release. Lidarr's handler (the select's change) turns Auto Release
+  // off on import, also for the rules pick; for that we do its steps ourselves and keep it on.
+  function chooseImportRelease(sel, album, r) {
+    var v = data.verdicts[album.id];
+    var p = managed(album) && v && v.preferredReleaseId === r.id && reactProps(sel, function (x) {
+      return hasImportActions(x) && x.importIdsByAlbum && typeof x.onModalClose === 'function';
+    });
+    var ids = p && p.importIdsByAlbum[album.id];
+    if (!ids || !ids.length) { setLidarrSelect(sel, String(r.id)); return; }
+    miUseRelease(p, album.id, r.id, ids);
+    p.onModalClose(true);
+  }
+
+  // "Use rules pick".
   document.addEventListener('click', function (e) {
     var btn = e.target && e.target.closest && e.target.closest('.av-relnote button[data-av-pick]');
     if (!btn) return;
     var sel = btn.closest('.av-relnote').parentNode.querySelector('select.av-edit-rel');
     if (!sel) return;
-    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, btn.getAttribute('data-av-pick'));
-    sel.dispatchEvent(new Event('change', { bubbles: true }));
-    schedule();
+    var proxy = sel.nextElementSibling;
+    var album = proxy && proxy.getAttribute('data-av-import') && byId(Number(proxy.getAttribute('data-av-album')));
+    var r = album && relById(album, Number(btn.getAttribute('data-av-pick')));
+    if (r) chooseImportRelease(sel, album, r);
+    else setLidarrSelect(sel, btn.getAttribute('data-av-pick'));
   });
 
   document.addEventListener('change', function (e) {
@@ -4473,14 +4538,15 @@
       var have = Object.keys(g.tracks).length;
       var kind = !g.files ? '' : !need ? 'av-mi-warn' : have === need && !g.noTrack ? 'av-mi-ok' : have > need ? 'av-mi-bad' : 'av-mi-warn';
       var v = data.verdicts[id];
+      var pick = v && releases.filter(function (x) { return x.id === v.preferredReleaseId; })[0];
       var rules = !v || !r ? '' : known && !managed(known) ? ' <span class="av-mi-pick" title="Auto Release is off: the plugin keeps the release you choose.">📌 fixed release</span>'
         : r.id === v.preferredReleaseId ? ' <span class="av-mi-pick">★ rules pick</span>'
-        : ' <span class="av-mi-notpick" title="' + esc('Rules pick: ' + (function () {
-          var pick = releases.filter(function (x) { return x.id === v.preferredReleaseId; })[0];
-          return pick ? releaseOption(known || g.album, pick) : '?';
-        })() + '.\nChoosing this release in "Select Album Release" turns Auto Release off, and the plugin keeps it. ' +
-          'Otherwise the album switches to the rules pick after the import if it has the same songs.') +
-          '">⚠ not the rules pick</span>';
+        : ' <span class="av-mi-notpick" title="' + esc('Rules pick: ' + (pick ? releaseOption(known || g.album, pick) : '?') +
+          '.\nChoosing this release in "Select Album Release" turns Auto Release off, and the plugin keeps it. ' +
+          'Otherwise the album switches to the rules pick after the import if the files fit it (same number of tracks, every file\'s song).' +
+          (pick ? '\n"Use rules pick" puts the files on the rules pick; Auto Release stays on.' : '')) +
+          '">⚠ not the rules pick</span>' +
+          (pick ? '<button type="button" data-av-album="' + id + '" data-av-release="' + pick.id + '">Use rules pick</button>' : '');
       return '<div class="av-mi-row ' + kind + '"><b>' + esc(g.album.title) + '</b> — ' +
         (r ? 'Release: ' + esc(releaseOption(g.album, r)) + rules : 'no release selected') +
         '<span class="av-mi-count">' + (need ? have + ' / ' + need + ' tracks' : have + ' tracks') + ' selected' +
@@ -4496,6 +4562,35 @@
       panel.innerHTML = html;
     }
   }
+
+  // Manual Import: put an album's files on a release the way Lidarr's "Select Album Release" does
+  // (p: props of a Lidarr component given its interactive import actions), except that the rules
+  // pick of a managed album keeps Auto Release on. Lidarr's own choice turns it off on import.
+  function miUseRelease(p, albumId, releaseId, ids) {
+    var album = byId(albumId);
+    var v = data.verdicts[albumId];
+    var keep = !!(album && v && managed(album) && v.preferredReleaseId === releaseId);
+    ids.forEach(function (id) {
+      p.updateInteractiveImportItem({ id: id, albumReleaseId: releaseId, disableReleaseSwitching: !keep, tracks: [], rejections: [] });
+    });
+    p.saveInteractiveImportItem({ ids: ids });
+    schedule();
+  }
+
+  function hasImportActions(x) {
+    return typeof x.updateInteractiveImportItem === 'function' && typeof x.saveInteractiveImportItem === 'function';
+  }
+
+  // "Use rules pick" in the summary: every file of the album.
+  document.addEventListener('click', function (e) {
+    var btn = e.target && e.target.closest && e.target.closest('.av-mi button[data-av-release]');
+    if (!btn) return;
+    var p = reactProps(btn.closest('.av-mi').parentNode, function (x) { return hasImportActions(x) && Array.isArray(x.items); });
+    if (!p) return;
+    var albumId = Number(btn.getAttribute('data-av-album'));
+    var ids = p.items.filter(function (i) { return i.album && i.album.id === albumId; }).map(function (i) { return i.id; });
+    if (ids.length) miUseRelease(p, albumId, Number(btn.getAttribute('data-av-release')), ids);
+  });
 
   // ---------------------------------------------------------------- Unmapped Files: rescan
 
@@ -4626,7 +4721,7 @@
 
   // Our own nodes: DOM changes inside them don't need a sync.
   var OWN_NODES = '#av-root, .av-menu, .av-modal-bg, #av-toasts, .av-artist-rel, .av-artist-auto, .av-wanted-auto, ' +
-    '.av-relnote, .av-hdr, .av-hfilters, .av-rr-info, .av-mi, .av-dl-ext, .av-ibadge, .av-auto-note, #av-hist, #av-hist-btn';
+    '.av-relnote, .av-edit-proxy, .av-hdr, .av-hfilters, .av-rr-info, .av-mi, .av-dl-ext, .av-ibadge, .av-auto-note, #av-hist, #av-hist-btn';
 
   function start() {
     new MutationObserver(function (records) {
