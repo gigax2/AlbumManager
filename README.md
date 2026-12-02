@@ -36,13 +36,17 @@ The view follows Lidarr's theme and updates when Lidarr changes something (impor
 
 The header bar (right of Lidarr's search box) holds **Hide** icons on the artist page, in the Albums
 view and on Wanted (Missing and Cutoff Unmet). Each one hides the albums it matches:
-- **Monitored**
+- **Unmonitored**
 - **On the rules pick** (★): the selected release is the one the release rules pick
 - **Auto Release on**: the release rules manage the album's release
 - **All tracks downloaded** (not on Wanted → Missing, which only lists albums with missing tracks)
 
-The two rules icons only appear while a release rule is set up. The icons are saved in the browser,
-separately for the artist page, the Albums view and Wanted. Hidden albums are never selected.
+On the Library's artist list only **Unmonitored** is offered: it hides unmonitored artists by switching
+Lidarr's own filter from All to Monitored Only (and back when turned off; another filter you pick in
+Lidarr's Filter menu is left as it is).
+
+The two rules icons only appear while a release rule is set up. The icons are one setting for all
+these pages, saved in the browser. Hidden albums are never selected.
 
 ## Additions to Lidarr's own pages
 

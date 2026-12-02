@@ -27,10 +27,11 @@
   var SIZES = { small: 150, medium: 190, large: 250 };
 
   // Hide filters (icons in the header bar, right of the search box): each hides the albums it
-  // matches (see albumHidden). Shown on the artist page, our Albums view and Wanted.
-  var HIDE_PAGES = ['artist', 'albums', 'wanted'];
+  // matches (see albumHidden). Shown on the artist page, our Albums view and Wanted; on the Library's
+  // artist list only Unmonitored (see applyLibraryHide). One setting for all these pages.
   var HIDE_FILTERS = [
-    { key: 'monitored', label: 'Monitored', tip: 'Hide albums that are monitored.' },
+    { key: 'unmonitored', label: 'Unmonitored', library: true, tip: 'Hide albums that aren\'t monitored.',
+      libraryTip: 'Hide artists that aren\'t monitored (Lidarr\'s "Monitored Only" filter).' },
     { key: 'matching', label: 'On the rules pick', rules: true,
       tip: 'Hide albums whose selected release is the one your release rules pick (★).' },
     { key: 'auto', label: 'Auto Release on', rules: true,
@@ -62,8 +63,10 @@
       artistSearchPerAlbum: false, artistInteractivePicker: false,
       // Activity → History: one row per album and event instead of per track.
       historyAlbums: false,
-      // Hide filters (icons in the header bar), per page kind: artist, albums (our view), wanted.
-      hide: {}
+      // Hide filters (icons in the header bar): filter key -> true, the same on every page.
+      hide: {},
+      // The Library shows Lidarr's "Monitored Only" filter because of the Unmonitored hide filter.
+      hideLibrarySet: false
     };
     try {
       var s = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}');
@@ -72,12 +75,14 @@
     d.artistSearchPerAlbum = d.artistSearchPerAlbum === true;
     d.artistInteractivePicker = d.artistInteractivePicker === true;
     d.historyAlbums = d.historyAlbums === true;
+    // Earlier versions kept one set per page ({ artist: {...}, albums: {...}, wanted: {...} }): merged.
+    var old = d.hide || {};
+    var sets = ['artist', 'albums', 'wanted'].some(function (pg) { return old[pg] && typeof old[pg] === 'object'; })
+      ? ['artist', 'albums', 'wanted'].map(function (pg) { return old[pg] || {}; }) : [old];
     var hide = {};
-    HIDE_PAGES.forEach(function (pg) {
-      hide[pg] = {};
-      HIDE_FILTERS.forEach(function (f) { if (d.hide && d.hide[pg] && d.hide[pg][f.key] === true) hide[pg][f.key] = true; });
-    });
+    HIDE_FILTERS.forEach(function (f) { if (sets.some(function (o) { return o[f.key] === true; })) hide[f.key] = true; });
     d.hide = hide;
+    d.hideLibrarySet = d.hideLibrarySet === true;
     if (!SIZES[d.size]) d.size = 'medium';
     if (d.layout !== 'table') d.layout = 'posters';
     if (d.view !== 'albums') d.view = 'artists';
@@ -1976,7 +1981,7 @@
     if (action === 'refresh') return borrowIcon('refresh');
     if (!ACTION_ICONS) ACTION_ICONS = {
     monitor: HIDE_ICONS.monitored,
-    unmonitor: '<svg viewBox="0 0 384 512"><path d="M48 40h288v420L192 366 48 460z" fill="none" stroke="currentColor" stroke-width="56" stroke-linejoin="round"/></svg>',
+    unmonitor: HIDE_ICONS.unmonitored,
     search: '<svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.8" fill="none" stroke="currentColor" stroke-width="3"/>' +
       '<path d="M15.2 15.2l6 6" stroke="currentColor" stroke-width="3.4" stroke-linecap="round"/></svg>',
     autoOn: HIDE_ICONS.auto,
@@ -2635,23 +2640,69 @@
 
   // ---- hide filters (header icons; hide album rows on Lidarr's pages, cards/rows in our Albums view)
 
-  // Which page's filters apply here, or '' on pages without an album list.
+  // Which kind of page this is for the filters, or '' on pages without an album or artist list.
   function hidePage() {
     if (isArtistPage()) return 'artist';
-    if (isLibrary() && prefs.view === 'albums') return 'albums';
+    if (isLibrary()) return prefs.view === 'albums' ? 'albums' : 'library';
     if (/^\/wanted\/(missing|cutoffunmet)\/?$/.test(relPath())) return 'wanted';
     return '';
   }
 
-  // The filters offered on this page: the rules ones only with release rules, "all tracks" not on Missing.
+  // The filters offered on this page: the rules ones only with release rules, "all tracks" not on
+  // Missing, only Unmonitored on the Library's artist list.
   function hideFiltersHere() {
     var path = relPath();
-    return HIDE_FILTERS.filter(function (f) { return (!f.rules || data.rulesActive) && !(f.notOn && f.notOn.test(path)); });
+    var library = hidePage() === 'library';
+    return HIDE_FILTERS.filter(function (f) {
+      return (library ? f.library : true) && (!f.rules || data.rulesActive) && !(f.notOn && f.notOn.test(path));
+    });
   }
 
-  function activeHideFilters(page) {
-    var on = prefs.hide[page || hidePage()] || {};
-    return hideFiltersHere().filter(function (f) { return on[f.key]; });
+  function activeHideFilters() {
+    return hideFiltersHere().filter(function (f) { return prefs.hide[f.key]; });
+  }
+
+  // Lidarr's Redux store (from the React tree), for its own list filters. Read-only except for
+  // applyLibraryHide's filter change, a plain Lidarr action.
+  var lidarrStore = null;
+  function getLidarrStore() {
+    if (lidarrStore) return lidarrStore;
+    var root = document.getElementById('root');
+    var key = root && Object.keys(root).filter(function (k) { return k.indexOf('__reactContainer$') === 0; })[0];
+    for (var f = key && root[key], i = 0; f && i < 40; f = f.child, i++) {
+      var pr = f.memoizedProps;
+      if (pr && pr.store && typeof pr.store.dispatch === 'function') return (lidarrStore = pr.store);
+    }
+    return null;
+  }
+
+  // Library (artist list): Lidarr positions posters and rows itself, so hiding some would leave gaps.
+  // "Hide Unmonitored" switches Lidarr's own filter instead: All -> Monitored Only when it is turned
+  // on or the Library is opened with it on, and back to All when it is turned off (only if it was us).
+  // Another filter chosen in Lidarr's menu is left alone.
+  var libraryHideState = '';
+  function applyLibraryHide() {
+    if (hidePage() !== 'library') { libraryHideState = ''; return; }
+    var want = !!prefs.hide.unmonitored;
+    var state = relPath() + '|' + want;
+    if (state === libraryHideState) return;
+    var store = getLidarrStore();
+    var index = store && store.getState().artistIndex;
+    if (!index) return;
+    libraryHideState = state;
+    var key = index.selectedFilterKey;
+    var set = function (k) { store.dispatch({ type: 'artistIndex/setArtistFilter', payload: { selectedFilterKey: k } }); };
+    if (want && key === 'all') {
+      set('monitored');
+      prefs.hideLibrarySet = true;
+      savePrefs();
+    } else if (!want && key === 'monitored' && prefs.hideLibrarySet) {
+      set('all');
+    }
+    if (!want && prefs.hideLibrarySet) {
+      prefs.hideLibrarySet = false;
+      savePrefs();
+    }
   }
 
   // Selected release is the rules pick (and the server's check of downloaded files agrees).
@@ -2664,7 +2715,7 @@
   function albumHidden(a, filters) {
     return filters.some(function (f) {
       switch (f.key) {
-        case 'monitored': return !!a.monitored;
+        case 'unmonitored': return !a.monitored;
         case 'matching': return onRulesPick(a);
         case 'auto': return managed(a);
         case 'complete': return isComplete(stats(a));
@@ -2720,6 +2771,7 @@
 
   var HIDE_ICONS = {
     monitored: '<svg viewBox="0 0 384 512"><path fill="currentColor" d="M0 48C0 21.5 21.5 0 48 0h288c26.5 0 48 21.5 48 48v464L192 400 0 512z"/></svg>',
+    unmonitored: '<svg viewBox="0 0 384 512"><path d="M48 40h288v420L192 366 48 460z" fill="none" stroke="currentColor" stroke-width="56" stroke-linejoin="round"/></svg>',
     matching: '<svg viewBox="0 0 576 512"><path fill="currentColor" d="M316.9 18c-5.3-11-16.5-18-28.8-18s-23.4 7-28.8 18L194.9 150.3 51.3 171.5c-12 1.8-22 10.2-25.7 21.7s-.7 24.2 7.9 32.7L137.8 329 113.2 474.7c-2 12 3 24.2 12.9 31.3s23 8 33.8 2.3l128.3-68.5 128.3 68.5c10.8 5.7 23.9 4.9 33.8-2.3s14.9-19.3 12.9-31.3L438.5 329 542.7 225.9c8.6-8.5 11.7-21.2 7.9-32.7s-13.7-19.9-25.7-21.7L381.2 150.3 316.9 18z"/></svg>',
     auto: '<svg viewBox="0 0 24 24"><rect x="1.5" y="1.5" width="21" height="21" rx="4" fill="none" stroke="currentColor" stroke-width="2.6"/>' +
       '<path fill="currentColor" d="M10.3 5.5h3.4l4.6 13h-3l-1-3h-4.6l-1 3h-3zm.2 7.6h3l-1.5-4.6z"/></svg>',
@@ -2749,16 +2801,19 @@
         if (!b || !pg) return;
         e.preventDefault();
         var k = b.getAttribute('data-av-hidef');
-        if (prefs.hide[pg][k]) delete prefs.hide[pg][k]; else prefs.hide[pg][k] = true;
+        if (prefs.hide[k]) delete prefs.hide[k]; else prefs.hide[k] = true;
         savePrefs();
         if (pg === 'albums') renderContent();
         sync();
       });
     }
     if (box.previousSibling !== wrap) wrap.parentNode.insertBefore(box, wrap.nextSibling);
-    var on = prefs.hide[page];
+    applyLibraryHide();
+    var on = prefs.hide;
     var shown = hideFiltersHere();
-    var active = activeHideFilters(page).length;
+    var library = page === 'library';
+    // Library: Lidarr's filter does the hiding, so no count.
+    var active = library ? 0 : activeHideFilters().length;
     var hidden = active ? hiddenHere(page) : 0;
     var key = JSON.stringify([page, shown.map(function (f) { return f.key + (on[f.key] ? 1 : 0); }), active ? hidden : -1]);
     if (box.getAttribute('data-av-key') === key) return;
@@ -2766,7 +2821,8 @@
     box.innerHTML = '<span class="av-hf-label">Hide</span>' + shown.map(function (f) {
       var isOn = !!on[f.key];
       return '<button type="button" class="av-hf' + (isOn ? ' av-hf-on' : '') + '" data-av-hidef="' + f.key + '" aria-pressed="' + isOn + '"' +
-        ' title="' + esc(f.tip + (isOn ? '\nOn: click to show them again.' : '\nClick to hide them.')) + '">' + HIDE_ICONS[f.key] + '</button>';
+        ' title="' + esc((library ? f.libraryTip : f.tip) + (isOn ? '\nOn: click to show them again.' : '\nClick to hide them.') +
+        '\nApplies on every page with these icons.') + '">' + HIDE_ICONS[f.key] + '</button>';
     }).join('') + (active ? '<span class="av-hf-count" title="' + esc(HIDE_COUNT_TIP[page]) + '">' + esc(hidden + ' hidden') + '</span>' : '');
   }
 
