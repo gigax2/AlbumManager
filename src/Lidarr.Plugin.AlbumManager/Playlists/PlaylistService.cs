@@ -1,0 +1,712 @@
+using NLog;
+using NzbDrone.Common.Instrumentation.Extensions;
+using NzbDrone.Core.ImportLists;
+using NzbDrone.Core.MediaFiles;
+using NzbDrone.Core.MediaFiles.Events;
+using NzbDrone.Core.Messaging.Commands;
+using NzbDrone.Core.Messaging.Events;
+using NzbDrone.Core.Music;
+using NzbDrone.Core.Music.Events;
+using NzbDrone.Core.Notifications;
+using NzbDrone.Core.Notifications.Emby;
+
+namespace Lidarr.Plugin.AlbumManager.Playlists
+{
+    public interface IPlaylistService
+    {
+        // A sync of one import list (SpotifyPlaylistTracks.Fetch): store the playlists, look up their
+        // songs in the library, update Jellyfin. mapIds: Spotify album ids, artist ids -> MusicBrainz ids.
+        void Synced(int listId, List<FetchedPlaylist> fetched,
+                    Func<IEnumerable<string>, IEnumerable<string>, Dictionary<string, string>> mapIds,
+                    SpotifyPlaylistTracksSettings settings);
+
+        PlaylistsOverview Overview();
+        PlaylistDetail Detail(string spotifyId);
+
+        // Queues Lidarr's Import List Sync for every enabled playlist list (or one); returns the command ids.
+        List<int> SyncLists(int? listId);
+
+        // Looks at the library and updates Jellyfin now (Playlists page → Update Jellyfin).
+        void Refresh();
+    }
+
+    public class PlaylistService : IPlaylistService,
+                                   IHandle<TrackFileAddedEvent>,
+                                   IHandle<TrackFileDeletedEvent>,
+                                   IHandle<TrackFileRenamedEvent>,
+                                   IHandle<ArtistRenamedEvent>,
+                                   IHandle<ArtistMovedEvent>,
+                                   IHandle<ArtistAddedEvent>,
+                                   IHandle<ArtistsDeletedEvent>,
+                                   IHandle<AlbumAddedEvent>,
+                                   IHandle<AlbumDeletedEvent>,
+                                   IHandle<AlbumEditedEvent>,
+                                   IHandle<AlbumInfoRefreshedEvent>
+    {
+        // A failed Spotify -> MusicBrainz lookup is tried again after this.
+        private static readonly TimeSpan RetryUnmapped = TimeSpan.FromDays(7);
+
+        // Library changes come in bursts (an import, a scan): one look after they settle.
+        private static readonly TimeSpan Settle = TimeSpan.FromSeconds(15);
+
+        // Files Jellyfin hasn't listed yet: asked again after this, a few times.
+        private static readonly TimeSpan JellyfinRetry = TimeSpan.FromMinutes(2);
+        private const int JellyfinRetries = 5;
+
+        private readonly IPlaylistStore _store;
+        // The repository, not the factory: the factory builds every import list, ours included, which
+        // needs this service.
+        private readonly IImportListRepository _importLists;
+
+        // Lidarr's connections (the Emby / Jellyfin one gives Jellyfin's address and key); the
+        // repository for the same reason as above.
+        private readonly INotificationRepository _notifications;
+        private readonly IArtistService _artistService;
+        private readonly IAlbumService _albumService;
+        private readonly IReleaseService _releaseService;
+        private readonly ITrackService _trackService;
+        private readonly IMediaFileService _mediaFileService;
+        private readonly IManageCommandQueue _commandQueue;
+        private readonly Logger _logger;
+
+        // One library pass or Jellyfin update at a time.
+        private readonly SemaphoreSlim _work = new SemaphoreSlim(1, 1);
+        private readonly Timer _timer;
+        // Per list: how often Jellyfin was asked about files it didn't list, and which files they were
+        // (other files start the count again).
+        private readonly Dictionary<int, (int Count, string Files)> _jellyfinRetries = new Dictionary<int, (int, string)>();
+
+        public PlaylistService(IPlaylistStore store,
+                               IImportListRepository importLists,
+                               INotificationRepository notifications,
+                               IArtistService artistService,
+                               IAlbumService albumService,
+                               IReleaseService releaseService,
+                               ITrackService trackService,
+                               IMediaFileService mediaFileService,
+                               IManageCommandQueue commandQueue,
+                               Logger logger)
+        {
+            _store = store;
+            _importLists = importLists;
+            _notifications = notifications;
+            _artistService = artistService;
+            _albumService = albumService;
+            _releaseService = releaseService;
+            _trackService = trackService;
+            _mediaFileService = mediaFileService;
+            _commandQueue = commandQueue;
+            _logger = logger;
+            _timer = new Timer(_ => RunLater(), null, Timeout.Infinite, Timeout.Infinite);
+        }
+
+        // ------------------------------------------------------------ sync
+
+        public void Synced(int listId, List<FetchedPlaylist> fetched,
+                           Func<IEnumerable<string>, IEnumerable<string>, Dictionary<string, string>> mapIds,
+                           SpotifyPlaylistTracksSettings settings)
+        {
+            var read = fetched.Where(p => p.Error == null).ToList();
+            var tracks = read.SelectMany(p => p.Tracks).Where(t => !t.Local).ToList();
+
+            // Only ids not looked up yet (or not found a while ago) go to Lidarr's metadata server.
+            var known = _store.Read(d => d.SpotifyMap.Where(kv => kv.Value.Mbid != "0" || DateTime.UtcNow - kv.Value.At < RetryUnmapped)
+                .Select(kv => kv.Key).ToHashSet());
+            var albumIds = tracks.Select(t => t.AlbumSpotifyId).Where(id => !string.IsNullOrEmpty(id) && !known.Contains(id)).Distinct().ToList();
+            var artistIds = tracks.Select(t => t.AlbumArtistSpotifyId).Where(id => !string.IsNullOrEmpty(id) && !known.Contains(id)).Distinct().ToList();
+            Dictionary<string, string> mapped = null;
+            if (albumIds.Count + artistIds.Count > 0)
+            {
+                _logger.Debug("Playlists: looking up {0} albums and {1} artists", albumIds.Count, artistIds.Count);
+                mapped = mapIds(albumIds, artistIds);
+            }
+
+            _work.Wait();
+            try
+            {
+                _store.Update(data =>
+                {
+                    var now = DateTime.UtcNow;
+                    if (mapped != null)
+                    {
+                        // Ids the server didn't answer for count as not found, so they aren't asked every sync.
+                        foreach (var id in albumIds.Concat(artistIds))
+                        {
+                            data.SpotifyMap[id] = new SpotifyMapping { Mbid = mapped.TryGetValue(id, out var mbid) ? mbid : "0", At = now };
+                        }
+                    }
+
+                    foreach (var f in fetched)
+                    {
+                        var stored = data.Playlists.FirstOrDefault(p => p.SpotifyId == f.SpotifyId);
+                        if (stored == null)
+                        {
+                            stored = new StoredPlaylist { SpotifyId = f.SpotifyId, Name = f.SpotifyId };
+                            data.Playlists.Add(stored);
+                        }
+
+                        stored.ListId = listId;
+                        if (f.Error != null)
+                        {
+                            stored.SyncError = f.Error;
+                            continue;
+                        }
+
+                        stored.Name = f.Name ?? stored.Name;
+                        stored.Description = f.Description;
+                        stored.Owner = f.Owner;
+                        stored.ImageUrl = f.ImageUrl;
+                        stored.SnapshotId = f.SnapshotId;
+                        stored.SyncedAt = now;
+                        stored.SyncError = null;
+                        foreach (var t in f.Tracks)
+                        {
+                            t.AlbumMbid = Mbid(data, t.AlbumSpotifyId);
+                            t.ArtistMbid = Mbid(data, t.AlbumArtistSpotifyId);
+                        }
+
+                        // What the last pass found stays until the next one (just below).
+                        var before = stored.Tracks.Where(t => t.SpotifyId != null).GroupBy(t => t.SpotifyId).ToDictionary(g => g.Key, g => g.First());
+                        foreach (var t in f.Tracks.Where(t => t.SpotifyId != null && before.ContainsKey(t.SpotifyId)))
+                        {
+                            Carry(before[t.SpotifyId], t);
+                        }
+
+                        stored.Tracks = f.Tracks;
+                    }
+
+                    // Playlists taken out of this list's settings.
+                    var wanted = fetched.Select(f => f.SpotifyId).ToHashSet();
+                    foreach (var gone in data.Playlists.Where(p => p.ListId == listId && !wanted.Contains(p.SpotifyId)).ToList())
+                    {
+                        data.Playlists.Remove(gone);
+                        if (!string.IsNullOrEmpty(gone.Jellyfin.PlaylistId))
+                        {
+                            data.JellyfinDeletes.Add(gone.Jellyfin.PlaylistId);
+                        }
+
+                        _logger.Info("Playlists: \"{0}\" is no longer synced", gone.Name);
+                    }
+
+                    NewResolver().Resolve(data.Playlists.SelectMany(p => p.Tracks));
+                    return (true, true);
+                });
+
+                foreach (var p in fetched)
+                {
+                    _logger.ProgressInfo(p.Error == null
+                        ? $"Playlists: synced \"{p.Name}\" ({p.Tracks.Count} tracks)"
+                        : $"Playlists: \"{p.SpotifyId}\" could not be read: {p.Error}");
+                }
+
+                UpdateJellyfin(listId, settings);
+            }
+            finally
+            {
+                _work.Release();
+            }
+        }
+
+        private static string Mbid(PlaylistData data, string spotifyId) =>
+            spotifyId != null && data.SpotifyMap.TryGetValue(spotifyId, out var m) && m.Mbid != "0" ? m.Mbid : null;
+
+        private static void Carry(PlaylistEntry from, PlaylistEntry to)
+        {
+            to.Status = from.Status;
+            to.ArtistId = from.ArtistId;
+            to.AlbumId = from.AlbumId;
+            to.TrackId = from.TrackId;
+            to.TrackFileId = from.TrackFileId;
+            to.Path = from.Path;
+            to.OtherAlbum = from.OtherAlbum;
+        }
+
+        private PlaylistResolver NewResolver() =>
+            new PlaylistResolver(_artistService, _albumService, _releaseService, _trackService, _mediaFileService);
+
+        public List<int> SyncLists(int? listId)
+        {
+            // Lidarr skips a list without Enable Automatic Add even when asked for it alone.
+            return Lists().Where(l => l.EnableAutomaticAdd && (listId == null || l.Id == listId))
+                .Select(l => _commandQueue.Push(new ImportListSyncCommand(l.Id)).Id)
+                .ToList();
+        }
+
+        // The "Spotify Playlists (AlbumManager)" import lists.
+        private List<ImportListDefinition> Lists()
+        {
+            return _importLists.All().Where(d => d.Implementation == nameof(SpotifyPlaylistTracks)).ToList();
+        }
+
+        // ------------------------------------------------------------ library changes
+
+        public void Handle(TrackFileAddedEvent message) => Later();
+        public void Handle(TrackFileDeletedEvent message) => Later();
+        public void Handle(TrackFileRenamedEvent message) => Later();
+        public void Handle(ArtistRenamedEvent message) => Later();
+        public void Handle(ArtistMovedEvent message) => Later();
+        public void Handle(ArtistAddedEvent message) => Later();
+        public void Handle(ArtistsDeletedEvent message) => Later();
+        public void Handle(AlbumAddedEvent message) => Later();
+        public void Handle(AlbumDeletedEvent message) => Later();
+        public void Handle(AlbumEditedEvent message) => Later();
+        public void Handle(AlbumInfoRefreshedEvent message) => Later();
+
+        // Runs on Lidarr's event threads (imports, renames): only moves the timer, never waits for the
+        // store's lock (a sync may hold it for a while). Refresh finds out whether there is anything to do.
+        private void Later(TimeSpan? delay = null)
+        {
+            _timer.Change(delay ?? Settle, Timeout.InfiniteTimeSpan);
+        }
+
+        private void RunLater()
+        {
+            try
+            {
+                Refresh();
+            }
+            catch (Exception ex)
+            {
+                _logger.Error(ex, "Playlists: updating after library changes failed");
+            }
+        }
+
+        public void Refresh()
+        {
+            _work.Wait();
+            try
+            {
+                if (_store.Read(d => d.Playlists.Count == 0 && d.JellyfinDeletes.Count == 0))
+                {
+                    return;
+                }
+
+                _store.Update(data => (true, NewResolver().Resolve(data.Playlists.SelectMany(p => p.Tracks))));
+                var lists = Lists();
+                foreach (var list in lists)
+                {
+                    UpdateJellyfin(list.Id, list.Settings as SpotifyPlaylistTracksSettings);
+                }
+
+                if (lists.Count == 0)
+                {
+                    // Only the deletes of playlists whose list is gone.
+                    UpdateJellyfin(0, null);
+                }
+            }
+            finally
+            {
+                _work.Release();
+            }
+        }
+
+        // ------------------------------------------------------------ Jellyfin
+
+        // Each playlist of the list as a Jellyfin playlist of the files on disk, in Spotify's order.
+        // Called with _work held; the store lock is only taken to read and to write the results.
+        private void UpdateJellyfin(int listId, SpotifyPlaylistTracksSettings settings)
+        {
+            var connection = Jellyfin();
+            if (connection == null)
+            {
+                return;
+            }
+
+            var client = new JellyfinClient(connection.Url, connection.ApiKey);
+            DeletePending(client);
+            if (settings == null)
+            {
+                return;
+            }
+
+            var jobs = _store.Read(d => d.Playlists.Where(p => p.ListId == listId).Select(p => new JellyfinJob
+            {
+                SpotifyId = p.SpotifyId,
+                Name = p.Name,
+                PlaylistId = p.Jellyfin.PlaylistId,
+                Paths = p.Tracks.Where(t => t.Path != null).Select(t => t.Path).ToList()
+            }).ToList());
+
+            var mappings = (settings.JellyfinPathMappings ?? Enumerable.Empty<KeyValuePair<string, string>>())
+                .Where(kv => !string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+                .OrderByDescending(kv => kv.Key.Length)
+                .ToList();
+            string userId = null;
+            Dictionary<string, string> byPath = null;
+            var unseen = new HashSet<string>();
+
+            foreach (var job in jobs)
+            {
+                try
+                {
+                    userId ??= client.UserIdAsync(settings.JellyfinUser).GetAwaiter().GetResult();
+                    byPath ??= client.AudioByPathAsync(userId).GetAwaiter().GetResult();
+
+                    var ids = new List<string>();
+                    foreach (var path in job.Paths)
+                    {
+                        var jellyfinPath = JellyfinClient.NormalizePath(MapPath(path, mappings));
+                        if (byPath.TryGetValue(jellyfinPath, out var itemId))
+                        {
+                            ids.Add(itemId);
+                        }
+                        else
+                        {
+                            job.NotFound++;
+                            unseen.Add(jellyfinPath);
+                        }
+                    }
+
+                    var items = string.IsNullOrEmpty(job.PlaylistId) ? null : client.PlaylistItemsAsync(job.PlaylistId, userId).GetAwaiter().GetResult();
+                    if (items == null)
+                    {
+                        if (ids.Count == 0)
+                        {
+                            // Nothing on disk yet: the playlist is made once there is.
+                            job.PlaylistId = null;
+                            job.Done = true;
+                            continue;
+                        }
+
+                        job.PlaylistId = client.CreatePlaylistAsync(job.Name, userId, ids).GetAwaiter().GetResult();
+                        _logger.Info("Playlists: created Jellyfin playlist \"{0}\" ({1} tracks)", job.Name, ids.Count);
+                    }
+                    else
+                    {
+                        if (!items.Select(i => i.ItemId).SequenceEqual(ids))
+                        {
+                            client.ReplaceItemsAsync(job.PlaylistId, userId, items.Select(i => i.EntryId).ToList(), ids).GetAwaiter().GetResult();
+                            _logger.Info("Playlists: updated Jellyfin playlist \"{0}\" ({1} tracks)", job.Name, ids.Count);
+                        }
+
+                        var storedName = _store.Read(d => d.Playlists.FirstOrDefault(p => p.SpotifyId == job.SpotifyId)?.Jellyfin.Name);
+                        if (storedName != null && storedName != job.Name)
+                        {
+                            client.RenameAsync(job.PlaylistId, userId, job.Name).GetAwaiter().GetResult();
+                        }
+                    }
+
+                    job.ItemIds = ids;
+                    job.Done = true;
+                }
+                catch (Exception ex)
+                {
+                    _logger.Warn(ex, "Playlists: Jellyfin playlist \"{0}\" could not be updated", job.Name);
+                    job.Error = ex.Message;
+                }
+            }
+
+            _store.Update(data =>
+            {
+                foreach (var job in jobs)
+                {
+                    var p = data.Playlists.FirstOrDefault(x => x.SpotifyId == job.SpotifyId);
+                    if (p == null)
+                    {
+                        continue;
+                    }
+
+                    p.Jellyfin.Error = job.Error;
+                    p.Jellyfin.NotFound = job.NotFound;
+                    if (job.Done)
+                    {
+                        p.Jellyfin.PlaylistId = job.PlaylistId;
+                        p.Jellyfin.Name = job.PlaylistId != null ? job.Name : null;
+                        p.Jellyfin.ItemIds = job.ItemIds ?? new List<string>();
+                        p.Jellyfin.SyncedAt = DateTime.UtcNow;
+                    }
+                }
+
+                return (true, true);
+            });
+
+            // Files Jellyfin doesn't list yet: tell it about them, and look again in a bit (a few times
+            // for the same files; a wrong path mapping would never resolve).
+            lock (_jellyfinRetries)
+            {
+                if (unseen.Count == 0)
+                {
+                    _jellyfinRetries.Remove(listId);
+                    return;
+                }
+
+                var files = string.Join("\n", unseen.OrderBy(p => p, StringComparer.Ordinal));
+                var retry = _jellyfinRetries.TryGetValue(listId, out var r) && r.Files == files ? r : (Count: 0, Files: files);
+                if (retry.Count >= JellyfinRetries)
+                {
+                    return;
+                }
+
+                _jellyfinRetries[listId] = (retry.Count + 1, files);
+            }
+
+            try
+            {
+                client.MediaUpdatedAsync(unseen.Take(500)).GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                _logger.Debug(ex, "Playlists: Jellyfin didn't take the new files");
+            }
+
+            _logger.Debug("Playlists: Jellyfin doesn't list {0} files yet, e.g. {1}; checking again in {2}", unseen.Count, unseen.First(), JellyfinRetry);
+            Later(JellyfinRetry);
+        }
+
+        // Jellyfin playlists of playlists no longer synced.
+        private void DeletePending(JellyfinClient client)
+        {
+            var deleted = new List<string>();
+            foreach (var id in _store.Read(d => d.JellyfinDeletes.ToList()))
+            {
+                try
+                {
+                    // Already gone counts as done.
+                    client.DeleteItemAsync(id).GetAwaiter().GetResult();
+                    deleted.Add(id);
+                    _logger.Info("Playlists: deleted Jellyfin playlist {0} (no longer synced)", id);
+                }
+                catch (Exception ex)
+                {
+                    _logger.Warn(ex, "Playlists: could not delete Jellyfin playlist {0}; trying again later", id);
+                }
+            }
+
+            if (deleted.Count > 0)
+            {
+                _store.Update(d => (true, d.JellyfinDeletes.RemoveAll(deleted.Contains) > 0));
+            }
+        }
+
+        // The first Emby / Jellyfin connection (Settings → Connect) with an API key.
+        private JellyfinConnection Jellyfin()
+        {
+            return _notifications.All()
+                .Where(d => d.Implementation == nameof(MediaBrowser) && d.Settings is MediaBrowserSettings)
+                .OrderBy(d => d.Id)
+                .Select(d => (Definition: d, Settings: (MediaBrowserSettings)d.Settings))
+                .Where(x => !string.IsNullOrWhiteSpace(x.Settings.Host) && !string.IsNullOrWhiteSpace(x.Settings.ApiKey))
+                .Select(x => new JellyfinConnection
+                {
+                    Name = x.Definition.Name,
+                    Url = (x.Settings.UseSsl ? "https://" : "http://") + x.Settings.Address,
+                    ApiKey = x.Settings.ApiKey
+                })
+                .FirstOrDefault();
+        }
+
+        private sealed class JellyfinConnection
+        {
+            public string Name;
+            public string Url;
+            public string ApiKey;
+        }
+
+        // Lidarr's path as Jellyfin sees it (the longest matching mapping).
+        private static string MapPath(string path, List<KeyValuePair<string, string>> mappings)
+        {
+            foreach (var kv in mappings)
+            {
+                var from = kv.Key.TrimEnd('/', '\\');
+                if (path.StartsWith(from + "/", StringComparison.Ordinal) || path.StartsWith(from + "\\", StringComparison.Ordinal))
+                {
+                    return kv.Value.TrimEnd('/', '\\') + path.Substring(from.Length);
+                }
+            }
+
+            return path;
+        }
+
+        private sealed class JellyfinJob
+        {
+            public string SpotifyId;
+            public string Name;
+            public string PlaylistId;
+            public List<string> Paths;
+            public List<string> ItemIds;
+            public int NotFound;
+            public bool Done;
+            public string Error;
+        }
+
+        // ------------------------------------------------------------ Playlists page
+
+        public PlaylistsOverview Overview()
+        {
+            var lists = Lists();
+            var result = _store.Read(d => new PlaylistsOverview
+            {
+                Playlists = d.Playlists.Select(p => new PlaylistSummary
+                {
+                    SpotifyId = p.SpotifyId,
+                    ListId = p.ListId,
+                    Name = p.Name,
+                    Owner = p.Owner,
+                    Description = p.Description,
+                    ImageUrl = p.ImageUrl,
+                    SyncedAt = p.SyncedAt,
+                    SyncError = p.SyncError,
+                    Counts = Counts(p.Tracks),
+                    Jellyfin = JellyfinInfo(p)
+                }).ToList()
+            });
+            var jellyfin = Jellyfin();
+            result.Jellyfin = jellyfin?.Name;
+            result.Lists = lists.Select(l => new PlaylistListInfo
+            {
+                Id = l.Id,
+                Name = l.Name,
+                Enabled = l.EnableAutomaticAdd,
+                Jellyfin = jellyfin != null
+            }).ToList();
+            var names = result.Lists.ToDictionary(l => l.Id, l => l.Name);
+            result.Playlists.ForEach(p => p.ListName = names.TryGetValue(p.ListId, out var n) ? n : null);
+            return result;
+        }
+
+        public PlaylistDetail Detail(string spotifyId)
+        {
+            var detail = _store.Read(d =>
+            {
+                var p = d.Playlists.FirstOrDefault(x => x.SpotifyId == spotifyId);
+                return p == null ? null : new PlaylistDetail
+                {
+                    SpotifyId = p.SpotifyId,
+                    ListId = p.ListId,
+                    Name = p.Name,
+                    Owner = p.Owner,
+                    Description = p.Description,
+                    ImageUrl = p.ImageUrl,
+                    SyncedAt = p.SyncedAt,
+                    SyncError = p.SyncError,
+                    Counts = Counts(p.Tracks),
+                    Jellyfin = JellyfinInfo(p),
+                    Tracks = p.Tracks.Select((t, i) => new PlaylistTrackInfo
+                    {
+                        Position = i + 1,
+                        SpotifyId = t.SpotifyId,
+                        Title = t.Title,
+                        Artists = t.Artists,
+                        Album = t.Album,
+                        AlbumType = t.AlbumType,
+                        DurationMs = t.DurationMs,
+                        AddedAt = t.AddedAt,
+                        Status = t.Status,
+                        ArtistId = t.ArtistId,
+                        AlbumId = t.AlbumId,
+                        OtherAlbum = t.OtherAlbum,
+                        File = t.Path != null ? Path.GetFileName(t.Path) : null,
+                        Mapped = t.AlbumMbid != null || t.ArtistMbid != null
+                    }).ToList()
+                };
+            });
+            if (detail == null)
+            {
+                return null;
+            }
+
+            // Links to Lidarr's artist and album pages, and the album's title there.
+            var albums = _albumService.GetAlbums(detail.Tracks.Where(t => t.AlbumId > 0).Select(t => t.AlbumId).Distinct()).ToDictionary(a => a.Id);
+            var artists = _artistService.GetArtists(detail.Tracks.Where(t => t.ArtistId > 0).Select(t => t.ArtistId).Distinct()).ToDictionary(a => a.Id);
+            foreach (var t in detail.Tracks)
+            {
+                if (albums.TryGetValue(t.AlbumId, out var album))
+                {
+                    t.LibraryAlbum = album.Title;
+                    t.AlbumFid = album.ForeignAlbumId;
+                    t.AlbumMonitored = album.Monitored;
+                }
+
+                if (artists.TryGetValue(t.ArtistId, out var artist))
+                {
+                    t.LibraryArtist = artist.Name;
+                    t.ArtistFid = artist.Metadata?.Value?.ForeignArtistId;
+                }
+            }
+
+            return detail;
+        }
+
+        private static Dictionary<string, int> Counts(List<PlaylistEntry> tracks) =>
+            tracks.GroupBy(t => t.Status ?? EntryStatus.NotInLibrary).ToDictionary(g => g.Key, g => g.Count());
+
+        private static PlaylistJellyfinInfo JellyfinInfo(StoredPlaylist p) => new PlaylistJellyfinInfo
+        {
+            PlaylistId = p.Jellyfin.PlaylistId,
+            Tracks = p.Jellyfin.ItemIds.Count,
+            SyncedAt = p.Jellyfin.SyncedAt,
+            Error = p.Jellyfin.Error,
+            NotFound = p.Jellyfin.NotFound
+        };
+    }
+
+    // ---------------------------------------------------------------- page resources
+
+    public class PlaylistsOverview
+    {
+        // The Emby / Jellyfin connection the playlists go to (its name), or null.
+        public string Jellyfin { get; set; }
+        public List<PlaylistListInfo> Lists { get; set; }
+        public List<PlaylistSummary> Playlists { get; set; }
+    }
+
+    public class PlaylistListInfo
+    {
+        public int Id { get; set; }
+        public string Name { get; set; }
+        public bool Enabled { get; set; }
+        public bool Jellyfin { get; set; }
+    }
+
+    public class PlaylistSummary
+    {
+        public string SpotifyId { get; set; }
+        public int ListId { get; set; }
+        public string ListName { get; set; }
+        public string Name { get; set; }
+        public string Owner { get; set; }
+        public string Description { get; set; }
+        public string ImageUrl { get; set; }
+        public DateTime? SyncedAt { get; set; }
+        public string SyncError { get; set; }
+        public Dictionary<string, int> Counts { get; set; }
+        public PlaylistJellyfinInfo Jellyfin { get; set; }
+    }
+
+    public class PlaylistDetail : PlaylistSummary
+    {
+        public List<PlaylistTrackInfo> Tracks { get; set; }
+    }
+
+    public class PlaylistJellyfinInfo
+    {
+        public string PlaylistId { get; set; }
+        public int Tracks { get; set; }
+        public DateTime? SyncedAt { get; set; }
+        public string Error { get; set; }
+        public int NotFound { get; set; }
+    }
+
+    public class PlaylistTrackInfo
+    {
+        public int Position { get; set; }
+        public string SpotifyId { get; set; }
+        public string Title { get; set; }
+        public List<string> Artists { get; set; }
+        public string Album { get; set; }
+        public string AlbumType { get; set; }
+        public int DurationMs { get; set; }
+        public DateTime? AddedAt { get; set; }
+        public string Status { get; set; }
+        public bool Mapped { get; set; }
+        public int ArtistId { get; set; }
+        public int AlbumId { get; set; }
+        public bool OtherAlbum { get; set; }
+        public string File { get; set; }
+        public string LibraryArtist { get; set; }
+        public string ArtistFid { get; set; }
+        public string LibraryAlbum { get; set; }
+        public string AlbumFid { get; set; }
+        public bool AlbumMonitored { get; set; }
+    }
+}

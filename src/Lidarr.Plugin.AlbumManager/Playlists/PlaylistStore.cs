@@ -1,0 +1,108 @@
+using System.Text.Json;
+using NLog;
+using NzbDrone.Common.EnvironmentInfo;
+
+namespace Lidarr.Plugin.AlbumManager.Playlists
+{
+    public interface IPlaylistStore
+    {
+        // Runs `change` on the data under the store's lock and saves it afterwards when it returns true.
+        T Update<T>(Func<PlaylistData, (T Result, bool Changed)> change);
+
+        // A copy-free read under the lock: `read` must not keep references to the data.
+        T Read<T>(Func<PlaylistData, T> read);
+    }
+
+    // The playlists as one JSON file: <Lidarr app data>/albummanager/playlists.json. Lidarr's own backup
+    // doesn't include it. Written to a temp file first, so a crash never leaves half a file.
+    public class PlaylistStore : IPlaylistStore
+    {
+        private static readonly JsonSerializerOptions Json = new JsonSerializerOptions
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            WriteIndented = true
+        };
+
+        private readonly string _path;
+        private readonly Logger _logger;
+        private readonly object _lock = new object();
+        private PlaylistData _data;
+
+        public PlaylistStore(IAppFolderInfo appFolderInfo, Logger logger)
+        {
+            _path = Path.Combine(appFolderInfo.AppDataFolder, "albummanager", "playlists.json");
+            _logger = logger;
+        }
+
+        public T Update<T>(Func<PlaylistData, (T Result, bool Changed)> change)
+        {
+            lock (_lock)
+            {
+                var (result, changed) = change(Load());
+                if (changed)
+                {
+                    Save();
+                }
+
+                return result;
+            }
+        }
+
+        public T Read<T>(Func<PlaylistData, T> read)
+        {
+            lock (_lock)
+            {
+                return read(Load());
+            }
+        }
+
+        private PlaylistData Load()
+        {
+            if (_data != null)
+            {
+                return _data;
+            }
+
+            try
+            {
+                if (File.Exists(_path))
+                {
+                    _data = JsonSerializer.Deserialize<PlaylistData>(File.ReadAllText(_path), Json);
+                }
+            }
+            catch (Exception ex)
+            {
+                // Keep the broken file for a look, start empty: the next sync fills it again.
+                _logger.Error(ex, "Playlists: {0} could not be read; kept as .broken, starting empty", _path);
+                try
+                {
+                    File.Copy(_path, _path + ".broken", true);
+                }
+                catch (IOException)
+                {
+                }
+            }
+
+            _data ??= new PlaylistData();
+            _data.Playlists ??= new List<StoredPlaylist>();
+            _data.SpotifyMap ??= new Dictionary<string, SpotifyMapping>();
+            _data.JellyfinDeletes ??= new List<string>();
+            foreach (var p in _data.Playlists)
+            {
+                p.Tracks ??= new List<PlaylistEntry>();
+                p.Jellyfin ??= new JellyfinState();
+                p.Jellyfin.ItemIds ??= new List<string>();
+            }
+
+            return _data;
+        }
+
+        private void Save()
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(_path));
+            var temp = _path + ".tmp";
+            File.WriteAllBytes(temp, JsonSerializer.SerializeToUtf8Bytes(_data, Json));
+            File.Move(temp, _path, true);
+        }
+    }
+}

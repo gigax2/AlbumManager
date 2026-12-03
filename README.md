@@ -1,7 +1,8 @@
 # AlbumManager for Lidarr
 
-A Lidarr plugin that adds an album view to the Library, and release rules that choose which
-release (edition) of each album Lidarr uses.
+A Lidarr plugin that adds an album view to the Library, release rules that choose which
+release (edition) of each album Lidarr uses, and Spotify playlists synced song by song (with
+Jellyfin playlists).
 
 ## Install
 
@@ -121,6 +122,47 @@ files yet:
   in the same versions, is imported into the rules' pick.
 
 Otherwise they stay in the queue as *Import failed*; use Manual Import.
+
+## Playlists
+
+Lidarr's own Spotify Playlists list adds the whole album of every song. This one works song by song.
+So far it shows where each song stands and keeps Jellyfin playlists of the songs you have; adding and
+downloading the missing songs is still to come.
+
+### Setting up
+
+**Settings → Import Lists → + → Spotify Playlists (AlbumManager)**, with *Enable Automatic Add* on
+(that lets Lidarr sync it; the list itself never adds artists or albums). Turn off any of Lidarr's own
+Spotify Playlists lists for the same playlists.
+
+- **Playlist Links**: links to public playlists (Spotify: Share → Copy link to playlist). They are read
+  with your own Spotify app: create one at developer.spotify.com (any redirect URI, e.g.
+  `https://localhost/`; Web API) and enter its **Client ID** and **Client Secret**. No sign-in needed.
+- **Playlists**: your own playlists, picked after **Authenticate with Spotify**. That sign-in goes
+  through Lidarr's relay, which has been unreliable since November 2026
+  ([Lidarr #6195](https://github.com/Lidarr/Lidarr/issues/6195)).
+
+Spotify's own playlists (Discover Weekly, Top 50…) can't be read by other apps.
+
+### Library → Playlists
+
+Each playlist with its songs: **Downloaded** (a file in the library has the song, also on another
+edition or a compilation), **Missing** (the album is in Lidarr, the track has no file), **Not in
+Lidarr**, **No match** (Lidarr's metadata doesn't know the Spotify album or artist) or
+**Unavailable** (local files, songs Spotify no longer offers). The page follows imports, deletions and
+renames.
+
+### Jellyfin
+
+With an **Emby / Jellyfin** connection (Settings → Connect, with an API key), every playlist is kept as
+a Jellyfin playlist of the songs on disk, in Spotify's order: created, renamed, reordered, and deleted
+when the playlist is no longer synced. Jellyfin only, not Emby. In the list's settings:
+**Jellyfin User** owns the playlists (empty: the first administrator); **Jellyfin Path Mappings** when
+Jellyfin sees the music under another path than Lidarr. Turn on the connection's *Update Library* so new
+files reach Jellyfin right away.
+
+The playlists are kept in `albummanager/playlists.json` in Lidarr's app data folder (not part of
+Lidarr's backup).
 
 ## Options
 

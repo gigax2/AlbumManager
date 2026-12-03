@@ -355,6 +355,54 @@ namespace Lidarr.Plugin.AlbumManager
 
                     payload = ImportFit.Check(_services.GetRequiredService<NzbDrone.Core.Music.ITrackService>(), fitRequest);
                     break;
+
+                // Library → Playlists (Playlists/PlaylistService).
+                case "playlists" when !post:
+                    payload = _services.GetRequiredService<Playlists.IPlaylistService>().Overview();
+                    break;
+
+                case "playlist" when !post:
+                    var playlist = _services.GetRequiredService<Playlists.IPlaylistService>().Detail(context.Request.Query["id"].ToString());
+                    if (playlist == null)
+                    {
+                        context.Response.StatusCode = StatusCodes.Status404NotFound;
+                        return;
+                    }
+
+                    payload = playlist;
+                    break;
+
+                // Sync: Lidarr's Import List Sync for our lists (all, or { listId }).
+                case "playlists-sync" when post:
+                    PlaylistSyncRequest syncRequest;
+                    try
+                    {
+                        syncRequest = await JsonSerializer.DeserializeAsync<PlaylistSyncRequest>(context.Request.Body, Json);
+                    }
+                    catch (JsonException)
+                    {
+                        syncRequest = null;
+                    }
+
+                    payload = new { commandIds = _services.GetRequiredService<Playlists.IPlaylistService>().SyncLists(syncRequest?.ListId) };
+                    break;
+
+                // Look at the library and update Jellyfin now; runs in the background.
+                case "playlists-refresh" when post:
+                    var playlists = _services.GetRequiredService<Playlists.IPlaylistService>();
+                    _ = Task.Run(() =>
+                    {
+                        try
+                        {
+                            playlists.Refresh();
+                        }
+                        catch (Exception ex)
+                        {
+                            NLog.LogManager.GetCurrentClassLogger().Error(ex, "Playlists: refresh failed");
+                        }
+                    });
+                    payload = new { ok = true };
+                    break;
                 default:
                     context.Response.StatusCode = StatusCodes.Status404NotFound;
                     return;
@@ -433,6 +481,11 @@ namespace Lidarr.Plugin.AlbumManager
                 // Never block the search itself.
                 NLog.LogManager.GetCurrentClassLogger().Error(ex, "Release rules: could not apply them before an interactive search");
             }
+        }
+
+        private sealed class PlaylistSyncRequest
+        {
+            public int? ListId { get; set; }
         }
 
         private sealed class SetManagedRequest

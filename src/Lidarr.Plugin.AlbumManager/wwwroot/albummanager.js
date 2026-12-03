@@ -184,7 +184,7 @@
 
   // Our own nodes: never taken for Lidarr's (some carry its classes), and DOM changes inside them
   // don't need a sync.
-  var OWN_NODES = '#av-root, .av-menu, .av-modal-bg, #av-toasts, .av-artist-rel, .av-artist-auto, .av-wanted-auto, ' +
+  var OWN_NODES = '#av-root, #av-pl-root, .av-menu, .av-modal-bg, #av-toasts, .av-artist-rel, .av-artist-auto, .av-wanted-auto, ' +
     '.av-relnote, .av-edit-proxy, .av-hdr, .av-hfilters, .av-rr-info, .av-mi, .av-mi-fit, .av-is, .av-is-files, .av-is-folder, .av-dl-ext, .av-ibadge, .av-auto-note, #av-hist, #av-hist-btn';
 
   function notOurs(el) {
@@ -2598,7 +2598,8 @@
       if (activeLink) a.classList.toggle(activeLink, on);
     });
 
-    var ours = isLibrary() && isOurView();
+    // Our Albums view or Playlists page: Lidarr's Library entry isn't the active one.
+    var ours = (isLibrary() && isOurView()) || isPlaylistsPage();
     if (ours !== libItem.hasAttribute('data-av-inactive')) {
       if (ours) libItem.setAttribute('data-av-inactive', ''); else libItem.removeAttribute('data-av-inactive');
     }
@@ -5146,13 +5147,440 @@
       .catch(function (e) { fail(e.message || String(e)); });
   }
 
+  // ---------------------------------------------------------------- playlists page
+  //
+  // Library → Playlists (/playlists, /playlists/<Spotify id>): the playlists the "Spotify Playlists
+  // (AlbumManager)" import lists sync, song by song, and where each song stands in the library
+  // (PlaylistService on the server). Lidarr has no such route, so its "not found" page is hidden and
+  // this page shown in its place, as the Albums view does on the Library.
+
+  var PL_STATUS = {
+    onDisk: ['Downloaded', 'ok', 'A file in the library has this song.'],
+    missing: ['Missing', 'missing', 'The album is in Lidarr, this track has no file yet.'],
+    notInLibrary: ['Not in Lidarr', 'none', 'The artist or the album isn\'t in Lidarr.'],
+    unmapped: ['No match', 'bad', 'Lidarr\'s metadata has no match for the Spotify album or artist.'],
+    unavailable: ['Unavailable', 'none', 'A local file, or a track Spotify no longer offers.']
+  };
+  var PL_ORDER = ['onDisk', 'missing', 'notInLibrary', 'unmapped', 'unavailable'];
+  var PL_ICONS = {
+    playlists: '<svg viewBox="0 0 512 512" width="1em" height="1em"><path fill="currentColor" d="M32 64h320v56H32zm0 112h320v56H32zm0 112h192v56H32zm416-232v260a76 76 0 1 1-56-73V56z"/></svg>',
+    sync: '<svg viewBox="0 0 512 512" width="1em" height="1em"><path fill="none" stroke="currentColor" stroke-width="56" stroke-linecap="round" d="M432 256a176 176 0 1 1-52-125"/><path fill="currentColor" d="M456 48v160H296z"/></svg>',
+    jellyfin: '<svg viewBox="0 0 512 512" width="1em" height="1em"><path fill="currentColor" d="M256 40c-48 0-196 270-172 318s320 48 344 0S304 40 256 40zm0 92c26 0 116 158 102 188s-190 30-204 0 76-188 102-188zm0 74c-14 0-58 82-50 98s92 16 100 0-36-98-50-98z"/></svg>',
+    settings: '<svg viewBox="0 0 512 512" width="1em" height="1em"><path fill="currentColor" d="M40 96h232v48H40zm320 0h112v48H360zM40 232h96v48H40zm184 0h248v48H224zM40 368h264v48H40zm352 0h80v48h-80z"/><circle cx="316" cy="120" r="44" fill="currentColor"/><circle cx="180" cy="256" r="44" fill="currentColor"/><circle cx="348" cy="392" r="44" fill="currentColor"/></svg>',
+    back: '<svg viewBox="0 0 448 512" width="1em" height="1em"><path fill="currentColor" d="M9 233L185 57a32 32 0 0 1 46 46L110 224h306a32 32 0 0 1 0 64H110l121 121a32 32 0 0 1-46 46L9 279a32 32 0 0 1 0-46z"/></svg>'
+  };
+
+  var pl = { overview: null, detail: null, detailId: null, loading: false, again: false, error: null, loadedAt: 0, busy: {}, timer: 0, path: '' };
+
+  function isPlaylistsPage() {
+    return /^\/playlists(\/|$)/.test(relPath());
+  }
+
+  function plPathId() {
+    var m = relPath().match(/^\/playlists\/([^\/?#]+)/);
+    return m ? decodeURIComponent(m[1]) : null;
+  }
+
+  // Sidebar: "Playlists" below Library (and our Albums), linking to /playlists.
+  function ensurePlaylistsSidebarItem() {
+    var sidebar = q('PageSidebar-sidebar');
+    var itemCls = cls('PageSidebarItem-item');
+    if (!sidebar || !itemCls) return;
+    // After our Albums entry (ensureSidebarItem runs first), else after Library.
+    var views = sidebar.querySelectorAll('.av-side-item[data-av-view]');
+    var libLink = sidebar.querySelector('a[href="' + urlBase + '/"]:not(.av-side-link)');
+    var anchor = views.length ? views[views.length - 1] : libLink && libLink.closest('.' + itemCls);
+    var calLink = sidebar.querySelector('a[href$="/calendar"]');
+    var template = calLink && calLink.closest('.' + itemCls);
+    if (!anchor || !template) return;
+    var item = sidebar.querySelector('.av-side-item[data-av-page="playlists"]');
+    if (!item) {
+      item = template.cloneNode(true);
+      item.classList.add('av-side-item');
+      item.setAttribute('data-av-page', 'playlists');
+      var link = item.querySelector('a');
+      link.classList.add('av-side-link');
+      link.setAttribute('href', urlBase + '/playlists');
+      var svg = link.querySelector('svg');
+      if (svg) {
+        var icon = PL_ICONS.playlists.match(/viewBox="([^"]+)"/)[1];
+        svg.setAttribute('viewBox', icon);
+        svg.innerHTML = PL_ICONS.playlists.replace(/^<svg[^>]*>|<\/svg>$/g, '');
+      }
+      setFirstText(link, 'Playlists');
+      link.addEventListener('click', function (e) {
+        if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey) return;
+        e.preventDefault();
+        if (relPath() !== '/playlists') navigate('/playlists');
+      });
+    }
+    if (item.previousElementSibling !== anchor) anchor.parentNode.insertBefore(item, anchor.nextSibling);
+    var on = isPlaylistsPage();
+    var a = item.querySelector('a');
+    var activeItem = cls('PageSidebarItem-isActiveItem');
+    var activeParent = cls('PageSidebarItem-isActiveParentLink');
+    var activeLink = cls('PageSidebarItem-isActiveLink');
+    if (activeItem) item.classList.toggle(activeItem, on);
+    if (activeParent) a.classList.toggle(activeParent, on);
+    if (activeLink) a.classList.toggle(activeLink, on);
+  }
+
+  function plButton(id, icon, label, tip) {
+    return '<a id="' + id + '" class="av-pl-btn ' + cls('PageToolbarButton-toolbarButton') + '" title="' + esc(tip || label) + '">' +
+      '<span class="av-pl-icon">' + PL_ICONS[icon] + '</span>' +
+      '<div class="' + cls('PageToolbarButton-labelContainer') + '"><div class="' + cls('PageToolbarButton-label') + '">' + esc(label) + '</div></div></a>';
+  }
+
+  function plEnsureStyle() {
+    if (document.getElementById('av-pl-style')) return;
+    var sidebar = cls('PageSidebar-sidebarContainer');
+    var hide = sidebar ? ':not(.' + sidebar + ')' : ':not(:first-child)';
+    var css = [
+      '.av-pl-on > :not(#av-pl-root)' + hide + '{display:none !important}',
+      '#av-pl-root{display:flex;flex-direction:column;flex:1 1 auto;min-width:0;min-height:0;overflow:hidden;overflow:clip;color:var(--textColor,#ccc)}',
+      '#av-pl-root .av-pl-toolbar{display:flex;justify-content:space-between;align-items:center;flex:0 0 auto;overflow-x:auto;overflow-y:hidden}',
+      '#av-pl-root .av-pl-tb{display:flex;align-items:center}',
+      '#av-pl-root .av-pl-btn{cursor:pointer;user-select:none}',
+      '#av-pl-root .av-pl-btn.av-pl-busy{opacity:.5;pointer-events:none}',
+      '#av-pl-root .av-pl-btn.av-pl-busy .av-pl-icon svg{animation:av-pl-spin 1s linear infinite}',
+      '@keyframes av-pl-spin{to{transform:rotate(360deg)}}',
+      '#av-pl-root .av-pl-icon{display:flex;justify-content:center;align-items:center;height:21px;font-size:21px}',
+      '#av-pl-root .av-pl-sep{width:1px;height:40px;margin:0 10px;background:currentColor;opacity:.25}',
+      '#av-pl-body{flex:1 0 1px;min-height:0;overflow-y:auto;overflow-x:hidden;padding:20px;scrollbar-width:thin;scrollbar-color:var(--scrollbarBackgroundColor) transparent}',
+      '.av-pl-note{padding:15px;margin-bottom:20px;border:1px solid var(--borderColor,#555);border-radius:4px;background:var(--cardBackgroundColor,rgba(255,255,255,.03));line-height:1.6}',
+      '.av-pl-note.av-pl-err{border-color:var(--dangerColor,#f05050)}',
+      '.av-pl-list{display:flex;flex-direction:column;gap:12px}',
+      '.av-pl-card{display:flex;gap:15px;align-items:center;padding:12px;border-radius:4px;background:var(--cardBackgroundColor,rgba(255,255,255,.04));',
+      '  box-shadow:0 0 10px 1px var(--cardShadowColor,rgba(0,0,0,.15));cursor:pointer;color:inherit;text-decoration:none}',
+      '.av-pl-card:hover{background:var(--tableRowHoverBackgroundColor,rgba(255,255,255,.07))}',
+      '.av-pl-cover{flex:0 0 auto;width:80px;height:80px;border-radius:3px;object-fit:cover;background:rgba(127,127,127,.2);display:flex;align-items:center;justify-content:center;font-size:32px;color:rgba(127,127,127,.6)}',
+      '.av-pl-cover.av-pl-big{width:160px;height:160px;font-size:64px}',
+      '.av-pl-main{flex:1 1 auto;min-width:0}',
+      '.av-pl-title{font-size:18px;font-weight:300;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+      '.av-pl-big-title{font-size:30px;font-weight:300}',
+      '.av-pl-sub{font-size:13px;opacity:.7;margin-top:2px}',
+      '.av-pl-bar{display:flex;height:8px;border-radius:4px;overflow:hidden;background:rgba(127,127,127,.2);margin:8px 0 6px;max-width:600px}',
+      '.av-pl-bar > span{display:block;height:100%}',
+      '.av-pl-k-ok{background:var(--successColor,#27c24c)}',
+      '.av-pl-k-missing{background:var(--warningColor,#ffa500)}',
+      '.av-pl-k-none{background:rgba(127,127,127,.55)}',
+      '.av-pl-k-bad{background:var(--dangerColor,#f05050)}',
+      '.av-pl-counts{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:13px}',
+      '.av-pl-counts i{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px}',
+      '.av-pl-jf{font-size:13px;margin-top:4px;opacity:.85}',
+      '.av-pl-jf.av-pl-jf-err{color:var(--dangerColor,#f05050);opacity:1}',
+      '.av-pl-head{display:flex;gap:20px;align-items:flex-end;margin-bottom:20px}',
+      '.av-pl-desc{margin-top:6px;font-size:14px;opacity:.8;max-width:800px}',
+      '#av-pl-table-wrap{overflow-x:auto}',
+      '#av-pl-table{width:100%;border-collapse:collapse;font-size:14px}',
+      '#av-pl-table th{padding:8px;text-align:left;font-weight:bold;white-space:nowrap}',
+      '#av-pl-table td{padding:8px;border-top:1px solid var(--borderColor,#555);line-height:1.5;white-space:nowrap;max-width:320px;overflow:hidden;text-overflow:ellipsis}',
+      '#av-pl-table tbody tr:hover{background-color:var(--tableRowHoverBackgroundColor,rgba(255,255,255,.05))}',
+      '#av-pl-table .av-pl-num{text-align:right;width:1%;opacity:.7}',
+      '#av-pl-table a{color:var(--linkColor,#5d9cec);text-decoration:none}',
+      '#av-pl-table a:hover{text-decoration:underline}',
+      '.av-pl-chip{display:inline-block;padding:1px 7px;border-radius:3px;font-size:12px;color:#fff}',
+      '.av-pl-meta{opacity:.6;font-size:12px}',
+      '#av-pl-root a.av-pl-link{color:var(--linkColor,#5d9cec);cursor:pointer}'
+    ];
+    var el = document.createElement('style');
+    el.id = 'av-pl-style';
+    el.textContent = css.join('\n');
+    document.head.appendChild(el);
+  }
+
+  function plMount() {
+    var main = q('Page-main');
+    if (!main) return;
+    ensureStyle();
+    plEnsureStyle();
+    var root = document.getElementById('av-pl-root');
+    if (!root) {
+      root = document.createElement('div');
+      root.id = 'av-pl-root';
+      root.className = cls('PageContent-content');
+      root.innerHTML = '<div class="av-pl-toolbar ' + cls('PageToolbar-toolbar') + '"></div><div id="av-pl-body"></div>';
+      root.addEventListener('click', plClick);
+      main.appendChild(root);
+      pl.path = '';
+    } else if (root.parentNode !== main) {
+      main.appendChild(root);
+    }
+    if (!main.classList.contains('av-pl-on')) main.classList.add('av-pl-on');
+    var path = relPath();
+    if (path !== pl.path) {
+      pl.path = path;
+      pl.detailId = plPathId();
+      if (pl.detail && pl.detail.spotifyId !== pl.detailId) pl.detail = null;
+      document.getElementById('av-pl-body').scrollTop = 0;
+      plRender();
+      plLoad();
+    }
+    if (!pl.timer) {
+      // Keeps the counts current while the page is open (imports, syncs).
+      pl.timer = setInterval(function () {
+        if (!document.hidden && Date.now() - pl.loadedAt > 25000) plLoad();
+      }, 5000);
+    }
+  }
+
+  function plUnmount() {
+    var root = document.getElementById('av-pl-root');
+    if (pl.timer) { clearInterval(pl.timer); pl.timer = 0; }
+    if (root) root.remove();
+    document.querySelectorAll('.av-pl-on').forEach(function (el) { el.classList.remove('av-pl-on'); });
+    pl.path = '';
+  }
+
+  function plLoad() {
+    // A load asked for while one runs (another playlist opened) follows it.
+    if (pl.loading) { pl.again = true; return; }
+    pl.loading = true;
+    pl.again = false;
+    var id = pl.detailId;
+    var calls = [pluginApi('playlists').then(okOrThrow).then(function (r) { return r.json(); })];
+    if (id) calls.push(pluginApi('playlist?id=' + encodeURIComponent(id)).then(function (r) {
+      if (r.status === 404) return null;
+      return Promise.resolve(okOrThrow(r)).then(function (x) { return x.json(); });
+    }));
+    Promise.all(calls).then(function (res) {
+      pl.overview = res[0];
+      if (id === pl.detailId) pl.detail = id ? res[1] : null;
+      pl.error = null;
+    }).catch(function (e) {
+      pl.error = e.message || String(e);
+    }).then(function () {
+      pl.loading = false;
+      pl.loadedAt = Date.now();
+      if (pl.again || id !== pl.detailId) { if (isPlaylistsPage()) plLoad(); return; }
+      if (isPlaylistsPage()) plRender();
+    });
+  }
+
+  function plRender() {
+    var root = document.getElementById('av-pl-root');
+    if (!root) return;
+    var detail = !!pl.detailId;
+    root.querySelector('.av-pl-toolbar').innerHTML =
+      '<div class="av-pl-tb">' +
+        (detail ? plButton('av-pl-back', 'back', 'Playlists', 'Back to all playlists') + '<div class="av-pl-sep"></div>' : '') +
+        plButton('av-pl-sync', 'sync', 'Sync', detail ? 'Read this playlist from Spotify again' : 'Read the playlists from Spotify again') +
+        plButton('av-pl-jellyfin', 'jellyfin', 'Update Jellyfin', 'Look at the library again and update the Jellyfin playlists now') +
+      '</div>' +
+      '<div class="av-pl-tb">' + plButton('av-pl-settings', 'settings', 'Lists', 'Settings → Import Lists: the Spotify sign-in and which playlists are synced') + '</div>';
+    Object.keys(pl.busy).forEach(function (k) {
+      var b = root.querySelector('#av-pl-' + k);
+      if (b && pl.busy[k]) b.classList.add('av-pl-busy');
+    });
+    var body = document.getElementById('av-pl-body');
+    var top = body.scrollTop;
+    body.innerHTML = detail ? plDetailHtml() : plOverviewHtml();
+    body.scrollTop = top;
+  }
+
+  function plCountsBar(counts, total) {
+    if (!total) return '<div class="av-pl-bar"></div>';
+    return '<div class="av-pl-bar">' + PL_ORDER.map(function (k) {
+      var n = counts[k] || 0;
+      return n ? '<span class="av-pl-k-' + PL_STATUS[k][1] + '" style="width:' + (100 * n / total) + '%" title="' + esc(PL_STATUS[k][0] + ': ' + n) + '"></span>' : '';
+    }).join('') + '</div>';
+  }
+
+  function plCountsText(counts) {
+    return '<div class="av-pl-counts">' + PL_ORDER.filter(function (k) { return counts[k]; }).map(function (k) {
+      return '<span title="' + esc(PL_STATUS[k][2]) + '"><i class="av-pl-k-' + PL_STATUS[k][1] + '"></i>' + esc(PL_STATUS[k][0]) + ' ' + counts[k] + '</span>';
+    }).join('') + '</div>';
+  }
+
+  function plTotal(counts) {
+    return Object.keys(counts || {}).reduce(function (s, k) { return s + counts[k]; }, 0);
+  }
+
+  function plAgo(iso) {
+    if (!iso) return 'never';
+    var s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
+    if (s < 60) return 'just now';
+    if (s < 3600) return Math.round(s / 60) + ' min ago';
+    if (s < 86400) return Math.round(s / 3600) + ' h ago';
+    return Math.round(s / 86400) + ' days ago';
+  }
+
+  function plJellyfinLine(p, listHasJellyfin) {
+    var j = p.jellyfin || {};
+    if (!listHasJellyfin) return '';
+    if (j.error) return '<div class="av-pl-jf av-pl-jf-err" title="' + esc(j.error) + '">Jellyfin: ' + esc(j.error) + '</div>';
+    if (!j.playlistId) return '<div class="av-pl-jf">Jellyfin: made once a song is on disk</div>';
+    return '<div class="av-pl-jf">Jellyfin: ' + plural(j.tracks, 'track') + ', updated ' + esc(plAgo(j.syncedAt)) +
+      (j.notFound ? ' · <span title="Files on disk that Jellyfin doesn\'t list yet: not scanned yet, or a wrong path mapping in the list\'s settings.">' +
+        plural(j.notFound, 'file') + ' not in Jellyfin yet</span>' : '') + '</div>';
+  }
+
+  function plCover(p, big) {
+    return p.imageUrl
+      ? '<img class="av-pl-cover' + (big ? ' av-pl-big' : '') + '" src="' + esc(p.imageUrl) + '" alt="" loading="lazy" referrerpolicy="no-referrer">'
+      : '<div class="av-pl-cover' + (big ? ' av-pl-big' : '') + '">♪</div>';
+  }
+
+  function plListHasJellyfin(listId) {
+    var lists = (pl.overview && pl.overview.lists) || [];
+    return lists.some(function (l) { return l.id === listId && l.jellyfin; });
+  }
+
+  function plOverviewHtml() {
+    var o = pl.overview;
+    if (!o) return pl.error ? '<div class="av-pl-note av-pl-err">' + esc(pl.error) + '</div>' : '<div class="av-pl-note">Loading…</div>';
+    var html = pl.error ? '<div class="av-pl-note av-pl-err">' + esc(pl.error) + '</div>' : '';
+    if (!o.lists.length) {
+      html += '<div class="av-pl-note">' + (o.playlists.length ? 'There is no Spotify Playlists (AlbumManager) list any more, so these playlists aren\'t synced.' : 'No playlists are synced yet.') + ' Add a <b>Spotify Playlists (AlbumManager)</b> list in ' +
+        '<a class="av-pl-link" data-nav="/settings/importlists">Settings → Import Lists</a>: paste links to public playlists there ' +
+        '(read with your own free Spotify app from developer.spotify.com), or sign in to Spotify and pick your playlists, ' +
+        'and keep <i>Enable Automatic Add</i> on (that is what lets Lidarr sync it). Unlike Lidarr\'s own Spotify Playlists list, it adds the songs, not their whole albums. ' +
+        'Turn off any of Lidarr\'s own Spotify Playlists lists for the same playlists.</div>';
+      if (!o.playlists.length) return html;
+    }
+    var off = o.lists.filter(function (l) { return !l.enabled; });
+    if (off.length) {
+      html += '<div class="av-pl-note">' + esc(off.map(function (l) { return l.name; }).join(', ')) +
+        ': <i>Enable Automatic Add</i> is off, so Lidarr doesn\'t sync ' + (off.length > 1 ? 'these lists' : 'this list') + '.</div>';
+    }
+    if (!o.playlists.length) {
+      return html + '<div class="av-pl-note">Nothing synced yet: press <b>Sync</b>.</div>';
+    }
+    if (!o.jellyfin) {
+      html += '<div class="av-pl-note">To have these playlists in Jellyfin too, add an <b>Emby / Jellyfin</b> connection in ' +
+        '<a class="av-pl-link" data-nav="/settings/connect">Settings → Connect</a> (with an API key from Jellyfin → Dashboard → API Keys). ' +
+        'The playlist list\'s settings say which Jellyfin user gets them, and map paths when Jellyfin sees the music elsewhere.</div>';
+    }
+    var list = o.playlists.slice().sort(function (a, b) { return byText(a.name || '', b.name || ''); });
+    return html + '<div class="av-pl-list">' + list.map(function (p) {
+      var total = plTotal(p.counts);
+      return '<a class="av-pl-card" href="' + esc(urlBase + '/playlists/' + encodeURIComponent(p.spotifyId)) + '" data-nav="/playlists/' + esc(encodeURIComponent(p.spotifyId)) + '">' +
+        plCover(p) +
+        '<div class="av-pl-main">' +
+          '<div class="av-pl-title">' + esc(p.name) + '</div>' +
+          '<div class="av-pl-sub">' + plural(total, 'track') + (p.owner ? ' · by ' + esc(p.owner) : '') + ' · synced ' + esc(plAgo(p.syncedAt)) +
+            (o.lists.length > 1 && p.listName ? ' · ' + esc(p.listName) : '') + '</div>' +
+          plCountsBar(p.counts, total) + plCountsText(p.counts) +
+          (p.syncError ? '<div class="av-pl-jf av-pl-jf-err">Last sync failed: ' + esc(p.syncError) + '</div>' : '') +
+          plJellyfinLine(p, plListHasJellyfin(p.listId)) +
+        '</div></a>';
+    }).join('') + '</div>';
+  }
+
+  function plDuration(ms) {
+    if (!ms) return '';
+    var s = Math.round(ms / 1000);
+    return Math.floor(s / 60) + ':' + ('0' + s % 60).slice(-2);
+  }
+
+  function plDetailHtml() {
+    var p = pl.detail;
+    if (!p) {
+      if (pl.error) return '<div class="av-pl-note av-pl-err">' + esc(pl.error) + '</div>';
+      if (pl.loading || !pl.overview) return '<div class="av-pl-note">Loading…</div>';
+      return '<div class="av-pl-note">This playlist isn\'t synced (any more). <a class="av-pl-link" data-nav="/playlists">All playlists</a></div>';
+    }
+    var total = plTotal(p.counts);
+    var head = '<div class="av-pl-head">' + plCover(p, true) +
+      '<div class="av-pl-main">' +
+        '<div class="av-pl-big-title">' + esc(p.name) + '</div>' +
+        '<div class="av-pl-sub">' + plural(total, 'track') + (p.owner ? ' · by ' + esc(p.owner) : '') + ' · synced ' + esc(plAgo(p.syncedAt)) +
+          ' · <a class="av-pl-link" href="https://open.spotify.com/playlist/' + esc(p.spotifyId) + '" target="_blank" rel="noreferrer">Spotify</a></div>' +
+        (p.description ? '<div class="av-pl-desc">' + p.description.replace(/<[^>]*>/g, '').replace(/&amp;/g, '&').replace(/&#x27;|&#39;/g, '\'').replace(/&quot;/g, '"').replace(/[<>&"]/g, function (c) { return esc(c); }) + '</div>' : '') +
+        plCountsBar(p.counts, total) + plCountsText(p.counts) +
+        (p.syncError ? '<div class="av-pl-jf av-pl-jf-err">Last sync failed: ' + esc(p.syncError) + '</div>' : '') +
+        plJellyfinLine(p, plListHasJellyfin(p.listId)) +
+      '</div></div>';
+
+    var rows = p.tracks.map(function (t) {
+      var st = PL_STATUS[t.status] || PL_STATUS.notInLibrary;
+      var tip = st[2];
+      if (t.status === 'onDisk' && t.otherAlbum) tip += ' The file is on another album: ' + (t.libraryAlbum || '') + '.';
+      if (t.file) tip += '\n' + t.file;
+      if (t.status === 'notInLibrary' && !t.mapped) tip = 'Lidarr\'s metadata has no MusicBrainz match for this album; found by name only.';
+      var lib = '';
+      if (t.albumFid) {
+        lib = '<a href="' + esc(urlBase + '/album/' + t.albumFid) + '" data-nav="/album/' + esc(t.albumFid) + '" title="' + esc(t.libraryAlbum) + '">' + esc(t.libraryAlbum) + '</a>' +
+          (t.albumMonitored ? '' : ' <span class="av-pl-meta" title="The album isn\'t monitored">(unmonitored)</span>');
+      } else if (t.artistFid) {
+        lib = '<a href="' + esc(urlBase + '/artist/' + t.artistFid) + '" data-nav="/artist/' + esc(t.artistFid) + '" title="' + esc(t.libraryArtist) + '">' + esc(t.libraryArtist) + '</a> <span class="av-pl-meta">(album not in Lidarr)</span>';
+      }
+      return '<tr>' +
+        '<td class="av-pl-num">' + t.position + '</td>' +
+        '<td title="' + esc(t.title) + '">' + esc(t.title) + '</td>' +
+        '<td title="' + esc((t.artists || []).join(', ')) + '">' + esc((t.artists || []).join(', ')) + '</td>' +
+        '<td title="' + esc(t.album || '') + '">' + esc(t.album || '') + (t.albumType && t.albumType !== 'album' ? ' <span class="av-pl-meta">(' + esc(t.albumType) + ')</span>' : '') + '</td>' +
+        '<td>' + plDuration(t.durationMs) + '</td>' +
+        '<td><span class="av-pl-chip av-pl-k-' + st[1] + '" title="' + esc(tip) + '">' + esc(st[0]) + '</span>' +
+          (t.status === 'onDisk' && t.otherAlbum ? ' <span class="av-pl-meta" title="' + esc(tip) + '">other album</span>' : '') + '</td>' +
+        '<td>' + lib + '</td>' +
+      '</tr>';
+    }).join('');
+    return head + '<div id="av-pl-table-wrap"><table id="av-pl-table"><thead><tr>' +
+      '<th class="av-pl-num">#</th><th>Title</th><th>Artist</th><th>Album (Spotify)</th><th>Length</th><th>Status</th><th>In Lidarr</th>' +
+      '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+  }
+
+  function plSetBusy(key, on) {
+    pl.busy[key] = on;
+    var b = document.getElementById('av-pl-' + key);
+    if (b) b.classList.toggle('av-pl-busy', on);
+  }
+
+  function plSync() {
+    var listId = pl.detail ? pl.detail.listId : undefined;
+    plSetBusy('sync', true);
+    pluginApi('playlists-sync', listId ? { listId: listId } : {}).then(okOrThrow).then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j.commandIds || !j.commandIds.length) throw new Error('no Spotify Playlists (AlbumManager) list with Enable Automatic Add on');
+        return Promise.all(j.commandIds.map(function (id) { return waitForCommand(id, 600); }));
+      })
+      .then(function (cmds) {
+        // waitForCommand gives up after its time with a note instead of the finished command.
+        var running = cmds.some(function (c) { return c.status !== 'completed'; });
+        toast(running ? 'Still syncing, see System → Tasks' : 'Playlists synced', running ? 'warn' : undefined);
+      })
+      .catch(function (e) { toast('Sync failed: ' + (e.message || e), 'error'); })
+      .then(function () { plSetBusy('sync', false); pl.loadedAt = 0; plLoad(); });
+  }
+
+  function plJellyfin() {
+    plSetBusy('jellyfin', true);
+    pluginApi('playlists-refresh', {}).then(okOrThrow)
+      .then(function () { toast('Updating the Jellyfin playlists…'); return new Promise(function (res) { setTimeout(res, 4000); }); })
+      .catch(function (e) { toast('Update failed: ' + (e.message || e), 'error'); })
+      .then(function () { plSetBusy('jellyfin', false); pl.loadedAt = 0; plLoad(); });
+  }
+
+  function plClick(e) {
+    var btn = e.target.closest('.av-pl-btn');
+    if (btn) {
+      if (btn.id === 'av-pl-back') navigate('/playlists');
+      else if (btn.id === 'av-pl-sync') plSync();
+      else if (btn.id === 'av-pl-jellyfin') plJellyfin();
+      else if (btn.id === 'av-pl-settings') navigate('/settings/importlists');
+      return;
+    }
+    var nav = e.target.closest('[data-nav]');
+    if (nav && e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+      e.preventDefault();
+      navigate(nav.getAttribute('data-nav'));
+    }
+  }
+
+  function decoratePlaylists() {
+    ensurePlaylistsSidebarItem();
+    if (isPlaylistsPage()) plMount();
+    else if (document.getElementById('av-pl-root') || document.querySelector('.av-pl-on')) plUnmount();
+  }
+
   var DECORATORS = [
     ensureSidebarItem, injectViewMenuItem, decorateArtistIndex,
     decorateArtistPage, decorateArtistHeader,
     decorateAlbumHeader, decorateAlbumTracks, decorateAlbumToolbar, openPendingInteractive,
     decorateEditRelease, decorateAutoSwitch, decorateManualImport, decorateInteractiveSearch,
     decorateWanted, decorateUnmapped, decorateHistory, decoratePlugins,
-    decorateRulesForm, decorateRulesLinks, decorateHideIcons
+    decorateRulesForm, decorateRulesLinks, decorateHideIcons, decoratePlaylists
   ];
 
   function sync() {

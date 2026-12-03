@@ -44,6 +44,11 @@
       <HintPath>$(LidarrPath)/Lidarr.Api.V1.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <!-- Lidarr's Spotify client: the playlists import list builds on Lidarr's Spotify lists. -->
+    <Reference Include="SpotifyAPI.Web">
+      <HintPath>$(LidarrPath)/SpotifyAPI.Web.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <Reference Include="Lidarr.Http">
       <HintPath>$(LidarrPath)/Lidarr.Http.dll</HintPath>
       <Private>false</Private>
