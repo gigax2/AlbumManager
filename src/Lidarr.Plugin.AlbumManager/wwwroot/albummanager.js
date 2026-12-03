@@ -184,7 +184,7 @@
   // Our own nodes: never taken for Lidarr's (some carry its classes), and DOM changes inside them
   // don't need a sync.
   var OWN_NODES = '#av-root, .av-menu, .av-modal-bg, #av-toasts, .av-artist-rel, .av-artist-auto, .av-wanted-auto, ' +
-    '.av-relnote, .av-edit-proxy, .av-hdr, .av-hfilters, .av-rr-info, .av-mi, .av-mi-fit, .av-dl-ext, .av-ibadge, .av-auto-note, #av-hist, #av-hist-btn';
+    '.av-relnote, .av-edit-proxy, .av-hdr, .av-hfilters, .av-rr-info, .av-mi, .av-mi-fit, .av-is, .av-is-files, .av-is-folder, .av-dl-ext, .av-ibadge, .av-auto-note, #av-hist, #av-hist-btn';
 
   function notOurs(el) {
     return !el.closest(OWN_NODES);
@@ -1183,6 +1183,16 @@
       '.av-mi-pick{color:var(--successColor,#27c24c)}.av-mi-notpick{color:var(--warningColor,#ffa500);cursor:help}',
       '.av-mi-fit{margin-left:6px;color:var(--warningColor,#ffa500);cursor:help}',
       '.av-mi button{margin-left:8px;padding:0 8px;border:1px solid var(--warningColor,#ffa500);border-radius:3px;background:transparent;color:var(--warningColor,#ffa500);font-size:12px;line-height:1.5;cursor:pointer}',
+      // Interactive Search: the selected release (left of the filter) and each result's files
+      '.av-is{flex:1 1 auto;min-width:0;margin-right:20px;font-size:13px;line-height:1.6;align-self:center}',
+      '.av-is-rel{padding-left:8px;border-left:3px solid var(--borderColor,#555)}',
+      '.av-is-pick{color:var(--successColor,#27c24c)}.av-is-notpick{color:var(--warningColor,#ffa500)}',
+      '.av-is-note{color:var(--helpTextColor,#909293);font-size:12px}',
+      '.av-is-files{display:inline-block;margin-right:6px;padding:0 5px;border-radius:3px;font-size:11px;font-weight:bold;line-height:16px;color:#fff;white-space:nowrap;cursor:help;vertical-align:1px}',
+      '.av-is-files.av-is-ok{background:var(--successColor,#27c24c)}',
+      '.av-is-files.av-is-warn{background:var(--warningColor,#ffa500)}',
+      '.av-is-files.av-is-bad{background:var(--dangerColor,#f05050)}',
+      '.av-is-folder{display:block;max-width:70ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:var(--helpTextColor,#909293)}',
       '.av-rescan.av-busy-btn svg{animation:av-spin 1s linear infinite}.av-rescan.av-busy-btn{pointer-events:none;opacity:.7}',
       // Library entry while our Albums view is shown (see ensureSidebarItem)
       '[data-av-inactive]{border-left-color:transparent !important}',
@@ -4816,6 +4826,135 @@
     if (ids.length) miUseRelease(p, albumId, Number(btn.getAttribute('data-av-release')), ids);
   });
 
+  // ---------------------------------------------------------------- Interactive Search: files
+
+  // The album's selected release above the results, and per result (that lists its files: slskd
+  // through Tubifarry) its audio files against that release: how many, and how many of the
+  // release's track titles appear in the file names; plus the folder the files are in. Fetched
+  // when the results change (the server records the file lists while Lidarr checks the results).
+  var isFiles = {};
+  var isReloadAt = 0;
+
+  function searchFiles(albumId, rows) {
+    var c = isFiles[albumId];
+    if (c && (c.loading || c.rows === rows)) return c.res;
+    if (!rows) { if (c) c.rows = 0; return c ? c.res : null; }
+    c = isFiles[albumId] = { rows: rows, loading: true, res: c ? c.res : null };
+    pluginApi('search-files?albumId=' + albumId).then(okOrThrow)
+      .then(function (r) { return r.json(); })
+      .then(function (j) { c.res = j; })
+      .catch(function () { c.rows = -1; })
+      .then(function () { c.loading = false; schedule(); });
+    return c.res;
+  }
+
+  function isBadge(item, res) {
+    var need = item.disc ? item.discTracks : res.trackCount;
+    var kind = item.files !== need ? 'bad' : item.matched === need ? 'ok' : 'warn';
+    var text = item.files + (item.files === 1 ? ' file' : ' files') +
+      (kind === 'bad' ? ' ✗' : kind === 'ok' ? ' ✓' : ' · ' + item.matched + '/' + need + ' titles') +
+      (item.disc ? ' (disc ' + item.disc + ')' : '');
+    var tip = ['Folder: ' + item.folder,
+      plural(item.files, 'audio file') + ((item.formats || []).length ? ' (' + item.formats.join(', ') + ')' : '') +
+        '; the selected release has ' + plural(res.trackCount, 'track') +
+        (res.media.length > 1 ? ' (' + res.media.join(' + ') + ' on ' + res.media.length + ' discs)' : '') + '.'];
+    if (item.disc) tip.push('A folder of one disc: compared with disc ' + item.disc + ' (' + plural(item.discTracks, 'track') + ').');
+    tip.push(item.matched + ' of ' + need + ' track titles found in the file names.');
+    if (item.missing.length) tip.push('Not found:\n  ' + item.missing.join('\n  ') + (need - item.matched > item.missing.length ? '\n  …' : ''));
+    if (item.extra.length) tip.push('Files without a track of the release:\n  ' + item.extra.join('\n  '));
+    return { kind: kind, text: text, tip: tip.join('\n\n') };
+  }
+
+  // The cell showing the result's title (Lidarr gives it no class of its own).
+  function isTitleCell(tr, title) {
+    for (var i = 0; i < tr.children.length; i++) {
+      var link = tr.children[i].querySelector('a');
+      if (link && link.textContent === title) return tr.children[i];
+    }
+    for (var j = 0; j < tr.children.length; j++) {
+      if (tr.children[j].textContent.indexOf(title) >= 0) return tr.children[j];
+    }
+    return null;
+  }
+
+  function isMarkRow(tr, p, item, res) {
+    var badge = tr.querySelector('.av-is-files');
+    var folder = tr.querySelector('.av-is-folder');
+    var cell = item && isTitleCell(tr, p.title);
+    if (!cell) {
+      if (badge) badge.remove();
+      if (folder) folder.remove();
+      return;
+    }
+    var b = isBadge(item, res);
+    if (!badge || badge.parentNode !== cell) {
+      if (badge) badge.remove();
+      badge = document.createElement('span');
+      cell.insertBefore(badge, cell.firstChild);
+    }
+    var cls = 'av-is-files av-is-' + b.kind;
+    if (badge.className !== cls) badge.className = cls;
+    if (badge.textContent !== b.text) badge.textContent = b.text;
+    if (badge.title !== b.tip) badge.title = b.tip;
+    var parts = (item.folder || '').split('/').filter(Boolean);
+    var shown = parts.slice(-2).join(' / ');
+    if (!shown) { if (folder) folder.remove(); return; }
+    if (!folder || folder.parentNode !== cell) {
+      if (folder) folder.remove();
+      folder = document.createElement('span');
+      folder.className = 'av-is-folder';
+      cell.appendChild(folder);
+    }
+    if (folder.textContent !== shown) folder.textContent = shown;
+    if (folder.title !== item.folder) folder.title = item.folder;
+  }
+
+  function decorateInteractiveSearch() {
+    var box = q('InteractiveSearch-filterMenuContainer');
+    var panel = box && box.querySelector(':scope > .av-is');
+    var sp = box && reactProps(box, function (x) { return x.searchPayload && typeof x.searchPayload === 'object'; });
+    var albumId = sp && sp.searchPayload.albumId;
+    if (!albumId) { if (panel) panel.remove(); return; }
+    ensureStyle();
+    var trs = Array.prototype.slice.call(box.parentNode.querySelectorAll('tbody tr'));
+    var res = searchFiles(albumId, trs.length);
+    if (!needAlbums()) return;
+    var album = byId(albumId);
+    if (!album) return;
+    var sel = selectedRelease(album);
+    // The rules select their pick when the search starts: get the album's new release.
+    if (res && res.releaseId && (!sel || sel.id !== res.releaseId) && !data.loading && Date.now() - isReloadAt > 30000) {
+      isReloadAt = Date.now();
+      loadAlbums(true).then(schedule);
+    }
+    var r = (res && res.releaseId && relById(album, res.releaseId)) || sel;
+    var v = data.verdicts[albumId];
+    var listed = 0;
+    trs.forEach(function (tr) {
+      var p = reactProps(tr, function (x) { return 'guid' in x && 'rejections' in x; });
+      var item = p && res && res.releaseId ? res.results[p.guid] : null;
+      if (item) listed++;
+      isMarkRow(tr, p, item, res);
+    });
+    var media = res && r && res.releaseId === r.id && res.media.length > 1 ? ' — tracks per disc: ' + res.media.join(' + ') : '';
+    var html = !r ? '<div class="av-is-rel">No release selected</div>'
+      : '<div class="av-is-rel">Selected release: <b>' + esc(releaseOption(album, r)) + '</b>' +
+        (!managed(album) ? ' <span class="av-is-pick" title="Auto Release is off: Lidarr imports only this release.">📌 fixed release</span>'
+          : v && v.preferredReleaseId === r.id ? ' <span class="av-is-pick">★ rules pick</span>'
+          : v ? ' <span class="av-is-notpick">⚠ not the rules pick</span>' : '') +
+        media + '</div>' +
+        (listed ? '<div class="av-is-note">Badge before a title: the result\'s audio files, ✓ when their number and the titles in their names match the release (hover for details); below: its folder.</div>' : '');
+    if (!panel) {
+      panel = document.createElement('div');
+      panel.className = 'av-is';
+      box.insertBefore(panel, box.firstChild);
+    }
+    if (panel.getAttribute('data-av-key') !== html) {
+      panel.setAttribute('data-av-key', html);
+      panel.innerHTML = html;
+    }
+  }
+
   // ---------------------------------------------------------------- Unmapped Files: rescan
 
   // Like Lidarr's "Add Missing" (RescanFolders, skipping files that are already matched), but
@@ -4887,7 +5026,7 @@
     ensureSidebarItem, injectViewMenuItem, decorateArtistIndex,
     decorateArtistPage, decorateArtistHeader,
     decorateAlbumHeader, decorateAlbumTracks, decorateAlbumToolbar, openPendingInteractive,
-    decorateEditRelease, decorateAutoSwitch, decorateManualImport,
+    decorateEditRelease, decorateAutoSwitch, decorateManualImport, decorateInteractiveSearch,
     decorateWanted, decorateUnmapped, decorateHistory,
     decorateRulesForm, decorateRulesLinks, decorateHideIcons
   ];

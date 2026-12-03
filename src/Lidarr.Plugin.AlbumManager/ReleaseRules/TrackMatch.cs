@@ -100,7 +100,7 @@ namespace Lidarr.Plugin.AlbumManager.Rules
 
         // Lower-case words of letters and digits. Accents and apostrophes are dropped ("Don't" = "Dont"),
         // "&" reads as "and", full-width characters as normal ones.
-        private static List<string> Words(string s)
+        internal static List<string> Words(string s)
         {
             s = Brackets.Replace(s ?? string.Empty, " ").Replace("&", " and ").Normalize(NormalizationForm.FormKD);
             var words = new List<string>();

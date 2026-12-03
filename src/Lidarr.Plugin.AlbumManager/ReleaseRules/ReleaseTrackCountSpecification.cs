@@ -53,6 +53,12 @@ namespace Lidarr.Plugin.AlbumManager.Rules
                 return Decision.Accept();
             }
 
+            // For the Interactive Search window: the files next to the selected release.
+            if (searchCriteria != null)
+            {
+                SearchFiles.Record(subject.Albums[0].Id, subject.Release.Guid, list.Folder, list.Names, list.Formats, list.DiscFolder);
+            }
+
             try
             {
                 var release = _rules.RequiredDownloadRelease(subject.Albums[0]);
@@ -86,6 +92,9 @@ namespace Lidarr.Plugin.AlbumManager.Rules
         {
             public int Songs;
             public bool DiscFolder;
+            public string Folder;
+            public List<string> Names;
+            public List<string> Formats;
         }
 
         // Songs in a JSON file list ([{ "filename": ..., "extension": ... }, ...]); null when the
@@ -101,7 +110,10 @@ namespace Lidarr.Plugin.AlbumManager.Rules
             {
                 using var doc = JsonDocument.Parse(source);
                 var songs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var names = new List<string>();
+                var formats = new List<string>();
                 string folder = null;
+                string path = null;
                 foreach (var item in doc.RootElement.EnumerateArray())
                 {
                     if (item.ValueKind != JsonValueKind.Object)
@@ -125,15 +137,34 @@ namespace Lidarr.Plugin.AlbumManager.Rules
                     }
 
                     var dot = file.LastIndexOf('.');
-                    songs.Add(dot > 0 ? file.Substring(0, dot) : file);
+                    var song = dot > 0 ? file.Substring(0, dot) : file;
+                    if (songs.Add(song))
+                    {
+                        names.Add(song);
+                    }
+
+                    var format = ext.TrimStart('.').ToLowerInvariant();
+                    if (!formats.Contains(format))
+                    {
+                        formats.Add(format);
+                    }
+
                     if (folder == null && slash > 0)
                     {
                         var dir = name.Substring(0, slash);
+                        path = dir.Replace('\\', '/');
                         folder = dir.Substring(Math.Max(dir.LastIndexOf('\\'), dir.LastIndexOf('/')) + 1);
                     }
                 }
 
-                return new FileList { Songs = songs.Count, DiscFolder = folder != null && DiscFolder.IsMatch(folder.Trim()) };
+                return new FileList
+                {
+                    Songs = songs.Count,
+                    DiscFolder = folder != null && DiscFolder.IsMatch(folder.Trim()),
+                    Folder = path,
+                    Names = names,
+                    Formats = formats
+                };
             }
             catch (JsonException)
             {

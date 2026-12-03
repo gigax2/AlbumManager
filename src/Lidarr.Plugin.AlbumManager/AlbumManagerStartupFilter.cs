@@ -231,6 +231,14 @@ namespace Lidarr.Plugin.AlbumManager
                         int.TryParse(hq["eventType"], out var hType) ? (NzbDrone.Core.History.EntityHistoryEventType?)hType : null);
                     break;
 
+                // Interactive Search: the search results' files next to the album's selected release.
+                case "search-files" when !post:
+                    payload = SearchFiles.Get(
+                        int.TryParse(context.Request.Query["albumId"], out var sfAlbum) ? sfAlbum : 0,
+                        _services.GetRequiredService<NzbDrone.Core.Music.IReleaseService>(),
+                        _services.GetRequiredService<NzbDrone.Core.Music.ITrackService>());
+                    break;
+
                 // Sent with fetch keepalive, so it completes even when the page is left or reloaded.
                 case "set-release" when post:
                     SetReleaseRequest request;

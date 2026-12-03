@@ -40,6 +40,10 @@ all pages, saved in the browser.
 - **Manual Import**: per album, the release it imports into and whether that is the rules' pick (or,
   with Auto Release off, the fixed release); **Use rules pick** / **Use fixed release** moves the files
   onto it. A ⚠ after a file's track number marks a file whose song or length doesn't match.
+- **Interactive Search**: the selected release above the results. For results that list their files
+  (slskd through Tubifarry), a badge with the number of audio files, ✓ when it and the track titles in
+  the file names match the selected release (hover for missing titles and extra files), and the
+  result's folder.
 - **Wanted**: ⚠ before albums on the wrong release, and an Auto column.
 - **Activity → History**: one row per album and event (click for its tracks), 20 to 250 per page.
   **Show Tracks** switches to Lidarr's list.
