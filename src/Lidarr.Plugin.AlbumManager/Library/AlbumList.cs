@@ -101,12 +101,14 @@ namespace Lidarr.Plugin.AlbumManager.Library
                 var resource = album.ToResource();
                 resource.Statistics = albumStatistics.TryGetValue(album.Id, out var st) ? st.ToResource() : null;
 
-                // Only the cover is shown; Lidarr looks at the disk for each image it maps.
-                var images = resource.Images ?? new List<MediaCover>();
-                var covers = images.Where(i => i.CoverType == MediaCoverTypes.Cover).ToList();
-                var mapped = covers.Count > 0 ? covers : images;
-                coverMapper.ConvertToLocalUrls(resource.Id, MediaCoverEntity.Album, mapped);
-                resource.Images = mapped.Where(i => i.CoverType == MediaCoverTypes.Cover).ToList();
+                // Only the cover is shown (and sent); Lidarr looks at the disk for each image it maps.
+                var covers = (resource.Images ?? new List<MediaCover>()).Where(i => i.CoverType == MediaCoverTypes.Cover).ToList();
+                if (covers.Count > 0)
+                {
+                    coverMapper.ConvertToLocalUrls(resource.Id, MediaCoverEntity.Album, covers);
+                }
+
+                resource.Images = covers;
                 resources.Add(resource);
             }
 

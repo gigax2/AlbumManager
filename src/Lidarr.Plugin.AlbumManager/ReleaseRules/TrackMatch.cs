@@ -28,23 +28,27 @@ namespace Lidarr.Plugin.AlbumManager.Rules
         // same recording, stays unmatched.
         public static Dictionary<int, int> Map(List<Track> from, List<Track> to)
         {
+            // Each title's words once: a track of `from` may be compared with every track of `to`.
+            var a = from.Select(Song.Of).ToList();
+            var b = to.Select(Song.Of).ToList();
             var map = new Dictionary<int, int>();
             var used = new HashSet<int>();
-            if (from.Count == to.Count)
+            if (a.Count == b.Count)
             {
-                for (var i = 0; i < from.Count; i++)
+                for (var i = 0; i < a.Count; i++)
                 {
-                    if (SameSong(from[i], to[i]))
+                    if (SameSong(a[i], b[i]))
                     {
-                        map[from[i].Id] = to[i].Id;
-                        used.Add(to[i].Id);
+                        map[a[i].Track.Id] = b[i].Track.Id;
+                        used.Add(b[i].Track.Id);
                     }
                 }
             }
 
-            foreach (var track in from.Where(t => !map.ContainsKey(t.Id)))
+            foreach (var song in a.Where(s => !map.ContainsKey(s.Track.Id)))
             {
-                var candidates = to.Where(t => !used.Contains(t.Id) && SameSong(track, t)).ToList();
+                var track = song.Track;
+                var candidates = b.Where(s => !used.Contains(s.Track.Id) && SameSong(song, s)).Select(s => s.Track).ToList();
                 var match = candidates.Count == 1
                     ? candidates[0]
                     : candidates.FirstOrDefault(t => !string.IsNullOrEmpty(track.ForeignRecordingId) &&
@@ -64,25 +68,40 @@ namespace Lidarr.Plugin.AlbumManager.Rules
         // or, when a title isn't in Latin script, about the same length.
         public static bool SameSong(Track a, Track b)
         {
-            if (!string.IsNullOrEmpty(a.ForeignRecordingId) &&
-                string.Equals(a.ForeignRecordingId, b.ForeignRecordingId, StringComparison.OrdinalIgnoreCase))
+            return SameSong(Song.Of(a), Song.Of(b));
+        }
+
+        private static bool SameSong(Song a, Song b)
+        {
+            if (!string.IsNullOrEmpty(a.Track.ForeignRecordingId) &&
+                string.Equals(a.Track.ForeignRecordingId, b.Track.ForeignRecordingId, StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
 
-            var x = Words(a.Title);
-            var y = Words(b.Title);
+            var x = a.Words;
+            var y = b.Words;
             if (x.Count > 0 && y.Count > 0 && (x.Count <= y.Count ? y.Take(x.Count).SequenceEqual(x) : x.Take(y.Count).SequenceEqual(y)))
             {
                 return true;
             }
 
-            if (IsLatin(a.Title) && IsLatin(b.Title))
+            if (a.Latin && b.Latin)
             {
                 return false;
             }
 
-            return a.Duration > 0 && b.Duration > 0 && Math.Abs(a.Duration - b.Duration) <= MaxLengthDifferenceMs;
+            return a.Track.Duration > 0 && b.Track.Duration > 0 && Math.Abs(a.Track.Duration - b.Track.Duration) <= MaxLengthDifferenceMs;
+        }
+
+        // A track with its title's words and script, worked out once.
+        private sealed class Song
+        {
+            public Track Track;
+            public List<string> Words;
+            public bool Latin;
+
+            public static Song Of(Track t) => new Song { Track = t, Words = TrackMatch.Words(t.Title), Latin = IsLatin(t.Title) };
         }
 
         // For two tracks with the same song: the same version too, not a live or demo take of it. The

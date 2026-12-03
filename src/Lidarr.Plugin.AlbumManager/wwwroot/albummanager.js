@@ -40,7 +40,8 @@
   ];
   var prefs = loadPrefs();
   var data = {
-    albums: null, loadedAt: 0, loading: false, error: null
+    albums: null, loadedAt: 0, loading: false, error: null,
+    rev: 0 // bumped when albums change in place (Lidarr's live updates)
   };
   var savedScroll = 0;
   // The table's horizontal scroll (wide table, narrow window). Redrawing or moving the table resets
@@ -909,16 +910,21 @@
 
     // The Auto column is hidden without release rules; sort by artist then.
     var sortKey = prefs.sortKey === 'auto' && !data.rulesActive ? 'artist' : prefs.sortKey;
+    // Keys worked out once per album rather than in every comparison.
+    var keyOf = { release: function (a) { return releaseText(selectedRelease(a)); },
+      progress: function (a) { return stats(a).pct; }, size: function (a) { return stats(a).size; } }[sortKey];
+    var key = {};
+    if (keyOf) list.forEach(function (a) { key[a.id] = keyOf(a); });
     list.sort(function (x, y) {
       var r = 0;
       switch (sortKey) {
         case 'title': r = byText(x.title || '', y.title || ''); break;
         case 'type': r = byText(x.albumType || '', y.albumType || '') || byText(artistKey(x), artistKey(y)) || byDate(x, y); break;
         case 'releaseDate': r = byDate(x, y); break;
-        case 'release': r = byText(releaseText(selectedRelease(x)), releaseText(selectedRelease(y))); break;
+        case 'release': r = byText(key[x.id], key[y.id]); break;
         case 'auto': r = (managed(x) ? 1 : 0) - (managed(y) ? 1 : 0); break;
-        case 'progress': r = stats(x).pct - stats(y).pct; break;
-        case 'size': r = stats(x).size - stats(y).size; break;
+        case 'progress':
+        case 'size': r = key[x.id] - key[y.id]; break;
         default:
           r = byText(artistKey(x), artistKey(y));
           if (r === 0) return byDate(x, y); // keep each artist's albums in release order
@@ -3041,11 +3047,7 @@
       var importing = sel.name !== 'releases'; // Manual Import: name = album id, values = release ids
       var relKey = importing ? function (r) { return String(r.id); } : function (r) { return r.foreignReleaseId; };
       var vals = opts.map(function (o) { return o.value; });
-      var album = importing
-        ? data.albums.filter(function (a) { return String(a.id) === sel.name; })[0]
-        : data.albums.filter(function (a) {
-          return (a.releases || []).some(function (r) { return vals.indexOf(r.foreignReleaseId) >= 0; });
-        })[0];
+      var album = importing ? byId(Number(sel.name)) : albumByReleaseFid(vals);
       if (album && importing && !vals.every(function (x) { return album.releases.some(function (r) { return relKey(r) === x; }); })) album = null;
       var v = album && data.verdicts[album.id];
       var note = sel.parentNode.querySelector(':scope > .av-relnote');
@@ -3334,6 +3336,8 @@
       return;
     }
     if (reloadTimer) return;
+    // A big library takes a while to load: then less often (while Lidarr refreshes, changes keep coming).
+    var every = Math.max(10000, 5 * (data.loadMs || 0));
     reloadTimer = setTimeout(function run() {
       if (uiBusy()) {
         reloadTimer = setTimeout(run, 5000);
@@ -3342,7 +3346,7 @@
       reloadTimer = 0;
       lastAutoReload = Date.now();
       loadAlbums(true).then(schedule);
-    }, Math.max(2000, lastAutoReload + 10000 - Date.now()));
+    }, Math.max(2000, lastAutoReload + every - Date.now()));
   }
 
   // Lidarr's "album updated" messages carry the album with its releases. Use them right away, so a
@@ -3351,19 +3355,19 @@
   // when the message came can't bring back the old release (see loadAlbums).
   var hubAlbums = {}; // albumId -> { album, at }
 
-  function applyHubAlbum(src, dst) {
-    var i = -1;
-    for (var k = 0; k < dst.length; k++) if (dst[k].id === src.id) { i = k; break; }
-    if (i < 0) {
+  // find(id): the album in dst (data.albums: byId; a list just loaded: its own index).
+  function applyHubAlbum(src, dst, find) {
+    var a = find(src.id);
+    if (!a) {
       // A new album: only messages built with its artist (album edited/updated) are complete enough.
       if (src.artist) dst.push(src);
       return;
     }
-    var a = dst[i];
     a.releases = src.releases;
     if (typeof src.anyReleaseOk === 'boolean') a.anyReleaseOk = src.anyReleaseOk;
     if (typeof src.monitored === 'boolean') a.monitored = src.monitored;
     if (src.statistics) a.statistics = src.statistics;
+    data.rev++;
   }
 
   function onHubAlbum(action, res) {
@@ -3371,24 +3375,31 @@
         res.releases.filter(function (r) { return r.monitored; }).length !== 1) return;
     hubAlbums[res.id] = { album: res, at: Date.now() };
     if (!data.albums) return;
-    applyHubAlbum(res, data.albums);
-    // Refreshing an artist sends one message per album: one render for all of them.
+    applyHubAlbum(res, data.albums, byId);
+    // Refreshing an artist (or the library) sends one message per album, for as long as it runs:
+    // redraw at most once a second.
     if (hubRender) return;
-    hubRender = requestAnimationFrame(function () {
+    hubRender = setTimeout(function () {
       hubRender = 0;
+      hubRenderAt = Date.now();
       render();
       schedule();
-    });
+    }, Math.max(50, hubRenderAt + 1000 - Date.now()));
   }
-  var hubRender = 0;
+  var hubRender = 0, hubRenderAt = 0;
 
   // Called by loadAlbums with the list it got: re-apply messages that came after it started.
   function reapplyHubAlbums(albums, startedAt) {
     var now = Date.now();
+    var index = null;
+    function find(id) {
+      if (!index) { index = {}; albums.forEach(function (a) { index[a.id] = a; }); }
+      return index[id];
+    }
     Object.keys(hubAlbums).forEach(function (id) {
       var u = hubAlbums[id];
       if (now - u.at > 60000) delete hubAlbums[id];
-      else if (u.at >= startedAt) applyHubAlbum(u.album, albums);
+      else if (u.at >= startedAt) applyHubAlbum(u.album, albums, find);
     });
   }
 
@@ -3434,14 +3445,15 @@
     window.WebSocket = Hooked;
   }
 
-  // Lidarr's API calls go through XMLHttpRequest (jQuery).
+  // Lidarr's API calls go through XMLHttpRequest (jQuery). Not /release: that's grabbing a search
+  // result, which changes the queue (it has its own updates), not the albums.
   function hookXhr() {
     var proto = XMLHttpRequest.prototype;
     var open = proto.open, send = proto.send;
     proto.open = function (method, url) {
       if (/^GET$/i.test(method) && /\/api\/v1\/history\?/.test(String(url))) onLidarrHistoryRequest(this, String(url));
       this.__avWrite = /^(POST|PUT|DELETE)$/i.test(method) &&
-        /\/api\/v1\/(album|artist|trackfile|track|release|manualimport)\b/i.test(String(url));
+        /\/api\/v1\/(album|artist|trackfile|track|manualimport)\b/i.test(String(url));
       return open.apply(this, arguments);
     };
     proto.send = function () {
@@ -3535,6 +3547,23 @@
     }
     var a = list[fidIndex.map[fid]];
     return a && a.foreignAlbumId === fid ? a : null;
+  }
+
+  // The album one of these MusicBrainz release ids belongs to (Edit Album's release select).
+  var relFidIndex = { list: null, len: 0, rev: -1, map: {} };
+
+  function albumByReleaseFid(fids) {
+    var list = data.albums;
+    if (!list) return null;
+    if (relFidIndex.list !== list || relFidIndex.len !== list.length || relFidIndex.rev !== data.rev) {
+      relFidIndex = { list: list, len: list.length, rev: data.rev, map: {} };
+      list.forEach(function (a, i) { (a.releases || []).forEach(function (r) { relFidIndex.map[r.foreignReleaseId] = i; }); });
+    }
+    for (var i = 0; i < fids.length; i++) {
+      var a = list[relFidIndex.map[fids[i]]];
+      if (a && (a.releases || []).some(function (r) { return r.foreignReleaseId === fids[i]; })) return a;
+    }
+    return null;
   }
 
   function fidFrom(href, kind) {
@@ -4530,15 +4559,16 @@
   }
 
   // Library (artist view): wrong-release count per artist on posters, banners, overview and table.
-  var wrongCounts = { albums: null, verdicts: null, mismatch: null, counts: {} };
+  var wrongCounts = { albums: null, verdicts: null, mismatch: null, rev: 0, counts: {} };
 
   function wrongCountsByArtist() {
-    if (wrongCounts.albums !== data.albums || wrongCounts.verdicts !== data.verdicts || wrongCounts.mismatch !== data.mismatch) {
+    if (wrongCounts.albums !== data.albums || wrongCounts.verdicts !== data.verdicts || wrongCounts.mismatch !== data.mismatch ||
+        wrongCounts.rev !== data.rev) {
       var counts = {};
       (data.albums || []).forEach(function (a) {
         if (a.artist && wrongRelease(a)) counts[a.artist.foreignArtistId] = (counts[a.artist.foreignArtistId] || 0) + 1;
       });
-      wrongCounts = { albums: data.albums, verdicts: data.verdicts, mismatch: data.mismatch, counts: counts };
+      wrongCounts = { albums: data.albums, verdicts: data.verdicts, mismatch: data.mismatch, rev: data.rev, counts: counts };
     }
     return wrongCounts.counts;
   }
@@ -4835,15 +4865,18 @@
   var isFiles = {};
   var isReloadAt = 0;
 
+  // A failed request is tried again after 15s (or when the results change), not on every redraw.
   function searchFiles(albumId, rows) {
     var c = isFiles[albumId];
-    if (c && (c.loading || c.rows === rows)) return c.res;
+    if (c && (c.loading || (c.rows === rows && !(c.failedAt && Date.now() - c.failedAt > 15000)))) return c.res;
     if (!rows) { if (c) c.rows = 0; return c ? c.res : null; }
-    c = isFiles[albumId] = { rows: rows, loading: true, res: c ? c.res : null };
+    c = isFiles[albumId] = { rows: rows, loading: true, failedAt: 0, res: c ? c.res : null };
     pluginApi('search-files?albumId=' + albumId).then(okOrThrow)
       .then(function (r) { return r.json(); })
-      .then(function (j) { c.res = j; })
-      .catch(function () { c.rows = -1; })
+      .then(function (j) { c.res = j; }, function (e) {
+        c.failedAt = Date.now();
+        if (window.console) console.warn('[AlbumManager] search files', e);
+      })
       .then(function () { c.loading = false; schedule(); });
     return c.res;
   }
@@ -4914,7 +4947,12 @@
     var panel = box && box.querySelector(':scope > .av-is');
     var sp = box && reactProps(box, function (x) { return x.searchPayload && typeof x.searchPayload === 'object'; });
     var albumId = sp && sp.searchPayload.albumId;
-    if (!albumId) { if (panel) panel.remove(); return; }
+    if (!albumId) {
+      if (panel) panel.remove();
+      // Closed: the next search of the same album fetches its files again, even with as many results.
+      if (!box) isFiles = {};
+      return;
+    }
     ensureStyle();
     var trs = Array.prototype.slice.call(box.parentNode.querySelectorAll('tbody tr'));
     var res = searchFiles(albumId, trs.length);

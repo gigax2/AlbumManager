@@ -23,6 +23,9 @@ namespace Lidarr.Plugin.AlbumManager.Rules
             public List<string> Formats;
             public bool DiscFolder;
             public DateTime At;
+
+            // The file names' words, worked out on the first request (the window asks again as results change).
+            public List<List<string>> SongWords;
         }
 
         public static void Record(int albumId, string guid, string folder, List<string> songs, List<string> formats, bool discFolder)
@@ -71,6 +74,11 @@ namespace Lidarr.Plugin.AlbumManager.Rules
             result.TrackCount = tracks.Count;
             result.Media = tracks.GroupBy(t => t.MediumNumber).OrderBy(g => g.Key).Select(g => g.Count()).ToList();
 
+            // Each title's words once for all results; longer titles are matched first ("Song (Live)" before "Song").
+            var titles = tracks.Select(t => new Title { Track = t, Words = TrackMatch.Words(t.Title) })
+                .OrderByDescending(x => x.Words.Count).ToList();
+            var multiDisc = result.Media.Count > 1;
+
             var since = DateTime.UtcNow - Keep;
             var prefix = albumId + "|";
             foreach (var pair in Entries)
@@ -81,16 +89,22 @@ namespace Lidarr.Plugin.AlbumManager.Rules
                     continue;
                 }
 
-                result.Results[pair.Key.Substring(prefix.Length)] = Compare(e, tracks);
+                result.Results[pair.Key.Substring(prefix.Length)] = Compare(e, tracks, titles, multiDisc);
             }
 
             return result;
         }
 
+        private sealed class Title
+        {
+            public Track Track;
+            public List<string> Words;
+        }
+
         // The files against the release's tracks (or, for a disc folder of a multi-disc release, against
         // the disc with as many tracks that fits best): a track counts as found when its title's words
-        // appear in a file name. Each file is used once, longer titles first ("Song (Live)" before "Song").
-        private static SearchFilesItem Compare(Entry e, List<Track> tracks)
+        // appear in a file name. Each file is used once, in the order of `titles`.
+        private static SearchFilesItem Compare(Entry e, List<Track> tracks, List<Title> titles, bool multiDisc)
         {
             var item = new SearchFilesItem
             {
@@ -99,36 +113,39 @@ namespace Lidarr.Plugin.AlbumManager.Rules
                 Formats = e.Formats
             };
 
-            // A disc folder with as many files as one disc of a multi-disc release: compared with those discs.
-            var candidates = new List<(int Disc, List<Track> Tracks)>();
-            if (e.DiscFolder && e.Songs.Count != tracks.Count)
+            // A disc folder with as many files as one disc of a multi-disc release: compared with those
+            // discs. 0: the whole release.
+            var candidates = new List<int>();
+            if (e.DiscFolder && e.Songs.Count != tracks.Count && multiDisc)
             {
-                var discs = tracks.GroupBy(t => t.MediumNumber).ToList();
-                if (discs.Count > 1)
-                {
-                    candidates.AddRange(discs.Where(g => g.Count() == e.Songs.Count).Select(g => (g.Key, g.ToList())));
-                }
+                candidates.AddRange(tracks.GroupBy(t => t.MediumNumber).Where(g => g.Count() == e.Songs.Count).Select(g => g.Key));
             }
 
             if (candidates.Count == 0)
             {
-                candidates.Add((0, tracks));
+                candidates.Add(0);
             }
 
-            var files = e.Songs.Select(TrackMatch.Words).ToList();
+            var files = e.SongWords ??= e.Songs.Select(TrackMatch.Words).ToList();
             List<string> bestMissing = null;
             HashSet<int> bestUsed = null;
-            foreach (var (disc, list) in candidates)
+            foreach (var disc in candidates)
             {
                 var used = new HashSet<int>();
                 var missing = new HashSet<int>();
-                foreach (var t in list.OrderByDescending(t => TrackMatch.Words(t.Title).Count))
+                var count = 0;
+                foreach (var title in titles)
                 {
-                    var words = TrackMatch.Words(t.Title);
-                    var file = words.Count == 0 ? -1 : Enumerable.Range(0, files.Count).FirstOrDefault(i => !used.Contains(i) && Contains(files[i], words), -1);
+                    if (disc != 0 && title.Track.MediumNumber != disc)
+                    {
+                        continue;
+                    }
+
+                    count++;
+                    var file = title.Words.Count == 0 ? -1 : Enumerable.Range(0, files.Count).FirstOrDefault(i => !used.Contains(i) && Contains(files[i], title.Words), -1);
                     if (file < 0)
                     {
-                        missing.Add(t.Id);
+                        missing.Add(title.Track.Id);
                     }
                     else
                     {
@@ -136,12 +153,12 @@ namespace Lidarr.Plugin.AlbumManager.Rules
                     }
                 }
 
-                if (bestMissing == null || list.Count - missing.Count > item.Matched)
+                if (bestMissing == null || count - missing.Count > item.Matched)
                 {
                     item.Disc = disc;
-                    item.DiscTracks = list.Count;
-                    item.Matched = list.Count - missing.Count;
-                    bestMissing = list.Where(t => missing.Contains(t.Id)).Select(t => Label(t, tracks)).ToList();
+                    item.DiscTracks = count;
+                    item.Matched = count - missing.Count;
+                    bestMissing = tracks.Where(t => missing.Contains(t.Id)).Select(t => Label(t, multiDisc)).ToList();
                     bestUsed = used;
                 }
             }
@@ -151,10 +168,9 @@ namespace Lidarr.Plugin.AlbumManager.Rules
             return item;
         }
 
-        private static string Label(Track t, List<Track> all)
+        private static string Label(Track t, bool multiDisc)
         {
-            var multi = all.Select(x => x.MediumNumber).Distinct().Count() > 1;
-            return (multi ? t.MediumNumber + "-" : string.Empty) + t.AbsoluteTrackNumber.ToString("00") + " " + t.Title;
+            return (multiDisc ? t.MediumNumber + "-" : string.Empty) + t.AbsoluteTrackNumber.ToString("00") + " " + t.Title;
         }
 
         // The words of `part` appear one after another in `words`.

@@ -71,7 +71,20 @@ namespace Lidarr.Plugin.AlbumManager
             var apiIndex = path.IndexOf(ApiPrefix, StringComparison.OrdinalIgnoreCase);
             if (apiIndex >= 0)
             {
-                await ServeApiAsync(context, path.Substring(apiIndex + ApiPrefix.Length));
+                var name = path.Substring(apiIndex + ApiPrefix.Length);
+                try
+                {
+                    await ServeApiAsync(context, name);
+                }
+                catch (Exception ex) when (!context.Response.HasStarted && !context.RequestAborted.IsCancellationRequested)
+                {
+                    // This runs outside Lidarr's error handling: log it, and give the page the reason.
+                    NLog.LogManager.GetCurrentClassLogger().Error(ex, "AlbumManager: {0} failed", name);
+                    context.Response.Clear();
+                    context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+                    await WriteAsync(context, JsonSerializer.SerializeToUtf8Bytes(new { error = ex.Message }, Json), "application/json; charset=utf-8");
+                }
+
                 return;
             }
 
@@ -453,7 +466,8 @@ namespace Lidarr.Plugin.AlbumManager
                     {
                         using var copy = new MemoryStream();
                         stream.CopyTo(copy);
-                        asset = (copy.ToArray(), Gzip(copy.ToArray()));
+                        var bytes = copy.ToArray();
+                        asset = (bytes, Gzip(bytes));
                         Assets[name] = asset;
                     }
                 }

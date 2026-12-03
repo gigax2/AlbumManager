@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using NLog;
+using NzbDrone.Core.Datastore;
 using NzbDrone.Core.IndexerSearch;
 using NzbDrone.Core.Messaging.Commands;
 using NzbDrone.Core.Messaging.Events;
@@ -21,42 +22,28 @@ namespace Lidarr.Plugin.AlbumManager.Rules
 
         private readonly IReleaseRulesService _rules;
         private readonly IAlbumService _albumService;
+        private readonly IAlbumCutoffService _cutoffService;
         private readonly Logger _logger;
 
-        public SearchReleaseGuard(IReleaseRulesService rules, IAlbumService albumService, Logger logger)
+        public SearchReleaseGuard(IReleaseRulesService rules, IAlbumService albumService, IAlbumCutoffService cutoffService, Logger logger)
         {
             _rules = rules;
             _albumService = albumService;
+            _cutoffService = cutoffService;
             _logger = logger;
         }
 
         public void Handle(CommandUpdatedEvent message)
         {
             var model = message.Command;
-            if (model?.Body == null || model.Status != CommandStatus.Started)
+            if (model?.Body == null || model.Status != CommandStatus.Started ||
+                !(model.Body is AlbumSearchCommand || model.Body is ArtistSearchCommand ||
+                  model.Body is MissingAlbumSearchCommand || model.Body is CutoffUnmetAlbumSearchCommand))
             {
                 return;
             }
 
-            List<Album> albums;
-            switch (model.Body)
-            {
-                case AlbumSearchCommand c:
-                    albums = c.AlbumIds != null && c.AlbumIds.Any() ? _albumService.GetAlbums(c.AlbumIds) : null;
-                    break;
-                case ArtistSearchCommand c:
-                    albums = Monitored(_albumService.GetAlbumsByArtist(c.ArtistId));
-                    break;
-                case MissingAlbumSearchCommand c:
-                    albums = Monitored(c.ArtistId.HasValue ? _albumService.GetAlbumsByArtist(c.ArtistId.Value) : _albumService.GetAllAlbums());
-                    break;
-                case CutoffUnmetAlbumSearchCommand c:
-                    albums = Monitored(c.ArtistId.HasValue ? _albumService.GetAlbumsByArtist(c.ArtistId.Value) : _albumService.GetAllAlbums());
-                    break;
-                default:
-                    return;
-            }
-
+            // Before reading any albums: the progress updates of a running search come here too.
             if (!Handled.TryAdd(model.Id, 0))
             {
                 return;
@@ -68,13 +55,32 @@ namespace Lidarr.Plugin.AlbumManager.Rules
                 Handled.TryAdd(model.Id, 0);
             }
 
-            if (albums == null || albums.Count == 0)
-            {
-                return;
-            }
-
             try
             {
+                if (_rules.ActiveRuleCount() == 0)
+                {
+                    return;
+                }
+
+                // The albums the command searches, read as Lidarr's AlbumSearchService does (Missing:
+                // monitored albums with tracks missing; Cutoff Unmet: below the cutoff, in the whole
+                // library even when the command names an artist), so a library-wide search doesn't go
+                // through every complete album first.
+                var albums = model.Body switch
+                {
+                    AlbumSearchCommand c => c.AlbumIds != null && c.AlbumIds.Any() ? _albumService.GetAlbums(c.AlbumIds) : null,
+                    ArtistSearchCommand c => _albumService.GetAlbumsByArtist(c.ArtistId).Where(a => a.Monitored).ToList(),
+                    MissingAlbumSearchCommand c => _albumService.AlbumsWithoutFiles(SearchSpec()).Records
+                        .Where(a => !c.ArtistId.HasValue || a.ArtistId == c.ArtistId.Value).ToList(),
+                    CutoffUnmetAlbumSearchCommand => _cutoffService.AlbumsWhereCutoffUnmet(SearchSpec()).Records,
+                    _ => null
+                };
+
+                if (albums == null || albums.Count == 0)
+                {
+                    return;
+                }
+
                 var result = _rules.ApplyToAlbums(albums);
                 if (result.Changed > 0 || result.SkippedWithFiles > 0)
                 {
@@ -90,9 +96,18 @@ namespace Lidarr.Plugin.AlbumManager.Rules
             }
         }
 
-        private static List<Album> Monitored(List<Album> albums)
+        // Monitored albums of monitored artists, all on one page (as Lidarr's own search reads them).
+        private static PagingSpec<Album> SearchSpec()
         {
-            return albums.Where(a => a.Monitored).ToList();
+            var spec = new PagingSpec<Album>
+            {
+                Page = 1,
+                PageSize = 100000,
+                SortDirection = SortDirection.Ascending,
+                SortKey = "Id"
+            };
+            spec.FilterExpressions.Add(v => v.Monitored == true && v.Artist.Value.Monitored == true);
+            return spec;
         }
     }
 }

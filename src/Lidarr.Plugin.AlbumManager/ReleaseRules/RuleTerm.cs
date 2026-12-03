@@ -13,10 +13,18 @@ namespace Lidarr.Plugin.AlbumManager.Rules
         private static readonly Regex Syntax = new Regex(@"^/(.+)/([imsx]*)$", RegexOptions.Singleline | RegexOptions.Compiled);
 
         // NonBacktracking runs in linear time, so no pattern can stall rule evaluation; the timeout is a
-        // last guard. Rules run for every release of every album, so regexes are built once per term.
+        // last guard. Rules run for every release of every album, so each term is parsed (and its regex
+        // built) once.
         private static readonly TimeSpan Timeout = TimeSpan.FromMilliseconds(200);
-        private static readonly ConcurrentDictionary<string, Regex> Cache = new ConcurrentDictionary<string, Regex>();
+        private static readonly ConcurrentDictionary<string, Parsed> Cache = new ConcurrentDictionary<string, Parsed>();
         private static readonly ConcurrentDictionary<string, bool> Warned = new ConcurrentDictionary<string, bool>();
+
+        // Plain text, or a regex (Regex null: one that can't be used, which matches nothing).
+        private sealed class Parsed
+        {
+            public bool Plain;
+            public Regex Regex;
+        }
 
         public static bool IsRegex(string term)
         {
@@ -49,12 +57,18 @@ namespace Lidarr.Plugin.AlbumManager.Rules
 
         public static bool Matches(string term, List<string> fields)
         {
-            if (!IsRegex(term))
+            if (term == null)
+            {
+                return false;
+            }
+
+            var parsed = Get(term);
+            if (parsed.Plain)
             {
                 return fields.Any(f => f.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0);
             }
 
-            var regex = Get(term);
+            var regex = parsed.Regex;
             if (regex == null)
             {
                 return false;
@@ -67,14 +81,19 @@ namespace Lidarr.Plugin.AlbumManager.Rules
             catch (RegexMatchTimeoutException)
             {
                 // Skip the term from now on rather than paying the timeout for every release.
-                Cache[term] = null;
+                parsed.Regex = null;
                 Warn(term, "took too long to match and is ignored");
                 return false;
             }
         }
 
-        private static Regex Get(string term)
+        private static Parsed Get(string term)
         {
+            if (Cache.TryGetValue(term, out var known))
+            {
+                return known;
+            }
+
             if (Cache.Count > 1000)
             {
                 Cache.Clear();
@@ -82,15 +101,20 @@ namespace Lidarr.Plugin.AlbumManager.Rules
 
             return Cache.GetOrAdd(term, t =>
             {
+                if (!IsRegex(t))
+                {
+                    return new Parsed { Plain = true };
+                }
+
                 try
                 {
-                    return Build(t);
+                    return new Parsed { Regex = Build(t) };
                 }
                 catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException)
                 {
                     // Saved before validation checked regexes: it matches nothing.
                     Warn(t, "is not a usable regular expression and matches nothing (" + ex.Message + ")");
-                    return null;
+                    return new Parsed();
                 }
             });
         }

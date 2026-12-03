@@ -131,7 +131,7 @@ namespace Lidarr.Plugin.AlbumManager.Rules
         ReleaseCheckResult Check(IEnumerable<Album> albums, IEnumerable<Artist> artists, ILookup<int, AlbumRelease> releasesByAlbum, IReadOnlyDictionary<int, int> trackFiles);
         SetReleaseResult SetRelease(int albumId, int releaseId, bool removeFiles = false);
         SetManagedResult SetManaged(List<int> albumIds, bool managed);
-        AlbumRelease RequiredDownloadRelease(Album album);
+        AlbumRelease RequiredDownloadRelease(Album album, Artist artist = null);
         AlbumRelease RulesPick(Album album);
     }
 
@@ -148,9 +148,9 @@ namespace Lidarr.Plugin.AlbumManager.Rules
                                        IExecute<ApplyReleaseRulesCommand>
     {
         // The connections list is read from the database on every call; rules are needed per artist
-        // and per search result, so keep it for a few seconds.
+        // and per search result, so keep it (parsed, tagged rules first) for a few seconds.
         private static readonly object DefinitionsLock = new object();
-        private static List<NotificationDefinition> _definitions;
+        private static List<(Rule Rule, HashSet<int> Tags)> _rules;
         private static DateTime _definitionsAt;
 
         private readonly INotificationFactory _notificationFactory;
@@ -744,9 +744,19 @@ namespace Lidarr.Plugin.AlbumManager.Rules
         // both cases: for managed albums the rules' pick (SearchReleaseGuard selects it before the
         // search), for albums with Automatically Switch Release off the fixed release, the only one
         // Lidarr imports for them.
-        public AlbumRelease RequiredDownloadRelease(Album album)
+        // artist: the album's artist when the caller has it (a search result does), else it is read.
+        public AlbumRelease RequiredDownloadRelease(Album album, Artist artist = null)
         {
-            var artist = _artistService.GetArtistByMetadataId(album.ArtistMetadataId);
+            if (ActiveRuleCount() == 0)
+            {
+                return null;
+            }
+
+            if (artist == null || artist.ArtistMetadataId != album.ArtistMetadataId)
+            {
+                artist = _artistService.GetArtistByMetadataId(album.ArtistMetadataId);
+            }
+
             var rules = artist == null ? new List<Rule>() : RulesFor(artist);
             if (rules.Count == 0 || rules[0].DownloadTrackCount == DownloadTrackCountMode.Off)
             {
@@ -767,21 +777,26 @@ namespace Lidarr.Plugin.AlbumManager.Rules
 
         public int ActiveRuleCount()
         {
-            return Definitions().Count;
+            return AllRules().Count;
         }
 
-        // Enabled "Release Rules (AlbumManager)" connections (cached for a few seconds, see above).
-        private List<NotificationDefinition> Definitions()
+        // Enabled "Release Rules (AlbumManager)" connections, parsed (cached for a few seconds, see above).
+        private List<(Rule Rule, HashSet<int> Tags)> AllRules()
         {
             lock (DefinitionsLock)
             {
-                if (_definitions == null || DateTime.UtcNow - _definitionsAt > TimeSpan.FromSeconds(5))
+                if (_rules == null || DateTime.UtcNow - _definitionsAt > TimeSpan.FromSeconds(5))
                 {
-                    _definitions = _notificationFactory.All().Where(d => d.Implementation == nameof(ReleaseRules) && d.OnArtistAdd).ToList();
+                    _rules = _notificationFactory.All()
+                        .Where(d => d.Implementation == nameof(ReleaseRules) && d.OnArtistAdd && d.Settings is ReleaseRulesSettings)
+                        .Select(d => (Rule: Parse(d, (ReleaseRulesSettings)d.Settings), Tags: d.Tags ?? new HashSet<int>()))
+                        .OrderByDescending(x => x.Rule.Tagged)
+                        .ThenBy(x => x.Rule.Id)
+                        .ToList();
                     _definitionsAt = DateTime.UtcNow;
                 }
 
-                return _definitions;
+                return _rules;
             }
         }
 
@@ -817,6 +832,10 @@ namespace Lidarr.Plugin.AlbumManager.Rules
             }
 
             var albumsByMetadata = albums.ToLookup(a => a.ArtistMetadataId);
+
+            // Mismatches whose files might move to the pick (same track count): how many files lack
+            // their song there is worked out at the end, with one read of the tracks for all of them.
+            var sameCount = new List<(ReleaseMismatch Mismatch, AlbumRelease From, AlbumRelease To)>();
             foreach (var artist in artists)
             {
                 var rules = RulesFor(artist);
@@ -836,11 +855,15 @@ namespace Lidarr.Plugin.AlbumManager.Rules
                     fileCounts.TryGetValue(album.Id, out var downloaded);
                     var current = releases.FirstOrDefault(r => r.Monitored);
                     var keep = downloaded > 0 && current != null ? current.TrackCount : 0;
-                    var best = Choose(rules, releases, out var fallback, keep);
+
+                    // Each release's filters once, for the pick and for the verdict.
+                    var candidates = Evaluate(rules, releases);
+                    var best = Choose(rules, candidates, out var fallback, keep);
+                    var passing = candidates.Where(c => c.Required && c.Ignored).Select(c => c.Release.Id).ToHashSet();
                     result.Albums[album.Id] = new AlbumRuleVerdict
                     {
                         PreferredReleaseId = best?.Id ?? 0,
-                        FailingReleaseIds = releases.Where(r => !Passes(rules, r)).Select(r => r.Id).ToList(),
+                        FailingReleaseIds = releases.Where(r => !passing.Contains(r.Id)).Select(r => r.Id).ToList(),
                         FilesTrackCount = keep,
                         Fallback = fallback
                     };
@@ -859,7 +882,7 @@ namespace Lidarr.Plugin.AlbumManager.Rules
                     {
                         reason = best.Id != current.Id ? "noMatch" : null;
                     }
-                    else if (!Passes(rules, current))
+                    else if (!passing.Contains(current.Id))
                     {
                         reason = "excluded";
                     }
@@ -870,47 +893,66 @@ namespace Lidarr.Plugin.AlbumManager.Rules
 
                     if (reason != null)
                     {
-                        var unmatchedFiles = best == null ? -1 : FilesWithoutSong(current, best);
-                        result.Mismatches.Add(new ReleaseMismatch
+                        // Files can't move to a release with another track count (nor without a pick).
+                        var mismatch = new ReleaseMismatch
                         {
                             AlbumId = album.Id,
                             CurrentReleaseId = current.Id,
                             PreferredReleaseId = best?.Id ?? 0,
                             Reason = reason,
-                            FilesCanMove = unmatchedFiles == 0,
-                            FilesUnmatched = Math.Max(unmatchedFiles, 0)
-                        });
+                            FilesCanMove = best != null && best.Id == current.Id
+                        };
+                        result.Mismatches.Add(mismatch);
+                        if (best != null && best.Id != current.Id && best.TrackCount == current.TrackCount)
+                        {
+                            sameCount.Add((mismatch, current, best));
+                        }
                     }
                 }
             }
 
+            CountFilesWithoutSong(sameCount);
             return result;
         }
 
-        // How many of the files on `from` have no song in `to` (0: they can all move there, see
-        // SwitchKeepingFiles); -1 when the track counts differ.
-        private int FilesWithoutSong(AlbumRelease from, AlbumRelease to)
+        // For each mismatch: how many of the files on `From` have no song in `To` (none: they can all
+        // move there, see SwitchKeepingFiles). Left as "can't move" when the releases' tracks differ in number.
+        private void CountFilesWithoutSong(List<(ReleaseMismatch Mismatch, AlbumRelease From, AlbumRelease To)> mismatches)
         {
-            if (from.Id == to.Id)
+            if (mismatches.Count == 0)
             {
-                return 0;
+                return;
             }
 
-            if (from.TrackCount != to.TrackCount)
+            var ids = mismatches.SelectMany(m => new[] { m.From.Id, m.To.Id }).Distinct().ToList();
+            var byRelease = new Dictionary<int, List<Track>>();
+            foreach (var chunk in ids.Chunk(500))
             {
-                return -1;
+                foreach (var t in _trackService.GetTracksByReleases(chunk.ToList()))
+                {
+                    if (!byRelease.TryGetValue(t.AlbumReleaseId, out var list))
+                    {
+                        byRelease[t.AlbumReleaseId] = list = new List<Track>();
+                    }
+
+                    list.Add(t);
+                }
             }
 
-            var tracks = _trackService.GetTracksByReleases(new List<int> { from.Id, to.Id });
-            var fromTracks = TrackMatch.Ordered(tracks.Where(t => t.AlbumReleaseId == from.Id));
-            var toTracks = TrackMatch.Ordered(tracks.Where(t => t.AlbumReleaseId == to.Id));
-            if (fromTracks.Count != toTracks.Count)
+            foreach (var (mismatch, from, to) in mismatches)
             {
-                return -1;
-            }
+                var fromTracks = TrackMatch.Ordered(byRelease.GetValueOrDefault(from.Id) ?? new List<Track>());
+                var toTracks = TrackMatch.Ordered(byRelease.GetValueOrDefault(to.Id) ?? new List<Track>());
+                if (fromTracks.Count != toTracks.Count)
+                {
+                    continue;
+                }
 
-            var map = TrackMatch.Map(fromTracks, toTracks);
-            return fromTracks.Count(t => t.TrackFileId > 0 && !map.ContainsKey(t.Id));
+                var map = TrackMatch.Map(fromTracks, toTracks);
+                var unmatched = fromTracks.Count(t => t.TrackFileId > 0 && !map.ContainsKey(t.Id));
+                mismatch.FilesCanMove = unmatched == 0;
+                mismatch.FilesUnmatched = unmatched;
+            }
         }
 
         // ------------------------------------------------------------------ rule evaluation
@@ -923,12 +965,6 @@ namespace Lidarr.Plugin.AlbumManager.Rules
         private static bool PassesIgnored(List<Rule> rules, List<string> fields)
         {
             return !rules.Any(rule => rule.Ignored.Any(t => Matches(t, fields)));
-        }
-
-        private static bool Passes(List<Rule> rules, AlbumRelease release)
-        {
-            var fields = Fields(release);
-            return PassesRequired(rules, fields) && PassesIgnored(rules, fields);
         }
 
         private class Rule
@@ -946,33 +982,31 @@ namespace Lidarr.Plugin.AlbumManager.Rules
         }
 
         // Rules apply like Lidarr's release profiles: untagged rules apply to every artist,
-        // tagged ones to artists sharing a tag; all applicable rules are combined.
+        // tagged ones to artists sharing a tag; all applicable rules are combined (tagged first).
         private List<Rule> RulesFor(Artist artist)
         {
             var tags = artist.Tags ?? new HashSet<int>();
-            return Definitions()
-                .Where(d => d.Tags == null || d.Tags.Count == 0 || d.Tags.Overlaps(tags))
-                .Select(d => new { d, s = d.Settings as ReleaseRulesSettings })
-                .Where(x => x.s != null)
-                .Select(x => new Rule
-                {
-                    Id = x.d.Id,
-                    Tagged = x.d.Tags != null && x.d.Tags.Count > 0,
-                    Required = Clean(x.s.Required),
-                    Ignored = Clean(x.s.Ignored),
-                    Preferred = (x.s.Preferred ?? Enumerable.Empty<KeyValuePair<string, string>>())
-                        .Where(kv => !string.IsNullOrWhiteSpace(kv.Key) && int.TryParse(kv.Value, out _))
-                        .Select(kv => new KeyValuePair<string, int>(kv.Key.Trim(), int.Parse(kv.Value)))
-                        .ToList(),
-                    TrackCount = (TrackCountPreference)x.s.TrackCount,
-                    TrackCountScore = x.s.TrackCountScore,
-                    PreferLatin = x.s.PreferLatin,
-                    LatinScore = x.s.LatinScore,
-                    DownloadTrackCount = (DownloadTrackCountMode)x.s.DownloadTrackCount
-                })
-                .OrderByDescending(r => r.Tagged)
-                .ThenBy(r => r.Id)
-                .ToList();
+            return AllRules().Where(x => x.Tags.Count == 0 || x.Tags.Overlaps(tags)).Select(x => x.Rule).ToList();
+        }
+
+        private static Rule Parse(NotificationDefinition d, ReleaseRulesSettings s)
+        {
+            return new Rule
+            {
+                Id = d.Id,
+                Tagged = d.Tags != null && d.Tags.Count > 0,
+                Required = Clean(s.Required),
+                Ignored = Clean(s.Ignored),
+                Preferred = (s.Preferred ?? Enumerable.Empty<KeyValuePair<string, string>>())
+                    .Where(kv => !string.IsNullOrWhiteSpace(kv.Key) && int.TryParse(kv.Value, out _))
+                    .Select(kv => new KeyValuePair<string, int>(kv.Key.Trim(), int.Parse(kv.Value)))
+                    .ToList(),
+                TrackCount = (TrackCountPreference)s.TrackCount,
+                TrackCountScore = s.TrackCountScore,
+                PreferLatin = s.PreferLatin,
+                LatinScore = s.LatinScore,
+                DownloadTrackCount = (DownloadTrackCountMode)s.DownloadTrackCount
+            };
         }
 
         private static List<string> Clean(IEnumerable<string> terms)
@@ -992,15 +1026,15 @@ namespace Lidarr.Plugin.AlbumManager.Rules
         //  6. Official status.
         //  7. The currently selected release (no change without a reason), then the earliest
         //     release date (usually the original edition), then the lowest id.
-        private AlbumRelease Choose(List<Rule> rules, List<AlbumRelease> releases, out string fallback, int filesTrackCount)
+        private static AlbumRelease Choose(List<Rule> rules, List<AlbumRelease> releases, out string fallback, int filesTrackCount)
         {
-            fallback = null;
-            if (releases.Count == 0)
-            {
-                return null;
-            }
+            return Choose(rules, Evaluate(rules, releases), out fallback, filesTrackCount);
+        }
 
-            var all = releases.Select(r =>
+        // Each release with its fields and whether it passes Must Contain / Must Not Contain.
+        private static List<Candidate> Evaluate(List<Rule> rules, List<AlbumRelease> releases)
+        {
+            return releases.Select(r =>
             {
                 var fields = Fields(r);
                 return new Candidate
@@ -1012,7 +1046,17 @@ namespace Lidarr.Plugin.AlbumManager.Rules
                     Latin = TrackMatch.IsLatin(r.Title)
                 };
             }).ToList();
+        }
 
+        private static AlbumRelease Choose(List<Rule> rules, List<Candidate> all, out string fallback, int filesTrackCount)
+        {
+            fallback = null;
+            if (all.Count == 0)
+            {
+                return null;
+            }
+
+            var releases = all.Select(c => c.Release).ToList();
             var pool = all.Where(c => c.Required && c.Ignored).ToList();
             if (pool.Count == 0)
             {

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using NLog;
@@ -25,6 +26,9 @@ namespace Lidarr.Plugin.AlbumManager.Rules
         };
 
         private static readonly Regex DiscFolder = new Regex(@"^(cd|disc|disk|dvd)\s*[-_.]?\s*\d+\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly ConcurrentDictionary<int, (DateTime At, List<int> PerMedium)> MediumCounts =
+            new ConcurrentDictionary<int, (DateTime At, List<int> PerMedium)>();
 
         private readonly IReleaseRulesService _rules;
         private readonly ITrackService _trackService;
@@ -61,7 +65,7 @@ namespace Lidarr.Plugin.AlbumManager.Rules
 
             try
             {
-                var release = _rules.RequiredDownloadRelease(subject.Albums[0]);
+                var release = _rules.RequiredDownloadRelease(subject.Albums[0], subject.Artist);
                 if (release == null || release.TrackCount <= 0 || release.TrackCount == list.Songs)
                 {
                     return Decision.Accept();
@@ -70,7 +74,7 @@ namespace Lidarr.Plugin.AlbumManager.Rules
                 // One disc of a multi-disc release, in a disc folder.
                 if (list.DiscFolder)
                 {
-                    var perMedium = _trackService.GetTracksByRelease(release.Id).GroupBy(t => t.MediumNumber).Select(g => g.Count()).ToList();
+                    var perMedium = TracksPerMedium(release.Id);
                     if (perMedium.Count > 1 && perMedium.Contains(list.Songs))
                     {
                         return Decision.Accept();
@@ -86,6 +90,24 @@ namespace Lidarr.Plugin.AlbumManager.Rules
             }
 
             return Decision.Accept();
+        }
+
+        // Tracks per disc of a release: asked for each disc-folder result of a search, so kept a minute.
+        private List<int> TracksPerMedium(int releaseId)
+        {
+            if (MediumCounts.TryGetValue(releaseId, out var known) && DateTime.UtcNow - known.At < TimeSpan.FromMinutes(1))
+            {
+                return known.PerMedium;
+            }
+
+            if (MediumCounts.Count > 500)
+            {
+                MediumCounts.Clear();
+            }
+
+            var perMedium = _trackService.GetTracksByRelease(releaseId).GroupBy(t => t.MediumNumber).Select(g => g.Count()).ToList();
+            MediumCounts[releaseId] = (DateTime.UtcNow, perMedium);
+            return perMedium;
         }
 
         private sealed class FileList
