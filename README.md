@@ -48,6 +48,8 @@ all pages, saved in the browser.
 - **Activity → History**: one row per album and event (click for its tracks), 20 to 250 per page.
   **Show Tracks** switches to Lidarr's list.
 - **Unmapped Files**: **Rescan Unmapped** matches unmapped files against your library again.
+- **System → Plugins**: **Restart Lidarr** next to Install, to apply plugin installs, updates and
+  removals; the page reloads once Lidarr is back.
 
 ## Release rules
 

@@ -1199,6 +1199,7 @@
       '.av-is-files.av-is-warn{background:var(--warningColor,#ffa500)}',
       '.av-is-files.av-is-bad{background:var(--dangerColor,#f05050)}',
       '.av-is-folder{display:block;max-width:70ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:var(--helpTextColor,#909293)}',
+      '.av-restart{margin-left:10px}' +
       '.av-rescan.av-busy-btn svg{animation:av-spin 1s linear infinite}.av-rescan.av-busy-btn{pointer-events:none;opacity:.7}',
       // Library entry while our Albums view is shown (see ensureSidebarItem)
       '[data-av-inactive]{border-left-color:transparent !important}',
@@ -5060,12 +5061,97 @@
       });
   }
 
+  // ---------------------------------------------------------------- System → Plugins: restart
+
+  // Plugin installs, updates and removals take effect after a restart; Lidarr only offers it in the
+  // header's menu. Restarts like that menu (POST /system/restart), then reloads the page once Lidarr
+  // is back (its start time changed), so the new plugin code runs in the browser too.
+  var restartBusy = false;
+
+  function decoratePlugins() {
+    if (relPath() !== '/system/plugins') return;
+    var install = qa('SpinnerButton-button').filter(function (b) {
+      return !b.classList.contains('av-restart') && b.textContent.trim() === 'Install';
+    })[0];
+    if (!install) return;
+    var btn = install.parentNode.querySelector('.av-restart');
+    if (!btn) {
+      ensureStyle();
+      btn = install.cloneNode(true);
+      btn.classList.add('av-restart');
+      var primary = cls('Button-primary'), plain = cls('Button-default');
+      if (primary && plain) {
+        btn.classList.remove(primary);
+        btn.classList.add(plain);
+      }
+      setFirstText(btn, 'Restart Lidarr');
+      btn.title = 'Restart Lidarr to apply plugin installs, updates and removals';
+      btn.addEventListener('click', function (e) {
+        e.preventDefault();
+        confirmRestart();
+      });
+      install.parentNode.insertBefore(btn, install.nextSibling);
+    }
+    if (btn.disabled !== restartBusy) btn.disabled = restartBusy;
+    var spin = cls('SpinnerButton-isSpinning');
+    if (spin && btn.classList.contains(spin) !== restartBusy) btn.classList.toggle(spin, restartBusy);
+  }
+
+  function confirmRestart() {
+    if (restartBusy) return;
+    openDialog({
+      title: 'Restart Lidarr',
+      body: '<p>Restart Lidarr now? Running tasks such as searches and imports stop; this page reloads ' +
+        'when Lidarr is back.</p>',
+      foot: actionButton('cancel', 'Cancel', 'default') + actionButton('restart', 'Restart', 'danger'),
+      focus: ['[data-action="restart"]'],
+      onAction: function (action, dlg) {
+        dlg.close();
+        if (action === 'restart') restartLidarr();
+      }
+    });
+  }
+
+  function restartLidarr() {
+    restartBusy = true;
+    decoratePlugins();
+    var startedAt = null;
+    var deadline = Date.now() + 5 * 60 * 1000;
+    function status() {
+      return api('GET', '/system/status').then(function (r) { return r.json(); });
+    }
+    function fail(text) {
+      restartBusy = false;
+      decoratePlugins();
+      toast('Restart: ' + text, 'error');
+    }
+    function poll() {
+      if (Date.now() > deadline) { fail('Lidarr isn\'t back after 5 minutes; reload the page once it is.'); return; }
+      status()
+        .then(function (s) {
+          if (s.startTime !== startedAt) location.reload();
+          else setTimeout(poll, 2000);
+        })
+        .catch(function () { setTimeout(poll, 2000); });
+    }
+    status()
+      .then(function (s) {
+        startedAt = s.startTime;
+        return api('POST', '/system/restart');
+      })
+      .then(function () {
+        toast('Lidarr is restarting…', 'ok');
+        setTimeout(poll, 3000);
+      })
+      .catch(function (e) { fail(e.message || String(e)); });
+  }
+
   var DECORATORS = [
     ensureSidebarItem, injectViewMenuItem, decorateArtistIndex,
     decorateArtistPage, decorateArtistHeader,
     decorateAlbumHeader, decorateAlbumTracks, decorateAlbumToolbar, openPendingInteractive,
     decorateEditRelease, decorateAutoSwitch, decorateManualImport, decorateInteractiveSearch,
-    decorateWanted, decorateUnmapped, decorateHistory,
+    decorateWanted, decorateUnmapped, decorateHistory, decoratePlugins,
     decorateRulesForm, decorateRulesLinks, decorateHideIcons
   ];
 
