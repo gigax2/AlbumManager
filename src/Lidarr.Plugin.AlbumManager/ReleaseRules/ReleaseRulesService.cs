@@ -1,3 +1,4 @@
+using Lidarr.Plugin.AlbumManager.Playlists;
 using NLog;
 using NzbDrone.Common.Instrumentation.Extensions;
 using NzbDrone.Core.ArtistStats;
@@ -164,6 +165,7 @@ namespace Lidarr.Plugin.AlbumManager.Rules
         private readonly IDeleteMediaFiles _deleteMediaFiles;
         private readonly IConfigService _configService;
         private readonly IManageCommandQueue _commandQueue;
+        private readonly IPlaylistStore _playlists;
         private readonly Logger _logger;
 
         public ReleaseRulesService(INotificationFactory notificationFactory,
@@ -177,9 +179,11 @@ namespace Lidarr.Plugin.AlbumManager.Rules
                                    IConfigService configService,
                                    IManageCommandQueue commandQueue,
                                    IEventAggregator eventAggregator,
+                                   IPlaylistStore playlists,
                                    Logger logger)
         {
             _commandQueue = commandQueue;
+            _playlists = playlists;
             _statistics = statistics;
             _deleteMediaFiles = deleteMediaFiles;
             _configService = configService;
@@ -301,7 +305,7 @@ namespace Lidarr.Plugin.AlbumManager.Rules
             }
 
             var keep = filesRelease != null && _mediaFileService.GetFilesByAlbum(album.Id).Count > 0 ? filesRelease.TrackCount : 0;
-            return Choose(rules, releases, out _, keep)?.Id == selected.Id;
+            return Choose(rules, ForPlaylists(album, artist, releases), out _, keep)?.Id == selected.Id;
         }
 
         public void Execute(ApplyReleaseRulesCommand message)
@@ -423,7 +427,12 @@ namespace Lidarr.Plugin.AlbumManager.Rules
                 return result;
             }
 
-            foreach (var album in albums)
+            var list = albums.ToList();
+            var releasesOf = list.Where(a => a.AnyReleaseOk).GroupBy(a => a.Id)
+                .ToDictionary(g => g.Key, g => _releaseService.GetReleasesByAlbum(g.Key));
+            var limits = PlaylistReleases.Limits(_playlists, _trackService,
+                list.Where(a => a.AnyReleaseOk).Select(a => (a, artist, releasesOf[a.Id])));
+            foreach (var album in list)
             {
                 result.Checked++;
 
@@ -434,7 +443,7 @@ namespace Lidarr.Plugin.AlbumManager.Rules
                     continue;
                 }
 
-                var releases = _releaseService.GetReleasesByAlbum(album.Id);
+                var releases = releasesOf[album.Id];
                 if (releases.Count < 2)
                 {
                     continue;
@@ -442,7 +451,7 @@ namespace Lidarr.Plugin.AlbumManager.Rules
 
                 var downloaded = _mediaFileService.GetFilesByAlbum(album.Id).Count;
                 var selected = releases.FirstOrDefault(r => r.Monitored);
-                var choice = Choose(rules, releases, out var fallback, downloaded > 0 && selected != null ? selected.TrackCount : 0);
+                var choice = Choose(rules, limits.Within(album.Id, releases), out var fallback, downloaded > 0 && selected != null ? selected.TrackCount : 0);
                 if (fallback != null)
                 {
                     result.NoMatch++;
@@ -772,8 +781,12 @@ namespace Lidarr.Plugin.AlbumManager.Rules
             var artist = _artistService.GetArtistByMetadataId(album.ArtistMetadataId);
             var rules = artist == null ? new List<Rule>() : RulesFor(artist);
             var releases = rules.Count == 0 ? new List<AlbumRelease>() : _releaseService.GetReleasesByAlbum(album.Id);
-            return releases.Count == 0 ? null : Choose(rules, releases, out _, 0);
+            return releases.Count == 0 ? null : Choose(rules, ForPlaylists(album, artist, releases), out _, 0);
         }
+
+        // The releases of one album the rules choose among (PlaylistReleases).
+        private List<AlbumRelease> ForPlaylists(Album album, Artist artist, List<AlbumRelease> releases) =>
+            PlaylistReleases.Limits(_playlists, _trackService, new[] { (album, artist, releases) }).Within(album.Id, releases);
 
         public int ActiveRuleCount()
         {
@@ -836,14 +849,12 @@ namespace Lidarr.Plugin.AlbumManager.Rules
             // Mismatches whose files might move to the pick (same track count): how many files lack
             // their song there is worked out at the end, with one read of the tracks for all of them.
             var sameCount = new List<(ReleaseMismatch Mismatch, AlbumRelease From, AlbumRelease To)>();
-            foreach (var artist in artists)
+            var ruled = artists.Where(a => RulesFor(a).Count > 0).ToList();
+            var limits = PlaylistReleases.Limits(_playlists, _trackService,
+                ruled.SelectMany(a => albumsByMetadata[a.ArtistMetadataId].Select(album => (album, a, releasesByAlbum[album.Id].ToList()))));
+            foreach (var artist in ruled)
             {
                 var rules = RulesFor(artist);
-                if (rules.Count == 0)
-                {
-                    continue;
-                }
-
                 foreach (var album in albumsByMetadata[artist.ArtistMetadataId])
                 {
                     var releases = releasesByAlbum[album.Id].ToList();
@@ -858,7 +869,8 @@ namespace Lidarr.Plugin.AlbumManager.Rules
 
                     // Each release's filters once, for the pick and for the verdict.
                     var candidates = Evaluate(rules, releases);
-                    var best = Choose(rules, candidates, out var fallback, keep);
+                    var among = limits.Within(album.Id, releases).Select(r => r.Id).ToHashSet();
+                    var best = Choose(rules, candidates.Where(c => among.Contains(c.Release.Id)).ToList(), out var fallback, keep);
                     var passing = candidates.Where(c => c.Required && c.Ignored).Select(c => c.Release.Id).ToHashSet();
                     result.Albums[album.Id] = new AlbumRuleVerdict
                     {

@@ -53,6 +53,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                                    IHandle<AlbumAddedEvent>,
                                    IHandle<AlbumDeletedEvent>,
                                    IHandle<AlbumEditedEvent>,
+                                   IHandle<AlbumUpdatedEvent>,
                                    IHandle<AlbumInfoRefreshedEvent>,
                                    IHandle<ProviderDeletedEvent<IImportList>>
     {
@@ -511,6 +512,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public void Handle(AlbumAddedEvent message) => Later();
         public void Handle(AlbumDeletedEvent message) => Later();
         public void Handle(AlbumEditedEvent message) => Later();
+
+        // A release switched with its files moved along (the release rules) publishes only this.
+        public void Handle(AlbumUpdatedEvent message) => Later();
         public void Handle(AlbumInfoRefreshedEvent message) => Later();
 
         // An import list deleted: its playlists go at the next look (Refresh → DropOrphans).

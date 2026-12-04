@@ -175,6 +175,9 @@ length), the page says so. Add runs as a Lidarr task (System → Tasks); nothing
 - otherwise Lidarr searches the whole album with its indexers; when a playlist-only album comes in
   whole, its tracks no playlist has are deleted again.
 
+For playlist-only albums the release rules choose only among the releases with the most of the
+album's playlist songs, so they don't move such an album to a release without them.
+
 Each song shows its state (queued, searching, downloading, importing, album search, failed). slskd
 saves to a folder Lidarr sees under another path? Add a Remote Path Mapping (Settings → Download
 Clients).
