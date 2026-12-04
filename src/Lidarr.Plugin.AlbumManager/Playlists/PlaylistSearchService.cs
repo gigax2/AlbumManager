@@ -22,6 +22,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
     // track without a file).
     public class SearchPlaylistSongsCommand : Command
     {
+        // Empty: all playlists (Wanted → Playlist Songs).
         public string PlaylistId { get; set; }
 
         // Spotify ids of the songs; empty: every Missing song of the playlist.
@@ -100,7 +101,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public void Execute(SearchPlaylistSongsCommand message)
         {
             var wanted = (message.TrackIds ?? new List<string>()).ToHashSet();
-            var songs = _store.Read(d => d.Playlists.Where(p => p.SpotifyId == message.PlaylistId).SelectMany(p => p.Tracks)
+            var songs = _store.Read(d => d.Playlists.Where(p => string.IsNullOrEmpty(message.PlaylistId) || p.SpotifyId == message.PlaylistId).SelectMany(p => p.Tracks)
                 .Where(t => CanSearch(t) && (wanted.Count == 0 || wanted.Contains(t.SpotifyId)))
                 .GroupBy(t => t.TrackId).Select(g => g.First())
                 .Select(t => new PlaylistEntry
@@ -549,7 +550,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             if (track != null && track.TrackFileId > 0)
             {
                 d.Imported = true;
-                SetState(d.Song.SpotifyId, SearchState.Importing, $"Imported (from {d.Current.Username})");
+                SetState(d.Song.SpotifyId, SearchState.Imported, $"Imported (from {d.Current.Username})");
                 return;
             }
 

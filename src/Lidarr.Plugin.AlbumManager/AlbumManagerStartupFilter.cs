@@ -372,6 +372,11 @@ namespace Lidarr.Plugin.AlbumManager
                     payload = playlist;
                     break;
 
+                // Wanted → Playlist Songs (?kind=wanted) and Activity → Queue (?kind=activity).
+                case "playlist-songs" when !post:
+                    payload = _services.GetRequiredService<Playlists.IPlaylistService>().Songs(context.Request.Query["kind"].ToString());
+                    break;
+
                 // Sync: Lidarr's Import List Sync for our lists (all, or { listId }).
                 case "playlists-sync" when post:
                     PlaylistSyncRequest syncRequest;

@@ -46,6 +46,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public const string Downloading = "downloading";
         public const string Importing = "importing";
 
+        // The track has the downloaded file (checked after Lidarr's import).
+        public const string Imported = "imported";
+
         // Not on slskd: Lidarr's search for the whole album was started.
         public const string AlbumSearch = "albumSearch";
         public const string Failed = "failed";

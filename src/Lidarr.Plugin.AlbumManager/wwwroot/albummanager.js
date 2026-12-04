@@ -72,7 +72,9 @@
       // The Library shows Lidarr's "Monitored Only" filter because of the Unmonitored hide filter.
       hideLibrarySet: false,
       // Library → Playlists, a playlist's songs: sort and status filter.
-      plSortKey: 'position', plSortDir: 'asc', plFilter: 'all'
+      plSortKey: 'position', plSortDir: 'asc', plFilter: 'all',
+      // Wanted → Playlist Songs: the same, for the songs of all playlists.
+      plwSortKey: 'playlist', plwSortDir: 'asc', plwFilter: 'all'
     };
     try {
       var s = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}');
@@ -189,7 +191,7 @@
   // Our own nodes: never taken for Lidarr's (some carry its classes), and DOM changes inside them
   // don't need a sync.
   var OWN_NODES = '#av-root, #av-pl-root, .av-menu, .av-modal-bg, #av-toasts, .av-artist-rel, .av-artist-auto, .av-wanted-auto, ' +
-    '.av-relnote, .av-edit-proxy, .av-hdr, .av-hfilters, .av-rr-info, .av-mi, .av-mi-fit, .av-is, .av-is-files, .av-is-folder, .av-dl-ext, .av-ibadge, .av-auto-note, #av-hist, #av-hist-btn';
+    '.av-relnote, .av-edit-proxy, .av-hdr, .av-hfilters, .av-rr-info, .av-mi, .av-mi-fit, .av-is, .av-is-files, .av-is-folder, .av-dl-ext, .av-ibadge, .av-auto-note, #av-hist, #av-hist-btn, #av-plq, .av-side-child';
 
   function notOurs(el) {
     return !el.closest(OWN_NODES);
@@ -2612,7 +2614,7 @@
     });
 
     // Our Albums view or Playlists page: Lidarr's Library entry isn't the active one.
-    var ours = (isLibrary() && isOurView()) || isPlaylistsPage();
+    var ours = (isLibrary() && isOurView()) || isPlPage();
     if (ours !== libItem.hasAttribute('data-av-inactive')) {
       if (ours) libItem.setAttribute('data-av-inactive', ''); else libItem.removeAttribute('data-av-inactive');
     }
@@ -5192,10 +5194,25 @@
     filter: '<svg viewBox="0 0 512 512" width="1em" height="1em"><path fill="currentColor" d="M3.9 54.9C10.5 40.9 24.5 32 40 32l432 0c15.5 0 29.5 8.9 36.1 22.9s4.6 30.5-5.2 42.5L320 320.9 320 448c0 12.1-6.8 23.2-17.7 28.6s-23.8 4.3-33.5-3l-64-48c-8.1-6-12.8-15.5-12.8-25.6l0-79.1L9 97.3C-.7 85.4-2.8 68.8 3.9 54.9z"/></svg>'
   };
 
-  var pl = { overview: null, detail: null, detailId: null, loading: false, again: false, error: null, loadedAt: 0, busy: {}, timer: 0, path: '' };
+  var pl = { overview: null, detail: null, detailId: null, wanted: false, songs: null, loading: false, again: false, error: null, loadedAt: 0, busy: {}, timer: 0, path: '' };
 
   function isPlaylistsPage() {
     return /^\/playlists(\/|$)/.test(relPath());
+  }
+
+  // Wanted → Playlist Songs (/wanted/playlists): the songs of all playlists that aren't downloaded,
+  // on the same page frame as the playlists (pl.wanted).
+  function isWantedSongsPage() {
+    return /^\/wanted\/playlists\/?$/.test(relPath());
+  }
+
+  function isPlPage() {
+    return isPlaylistsPage() || isWantedSongsPage();
+  }
+
+  // Prefs of the song table shown: a playlist's (pl…) or Wanted's (plw…).
+  function plPref(name) {
+    return (pl.wanted ? 'plw' : 'pl') + name;
   }
 
   function plPathId() {
@@ -5245,6 +5262,58 @@
     if (activeItem) item.classList.toggle(activeItem, on);
     if (activeParent) a.classList.toggle(activeParent, on);
     if (activeLink) a.classList.toggle(activeLink, on);
+  }
+
+  // Sidebar: "Playlist Songs" below Wanted's Missing and Cutoff Unmet. Lidarr shows Wanted's entries
+  // only on its own Wanted pages (on ours it opens Library's): there they are put in as well.
+  var WANTED_CHILDREN = [['/wanted/missing', 'Missing'], ['/wanted/cutoffunmet', 'Cutoff Unmet'], ['/wanted/playlists', 'Playlist Songs']];
+
+  function ensureWantedSidebarChild() {
+    var sidebar = q('PageSidebar-sidebar');
+    var itemCls = cls('PageSidebarItem-item');
+    var childCls = cls('PageSidebarItem-childLink');
+    var linkCls = cls('PageSidebarItem-link');
+    if (!sidebar || !itemCls || !childCls || !linkCls) return;
+    var parentLink = Array.prototype.filter.call(sidebar.querySelectorAll('a[href="' + urlBase + '/wanted/missing"]'), function (a) {
+      return !a.classList.contains(childCls) && !a.closest('.av-side-child');
+    })[0];
+    var item = parentLink && parentLink.closest('.' + itemCls);
+    if (!item) return;
+    var on = isWantedSongsPage();
+    var activeItem = cls('PageSidebarItem-isActiveItem');
+    var activeParent = cls('PageSidebarItem-isActiveParentLink');
+    var activeLink = cls('PageSidebarItem-isActiveLink');
+    var noIcon = cls('PageSidebarItem-noIcon');
+    var lidarrOwn = item.querySelectorAll(':scope > .' + itemCls + ':not(.av-side-child) > a.' + childCls).length > 0;
+    // Wanted open: Lidarr's entries (its pages) or all ours (our page); closed: none.
+    var want = on && !lidarrOwn ? WANTED_CHILDREN : lidarrOwn ? WANTED_CHILDREN.slice(2) : [];
+    var have = item.querySelectorAll(':scope > .av-side-child');
+    // React adds Lidarr's entries after ours when Wanted opens: ours go back to the end.
+    if (have.length !== want.length || (have.length && item.lastElementChild !== have[have.length - 1]) ||
+        Array.prototype.some.call(have, function (el, i) { return el.getAttribute('data-av-path') !== want[i][0]; })) {
+      Array.prototype.forEach.call(have, function (el) { el.remove(); });
+      want.forEach(function (w) {
+        var div = document.createElement('div');
+        div.className = itemCls + ' av-side-child';
+        div.setAttribute('data-av-path', w[0]);
+        div.innerHTML = '<a class="' + [childCls, linkCls, cls('Link-link'), cls('Link-to')].filter(Boolean).join(' ') + '" href="' + esc(urlBase + w[0]) + '"><span class="' + (noIcon || '') + '">' + esc(w[1]) + '</span></a>';
+        div.firstChild.addEventListener('click', function (e) {
+          if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey) return;
+          e.preventDefault();
+          if (relPath() !== w[0]) navigate(w[0]);
+        });
+        item.appendChild(div);
+      });
+    }
+    Array.prototype.forEach.call(item.querySelectorAll(':scope > .av-side-child > a'), function (a) {
+      if (activeLink) a.classList.toggle(activeLink, on && a.getAttribute('href') === urlBase + '/wanted/playlists');
+    });
+    // On our page Wanted is the open entry; elsewhere Lidarr's own state is left alone.
+    if (on || item.hasAttribute('data-av-act')) {
+      if (on) item.setAttribute('data-av-act', ''); else item.removeAttribute('data-av-act');
+      if (activeItem) item.classList.toggle(activeItem, on);
+      if (activeParent) parentLink.classList.toggle(activeParent, on);
+    }
   }
 
   function plButton(id, icon, label, tip) {
@@ -5315,6 +5384,21 @@
       '#av-pl-table th{cursor:pointer;user-select:none}',
       '#av-pl-table th .av-arrow{margin-left:6px;font-size:10px}',
       '.av-pl-shown{margin-bottom:8px;font-size:13px;color:var(--helpTextColor,#909293)}',
+      '#av-plq{margin-bottom:20px}',
+      '#av-plq:empty{display:none}',
+      '#av-plq .av-plq-head{display:flex;align-items:baseline;gap:12px;margin-bottom:6px;font-size:16px}',
+      '#av-plq .av-plq-head > a{margin-left:auto;font-size:13px}',
+      '#av-plq .av-plq-wrap{overflow-x:auto}',
+      '#av-plq .av-plq-table{width:100%;border-collapse:collapse;font-size:14px}',
+      '#av-plq th{padding:8px;text-align:left;font-weight:bold;white-space:nowrap}',
+      '#av-plq td{padding:8px;border-top:1px solid var(--borderColor,#555);line-height:1.5;white-space:nowrap;max-width:300px;overflow:hidden;text-overflow:ellipsis}',
+      '#av-plq tbody tr:hover{background-color:var(--tableRowHoverBackgroundColor,rgba(255,255,255,.05))}',
+      '#av-plq a{color:var(--linkColor,#5d9cec);text-decoration:none;cursor:pointer}',
+      '#av-plq a:hover{text-decoration:underline}',
+      '#av-plq .av-dl{color:#fff;max-width:280px}',
+      '#av-plq .av-dl > span:last-child{overflow:hidden;text-overflow:ellipsis}',
+      '#av-plq .av-plq-done{color:var(--successColor,#27c24c);font-size:13px}',
+      '#av-plq .av-plq-more{margin-top:6px;font-size:13px}',
       '@media (max-width:768px){#av-pl-body{padding:10px}#av-pl-root .av-pl-btn > div{display:none}' +
         '.av-pl-head{flex-direction:column;align-items:flex-start}.av-pl-cover.av-pl-big{width:120px;height:120px}.av-pl-big-title{font-size:24px}}'
     ];
@@ -5346,7 +5430,8 @@
     var path = relPath();
     if (path !== pl.path) {
       pl.path = path;
-      pl.detailId = plPathId();
+      pl.wanted = isWantedSongsPage();
+      pl.detailId = pl.wanted ? null : plPathId();
       if (pl.detail && pl.detail.spotifyId !== pl.detailId) pl.detail = null;
       document.getElementById('av-pl-body').scrollTop = 0;
       plRender();
@@ -5355,7 +5440,7 @@
     if (!pl.timer) {
       // Keeps the counts current while the page is open (imports, syncs).
       pl.timer = setInterval(function () {
-        var active = pl.detail && pl.detail.tracks.some(plSearching);
+        var active = pl.wanted ? pl.songs && pl.songs.some(plSearching) : pl.detail && pl.detail.tracks.some(plSearching);
         if (!document.hidden && Date.now() - pl.loadedAt > (active ? 4000 : 25000)) plLoad();
       }, 5000);
     }
@@ -5363,7 +5448,7 @@
 
   // Lidarr titles the page it thinks is shown ("MIA - Lidarr", its not-found page): ours instead.
   function plTitle() {
-    var name = pl.detailId ? (pl.detail && pl.detail.name) || 'Playlist' : 'Playlists';
+    var name = pl.wanted ? 'Playlist Songs' : pl.detailId ? (pl.detail && pl.detail.name) || 'Playlist' : 'Playlists';
     var suffix = / - [^-]+$/.exec(document.title);
     var title = name + (suffix ? suffix[0] : ' - Lidarr');
     if (document.title !== title) document.title = title;
@@ -5383,6 +5468,19 @@
     pl.loading = true;
     pl.again = false;
     var id = pl.detailId;
+    var wanted = pl.wanted;
+    if (wanted) {
+      pluginApi('playlist-songs?kind=wanted').then(okOrThrow).then(function (r) { return r.json(); })
+        .then(function (j) { pl.songs = j.songs; pl.error = null; })
+        .catch(function (e) { pl.error = e.message || String(e); })
+        .then(function () {
+          pl.loading = false;
+          pl.loadedAt = Date.now();
+          if (pl.again || !pl.wanted) { if (isPlPage()) plLoad(); return; }
+          if (isWantedSongsPage()) plRender();
+        });
+      return;
+    }
     var calls = [pluginApi('playlists').then(okOrThrow).then(function (r) { return r.json(); })];
     if (id) calls.push(pluginApi('playlist?id=' + encodeURIComponent(id)).then(function (r) {
       if (r.status === 404) return null;
@@ -5397,7 +5495,7 @@
     }).then(function () {
       pl.loading = false;
       pl.loadedAt = Date.now();
-      if (pl.again || id !== pl.detailId) { if (isPlaylistsPage()) plLoad(); return; }
+      if (pl.again || id !== pl.detailId || pl.wanted) { if (isPlPage()) plLoad(); return; }
       if (isPlaylistsPage()) plRender();
     });
   }
@@ -5405,6 +5503,7 @@
   function plRender() {
     var root = document.getElementById('av-pl-root');
     if (!root) return;
+    if (pl.wanted) { plRenderWanted(root); return; }
     var detail = !!pl.detailId;
     root.querySelector('.av-pl-toolbar').innerHTML =
       '<div class="av-pl-tb">' +
@@ -5421,8 +5520,13 @@
     if (addBtn && !(pl.detail && pl.detail.tracks.some(function (t) { return t.canAdd; }))) addBtn.classList.add('av-pl-disabled');
     var searchBtn = root.querySelector('#av-pl-search');
     if (searchBtn && !(pl.detail && pl.detail.tracks.some(function (t) { return t.canSearch && !plSearching(t); }))) searchBtn.classList.add('av-pl-disabled');
+    plRenderBody(root, detail ? plDetailHtml() : plOverviewHtml());
+  }
+
+  // Busy buttons, the filter's state, the title and the page body (keeping its scroll position).
+  function plRenderBody(root, html) {
     var filterBtn = root.querySelector('#av-pl-filter');
-    if (filterBtn) filterBtn.classList.toggle('av-pl-active', prefs.plFilter !== 'all');
+    if (filterBtn) filterBtn.classList.toggle('av-pl-active', prefs[plPref('Filter')] !== 'all');
     Object.keys(pl.busy).forEach(function (k) {
       var b = root.querySelector('#av-pl-' + k);
       if (b && pl.busy[k]) b.classList.add('av-pl-busy');
@@ -5430,8 +5534,41 @@
     plTitle();
     var body = document.getElementById('av-pl-body');
     var top = body.scrollTop;
-    body.innerHTML = detail ? plDetailHtml() : plOverviewHtml();
+    body.innerHTML = html;
     body.scrollTop = top;
+  }
+
+  function plRenderWanted(root) {
+    var songs = pl.songs || [];
+    root.querySelector('.av-pl-toolbar').innerHTML =
+      '<div class="av-pl-tb">' +
+        plButton('av-pl-search', 'search', 'Search Missing', 'Download every Missing song of all playlists: each on its own from slskd, else the whole album through your indexers (keeping only the playlist songs of a playlist-only album)') +
+        plButton('av-pl-add', 'add', 'Add Missing', 'Add the albums (and new artists) of all songs not in Lidarr: unmonitored, tagged "playlist", with their list\'s root folder and profiles. Nothing is searched.') +
+      '</div>' +
+      '<div class="av-pl-tb">' + plButton('av-pl-playlists', 'playlists', 'Playlists', 'Library → Playlists') +
+        '<div class="av-pl-sep"></div>' + plButton('av-pl-sort', 'sort', 'Sort') + plButton('av-pl-filter', 'filter', 'Filter') +
+      '</div>';
+    if (!songs.some(function (t) { return t.canAdd; })) root.querySelector('#av-pl-add').classList.add('av-pl-disabled');
+    if (!songs.some(function (t) { return t.canSearch && !plSearching(t); })) root.querySelector('#av-pl-search').classList.add('av-pl-disabled');
+    plRenderBody(root, plWantedHtml());
+  }
+
+  function plWantedHtml() {
+    if (!pl.songs) {
+      return pl.error ? plNote('Unable to load the playlist songs: ' + esc(pl.error), 'danger') : '<div class="av-message">Loading playlist songs…</div>';
+    }
+    var html = pl.error ? plNote('Unable to load the playlist songs: ' + esc(pl.error), 'danger') : '';
+    if (!pl.songs.length) {
+      return html + plNote('Every song of your playlists is downloaded (or Spotify doesn\'t offer it). <a class="av-pl-link" data-nav="/playlists">Playlists</a>', 'info');
+    }
+    var counts = {};
+    pl.songs.forEach(function (t) { counts[t.status] = (counts[t.status] || 0) + 1; });
+    var shown = plFiltered(pl.songs);
+    html += '<div class="av-pl-shown">' + plural(pl.songs.length, 'song') + ' of your playlists not downloaded: ' +
+      PL_ORDER.filter(function (k) { return counts[k]; }).map(function (k) { return counts[k] + ' ' + PL_STATUS[k][0].toLowerCase(); }).join(', ') +
+      (shown.length < pl.songs.length ? ' · ' + shown.length + ' shown · <a class="av-pl-link" data-pl-clear>Show all</a>' : '') + '</div>';
+    if (!shown.length) return html + '<div class="av-message">No songs match the filter. <a class="av-pl-link" data-pl-clear>Show all</a></div>';
+    return html + plTableHtml(shown);
   }
 
   function plCountsBar(counts, total) {
@@ -5549,6 +5686,17 @@
       '</div></div>';
 
     var shown = plFiltered(p.tracks);
+    if (!shown.length) {
+      return head + '<div class="av-message">' + (p.tracks.length
+        ? 'No songs match the filter. <a class="av-pl-link" data-pl-clear>Show all</a>' : 'This playlist is empty.') + '</div>';
+    }
+    return head + (shown.length < p.tracks.length
+      ? '<div class="av-pl-shown">' + shown.length + ' of ' + plural(p.tracks.length, 'song') + ' shown · <a class="av-pl-link" data-pl-clear>Show all</a></div>' : '') +
+      plTableHtml(shown);
+  }
+
+  // The song table of a playlist, or of Wanted → Playlist Songs (a Playlist column in place of #).
+  function plTableHtml(shown) {
     var rows = shown.map(function (t) {
       var st = PL_STATUS[t.status] || PL_STATUS.notInLibrary;
       var tip = st[2];
@@ -5574,8 +5722,12 @@
       } else if (t.canAdd) {
         lib += (lib ? ' · ' : '') + '<a class="av-pl-link" data-pl-add="' + esc(t.spotifyId) + '" title="Add this song\'s album to Lidarr (unmonitored; its artist too if new)">Add</a>';
       }
-      return '<tr>' +
-        '<td class="av-pl-num">' + t.position + '</td>' +
+      var first = pl.wanted
+        ? '<td title="' + esc((t.playlists || []).map(function (x) { return x.name; }).join(', ')) + '">' + (t.playlists || []).map(function (x) {
+            return '<a href="' + esc(urlBase + '/playlists/' + encodeURIComponent(x.spotifyId)) + '" data-nav="/playlists/' + esc(encodeURIComponent(x.spotifyId)) + '">' + esc(x.name) + '</a>';
+          }).join(', ') + '</td>'
+        : '<td class="av-pl-num">' + t.position + '</td>';
+      return '<tr>' + first +
         '<td title="' + esc(t.title) + '">' + esc(t.title) + '</td>' +
         '<td title="' + esc((t.artists || []).join(', ')) + '">' + esc((t.artists || []).join(', ')) + '</td>' +
         '<td title="' + esc(t.album || '') + '">' + esc(t.album || '') + (t.albumType && t.albumType !== 'album' ? ' <span class="av-pl-meta">(' + esc(t.albumType) + ')</span>' : '') + '</td>' +
@@ -5586,17 +5738,12 @@
         '<td>' + lib + '</td>' +
       '</tr>';
     }).join('');
-    if (!shown.length) {
-      return head + '<div class="av-message">' + (p.tracks.length
-        ? 'No songs match the filter. <a class="av-pl-link" data-pl-clear>Show all</a>' : 'This playlist is empty.') + '</div>';
-    }
-    var ths = PL_SORTS.map(function (c) {
-      var arrow = prefs.plSortKey === c[0] ? '<span class="av-arrow">' + (prefs.plSortDir === 'asc' ? '▲' : '▼') + '</span>' : '';
+    var key = prefs[plPref('SortKey')];
+    var ths = plSorts().map(function (c) {
+      var arrow = key === c[0] ? '<span class="av-arrow">' + (prefs[plPref('SortDir')] === 'asc' ? '▲' : '▼') + '</span>' : '';
       return '<th data-sort="' + c[0] + '"' + (c[0] === 'position' ? ' class="av-pl-num"' : '') + '>' + esc(c[1]) + arrow + '</th>';
     }).join('');
-    return head + (shown.length < p.tracks.length
-      ? '<div class="av-pl-shown">' + shown.length + ' of ' + plural(p.tracks.length, 'song') + ' shown · <a class="av-pl-link" data-pl-clear>Show all</a></div>' : '') +
-      '<div id="av-pl-table-wrap"><table id="av-pl-table"><thead><tr>' + ths + '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+    return '<div id="av-pl-table-wrap"><table id="av-pl-table"><thead><tr>' + ths + '</tr></thead><tbody>' + rows + '</tbody></table></div>';
   }
 
   // A notice in Lidarr's own Alert box (info / warning / danger), or ours if its classes aren't found.
@@ -5621,8 +5768,14 @@
     ['length', 'Length'], ['status', 'Status'], ['library', 'In Lidarr']
   ];
 
+  // Wanted → Playlist Songs: the playlist(s) in place of the position.
+  function plSorts() {
+    return pl.wanted ? [['playlist', 'Playlist']].concat(PL_SORTS.slice(1)) : PL_SORTS;
+  }
+
   function plSortValue(t, key) {
     switch (key) {
+      case 'playlist': return (((t.playlists || [])[0] || {}).name || '').toLowerCase();
       case 'title': return (t.title || '').toLowerCase();
       case 'artist': return ((t.artists || [])[0] || '').toLowerCase();
       case 'album': return (t.album || '').toLowerCase();
@@ -5634,44 +5787,47 @@
   }
 
   function plPickSort(key) {
-    if (prefs.plSortKey === key) prefs.plSortDir = prefs.plSortDir === 'asc' ? 'desc' : 'asc';
-    else { prefs.plSortKey = key; prefs.plSortDir = 'asc'; }
+    var k = plPref('SortKey'), dir = plPref('SortDir');
+    if (prefs[k] === key) prefs[dir] = prefs[dir] === 'asc' ? 'desc' : 'asc';
+    else { prefs[k] = key; prefs[dir] = 'asc'; }
     savePrefs();
     plRender();
   }
 
   function plSortMenu() {
-    return PL_SORTS.map(function (s) {
-      var sel = prefs.plSortKey === s[0];
-      return item(s[2] || s[1], sel, function () { plPickSort(s[0]); }, sel ? (prefs.plSortDir === 'asc' ? '▲' : '▼') : '');
+    return plSorts().map(function (s) {
+      var sel = prefs[plPref('SortKey')] === s[0];
+      return item(s[2] || s[1], sel, function () { plPickSort(s[0]); }, sel ? (prefs[plPref('SortDir')] === 'asc' ? '▲' : '▼') : '');
     });
   }
 
   function plFilterMenu() {
-    var counts = (pl.detail && pl.detail.counts) || {};
-    var pick = function (f) { return function () { prefs.plFilter = f; savePrefs(); plRender(); }; };
-    var items = [
-      item('All', prefs.plFilter === 'all', pick('all')),
-      item('Not downloaded', prefs.plFilter === 'notOnDisk', pick('notOnDisk'), '', 'Every song without a file in the library'),
-      'sep'
-    ];
+    var counts = {};
+    if (pl.wanted) (pl.songs || []).forEach(function (t) { counts[t.status] = (counts[t.status] || 0) + 1; });
+    else counts = (pl.detail && pl.detail.counts) || {};
+    var pref = plPref('Filter');
+    var pick = function (f) { return function () { prefs[pref] = f; savePrefs(); plRender(); }; };
+    var items = [item('All', prefs[pref] === 'all', pick('all'))];
+    if (!pl.wanted) items.push(item('Not downloaded', prefs[pref] === 'notOnDisk', pick('notOnDisk'), '', 'Every song without a file in the library'));
+    items.push('sep');
     PL_ORDER.forEach(function (k) {
-      items.push(item(PL_STATUS[k][0] + (counts[k] ? ' (' + counts[k] + ')' : ''), prefs.plFilter === k, pick(k), '', PL_STATUS[k][2]));
+      if (pl.wanted && !counts[k]) return;
+      items.push(item(PL_STATUS[k][0] + (counts[k] ? ' (' + counts[k] + ')' : ''), prefs[pref] === k, pick(k), '', PL_STATUS[k][2]));
     });
     return items;
   }
 
   function plFiltered(tracks) {
-    var f = prefs.plFilter;
+    var f = prefs[plPref('Filter')];
     var list = tracks.filter(function (t) {
       return f === 'all' || (f === 'notOnDisk' ? t.status !== 'onDisk' : t.status === f);
     });
-    var key = prefs.plSortKey;
-    var dir = prefs.plSortDir === 'desc' ? -1 : 1;
+    var key = prefs[plPref('SortKey')];
+    var dir = prefs[plPref('SortDir')] === 'desc' ? -1 : 1;
     return list.sort(function (a, b) {
       var x = plSortValue(a, key);
       var y = plSortValue(b, key);
-      return (x < y ? -1 : x > y ? 1 : 0) * dir || a.position - b.position;
+      return (x < y ? -1 : x > y ? 1 : 0) * dir || plSortValue(a, 'playlist').localeCompare(plSortValue(b, 'playlist')) || a.position - b.position;
     });
   }
 
@@ -5699,14 +5855,32 @@
   }
 
   // Add / Add Missing: Lidarr's command (System → Tasks shows it); trackIds null: every song that can be.
+  // Wanted → Playlist Songs: one command per playlist (the root folder and profiles are its list's),
+  // each song with the first playlist that has it.
   function plAdd(trackIds) {
     var p = pl.detail;
-    if (!p || pl.busy.add) return;
+    if (pl.busy.add || !(pl.wanted ? pl.songs : p)) return;
+    var jobs = [];
+    if (pl.wanted) {
+      var byList = {};
+      pl.songs.forEach(function (t) {
+        if (!t.canAdd || (trackIds && trackIds.indexOf(t.spotifyId) < 0) || !t.playlists || !t.playlists.length) return;
+        (byList[t.playlists[0].spotifyId] = byList[t.playlists[0].spotifyId] || []).push(t.spotifyId);
+      });
+      jobs = Object.keys(byList).map(function (id) { return { playlistId: id, trackIds: byList[id] }; });
+    } else {
+      jobs = [{ playlistId: p.spotifyId, trackIds: trackIds || [] }];
+    }
+    if (!jobs.length) return;
     plSetBusy('add', true);
-    api('POST', '/command', { name: 'AddPlaylistSongs', playlistId: p.spotifyId, trackIds: trackIds || [] })
-      .then(function (r) { return r.json(); })
-      .then(function (cmd) { return waitForCommand(cmd.id, 900); })
-      .then(function (cmd) { toast((cmd.message || 'Added').replace(/^Playlists: /, '')); })
+    Promise.all(jobs.map(function (j) {
+      return api('POST', '/command', { name: 'AddPlaylistSongs', playlistId: j.playlistId, trackIds: j.trackIds })
+        .then(function (r) { return r.json(); })
+        .then(function (cmd) { return waitForCommand(cmd.id, 900); });
+    }))
+      .then(function (cmds) {
+        toast(cmds.length === 1 ? (cmds[0].message || 'Added').replace(/^Playlists: /, '') : 'Added the songs of ' + cmds.length + ' playlists');
+      })
       .catch(function (e) { toast('Add failed: ' + (e.message || e), 'error'); })
       .then(function () { plSetBusy('add', false); pl.loadedAt = 0; plLoad(); });
   }
@@ -5722,11 +5896,13 @@
   // downloads), so the page follows the songs' states instead of waiting for it.
   function plSearch(trackIds) {
     var p = pl.detail;
-    if (!p) return;
-    api('POST', '/command', { name: 'SearchPlaylistSongs', playlistId: p.spotifyId, trackIds: trackIds || [] })
+    var tracks = pl.wanted ? pl.songs : p && p.tracks;
+    if (!tracks) return;
+    // Wanted: no playlist, the songs of all of them.
+    api('POST', '/command', { name: 'SearchPlaylistSongs', playlistId: pl.wanted ? '' : p.spotifyId, trackIds: trackIds || [] })
       .then(function () {
         toast(trackIds && trackIds.length === 1 ? 'Searching the song…' : 'Searching the missing songs (System → Tasks)…');
-        p.tracks.forEach(function (t) {
+        tracks.forEach(function (t) {
           if (t.canSearch && (!trackIds || trackIds.indexOf(t.spotifyId) >= 0)) t.search = { state: 'queued', text: 'Waiting to be searched', at: new Date().toISOString() };
         });
         plRender();
@@ -5750,6 +5926,7 @@
       else if (btn.id === 'av-pl-sync') plSync();
       else if (btn.id === 'av-pl-jellyfin') plJellyfin();
       else if (btn.id === 'av-pl-settings') navigate('/settings/importlists');
+      else if (btn.id === 'av-pl-playlists') navigate('/playlists');
       else if (btn.id === 'av-pl-add') plAdd(null);
       else if (btn.id === 'av-pl-search') plSearch(null);
       else if (btn.id === 'av-pl-sort') toggleMenu(btn, plSortMenu);
@@ -5762,7 +5939,7 @@
     if (search) { plSearch([search.getAttribute('data-pl-search')]); return; }
     var add = e.target.closest('[data-pl-add]');
     if (add) { plAdd([add.getAttribute('data-pl-add')]); return; }
-    if (e.target.closest('[data-pl-clear]')) { prefs.plFilter = 'all'; savePrefs(); plRender(); return; }
+    if (e.target.closest('[data-pl-clear]')) { prefs[plPref('Filter')] = 'all'; savePrefs(); plRender(); return; }
     var nav = e.target.closest('[data-nav]');
     if (nav && e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
       e.preventDefault();
@@ -5772,8 +5949,131 @@
 
   function decoratePlaylists() {
     ensurePlaylistsSidebarItem();
-    if (isPlaylistsPage()) plMount();
+    ensureWantedSidebarChild();
+    if (isPlPage()) plMount();
     else if (document.getElementById('av-pl-root') || document.querySelector('.av-pl-on')) plUnmount();
+  }
+
+  // ---------------------------------------------------------------- Activity → Queue: playlist songs
+  //
+  // The songs PlaylistSearchService downloads one by one from slskd don't go through Lidarr's download
+  // clients, so Lidarr's queue doesn't list them: a table above it does (the searches of the last week:
+  // running ones first, then the last finished ones).
+
+  var plq = { songs: null, error: null, loading: false, loadedAt: 0, timer: 0, all: false };
+  var PLQ_FINISHED = 10, PLQ_WAITING = 5;
+
+  function plqLoad() {
+    if (plq.loading) return;
+    plq.loading = true;
+    pluginApi('playlist-songs?kind=activity').then(okOrThrow).then(function (r) { return r.json(); })
+      .then(function (j) { plq.songs = j.songs; plq.error = null; })
+      .catch(function (e) { plq.error = e.message || String(e); })
+      .then(function () {
+        plq.loading = false;
+        plq.loadedAt = Date.now();
+        plqRender();
+      });
+  }
+
+  // A song's search -> the kind of Lidarr's queue item it looks like (av-dl colours), and its rank.
+  var PLQ_KIND = {
+    downloading: ['downloading', 0], importing: ['importing', 0], searching: ['queued', 1], queued: ['queued', 2],
+    failed: ['failed', 3], albumSearch: ['queued', 3], imported: ['done', 4]
+  };
+
+  function plqKind(t) {
+    var k = PLQ_KIND[t.search.state] || ['queued', 3];
+    // A run that stopped (Lidarr restarted) leaves its songs "queued": stale after half an hour.
+    return PL_ACTIVE_SEARCH[t.search.state] && !plSearching(t) ? ['failed', 3, 'Stopped'] : k;
+  }
+
+  function plqRender() {
+    var panel = document.getElementById('av-plq');
+    if (!panel) return;
+    var songs = (plq.songs || []).filter(function (t) { return t.search; });
+    if (!songs.length) {
+      var empty = plq.error ? '<div class="av-plq-head">Playlist songs</div>' + plNote('Unable to load the playlist downloads: ' + esc(plq.error), 'danger') : '';
+      if (panel.__avHtml !== empty) { panel.__avHtml = empty; panel.innerHTML = empty; }
+      return;
+    }
+    songs.sort(function (a, b) {
+      return plqKind(a)[1] - plqKind(b)[1] || Date.parse(b.search.at) - Date.parse(a.search.at);
+    });
+    var active = songs.filter(function (t) { return plqKind(t)[1] < 3; });
+    var finished = songs.length - active.length;
+    // Unless all are asked for: the running ones, the next few waiting and the last finished ones.
+    var waiting = songs.filter(function (t) { return plqKind(t)[1] === 2; }).length, done = finished;
+    var w = 0, f = 0;
+    var shown = plq.all ? songs : songs.filter(function (t) {
+      var rank = plqKind(t)[1];
+      return rank < 2 || (rank === 2 ? ++w <= PLQ_WAITING : ++f <= PLQ_FINISHED);
+    });
+    var rows = shown.map(function (t) {
+      var k = plqKind(t);
+      var text = k[2] ? k[2] + ': ' + t.search.text : t.search.text;
+      var chip = k[0] === 'done'
+        ? '<span class="av-plq-done">✓ ' + esc(text) + '</span>'
+        : '<span class="av-dl av-dl-' + k[0] + '"><span class="av-dl-i">' + dlIcon(k[0]) + '</span><span>' + esc(text) + '</span></span>';
+      var album = t.albumFid
+        ? '<a href="' + esc(urlBase + '/album/' + t.albumFid) + '" data-nav="/album/' + esc(t.albumFid) + '">' + esc(t.libraryAlbum || t.album || '') + '</a>'
+        : esc(t.album || '');
+      var lists = (t.playlists || []).map(function (x) {
+        return '<a href="' + esc(urlBase + '/playlists/' + encodeURIComponent(x.spotifyId)) + '" data-nav="/playlists/' + esc(encodeURIComponent(x.spotifyId)) + '">' + esc(x.name) + '</a>';
+      }).join(', ');
+      return '<tr><td title="' + esc(text) + '">' + chip + '</td>' +
+        '<td title="' + esc(t.title) + '">' + esc(t.title) + '</td>' +
+        '<td title="' + esc((t.artists || []).join(', ')) + '">' + esc((t.artists || []).join(', ')) + '</td>' +
+        '<td>' + album + '</td><td>' + lists + '</td>' +
+        '<td title="' + esc(new Date(t.search.at).toLocaleString()) + '">' + esc(plAgo(t.search.at)) + '</td></tr>';
+    }).join('');
+    var hidden = songs.length - shown.length;
+    var more = (plq.all && (waiting > PLQ_WAITING || done > PLQ_FINISHED)) || hidden
+      ? '<div class="av-plq-more"><a class="av-pl-link" data-plq-all>' + (plq.all ? 'Show fewer' : 'Show ' + hidden + ' more (' +
+        [waiting > PLQ_WAITING ? waiting - PLQ_WAITING + ' waiting' : '', done > PLQ_FINISHED ? done - PLQ_FINISHED + ' finished' : ''].filter(Boolean).join(', ') + ')') + '</a></div>' : '';
+    var html = '<div class="av-plq-head">Playlist songs <span class="av-pl-meta">' +
+        (active.length ? plural(active.length, 'song') + ' in progress' : 'nothing in progress') + ' · from slskd, one song at a time</span>' +
+        '<a class="av-pl-link" data-nav="/wanted/playlists">Wanted → Playlist Songs</a></div>' +
+      (plq.error ? plNote('Unable to load the playlist downloads: ' + esc(plq.error), 'danger') : '') +
+      '<div class="av-plq-wrap"><table class="av-plq-table"><thead><tr><th>Status</th><th>Song</th><th>Artist</th><th>Album</th><th>Playlist</th><th>When</th></tr></thead>' +
+      '<tbody>' + rows + '</tbody></table></div>' + more;
+    if (panel.__avHtml !== html) { panel.__avHtml = html; panel.innerHTML = html; }
+  }
+
+  function plqClick(e) {
+    if (e.target.closest('[data-plq-all]')) { plq.all = !plq.all; plqRender(); return; }
+    var nav = e.target.closest('[data-nav]');
+    if (nav && e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+      e.preventDefault();
+      navigate(nav.getAttribute('data-nav'));
+    }
+  }
+
+  function decoratePlaylistQueue() {
+    var panel = document.getElementById('av-plq');
+    var inner = /^\/activity\/queue\/?$/.test(relPath()) && q('PageContentBody-innerContentBody');
+    if (!inner) {
+      if (panel) panel.remove();
+      if (plq.timer) { clearInterval(plq.timer); plq.timer = 0; }
+      return;
+    }
+    ensureStyle();
+    plEnsureStyle();
+    if (!panel) {
+      panel = document.createElement('div');
+      panel.id = 'av-plq';
+      panel.addEventListener('click', plqClick);
+      plqRender();
+    }
+    if (inner.firstChild !== panel) inner.insertBefore(panel, inner.firstChild);
+    if (!plq.timer) {
+      plqLoad();
+      // Every 4s while a song is in progress, else every 30s.
+      plq.timer = setInterval(function () {
+        var busy = (plq.songs || []).some(function (t) { return t.search && plqKind(t)[1] < 3; });
+        if (!document.hidden && Date.now() - plq.loadedAt > (busy ? 3500 : 30000)) plqLoad();
+      }, 4000);
+    }
   }
 
   var DECORATORS = [
@@ -5782,7 +6082,7 @@
     decorateAlbumHeader, decorateAlbumTracks, decorateAlbumToolbar, openPendingInteractive,
     decorateEditRelease, decorateAutoSwitch, decorateManualImport, decorateInteractiveSearch,
     decorateWanted, decorateUnmapped, decorateHistory, decoratePlugins,
-    decorateRulesForm, decorateRulesLinks, decorateHideIcons, decoratePlaylists
+    decorateRulesForm, decorateRulesLinks, decorateHideIcons, decoratePlaylists, decoratePlaylistQueue
   ];
 
   function sync() {
