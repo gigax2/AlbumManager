@@ -9,6 +9,7 @@ using NzbDrone.Core.Music;
 using NzbDrone.Core.Music.Events;
 using NzbDrone.Core.Notifications;
 using NzbDrone.Core.Notifications.Emby;
+using NzbDrone.Core.ThingiProvider.Events;
 
 namespace Lidarr.Plugin.AlbumManager.Playlists
 {
@@ -45,7 +46,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                                    IHandle<AlbumAddedEvent>,
                                    IHandle<AlbumDeletedEvent>,
                                    IHandle<AlbumEditedEvent>,
-                                   IHandle<AlbumInfoRefreshedEvent>
+                                   IHandle<AlbumInfoRefreshedEvent>,
+                                   IHandle<ProviderDeletedEvent<IImportList>>
     {
         // A failed Spotify -> MusicBrainz lookup is tried again after this.
         private static readonly TimeSpan RetryUnmapped = TimeSpan.FromDays(7);
@@ -191,15 +193,14 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                         }
 
                         // A playlist that suddenly reads empty is more likely Spotify refusing than the user
-                        // emptying it: nothing of it is deleted.
-                        if (f.Tracks.Count > 0 || stored.Tracks.Count == 0)
+                        // emptying it: its stored songs stay as they were (files, Jellyfin playlist, states).
+                        if (f.Tracks.Count == 0 && stored.Tracks.Count > 0)
                         {
-                            Leaving(stored.Tracks);
+                            _logger.Warn("Playlists: \"{0}\" read without songs; keeping its songs", stored.Name);
+                            continue;
                         }
-                        else
-                        {
-                            _logger.Warn("Playlists: \"{0}\" read without songs; keeping its files", stored.Name);
-                        }
+
+                        Leaving(stored.Tracks);
 
                         // What the last pass found stays until the next one (just below).
                         var before = stored.Tracks.Where(t => t.SpotifyId != null).GroupBy(t => t.SpotifyId).ToDictionary(g => g.Key, g => g.First());
@@ -486,6 +487,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public void Handle(AlbumEditedEvent message) => Later();
         public void Handle(AlbumInfoRefreshedEvent message) => Later();
 
+        // An import list deleted: its playlists go at the next look (Refresh → DropOrphans).
+        public void Handle(ProviderDeletedEvent<IImportList> message) => Later();
+
         // Runs on Lidarr's event threads (imports, renames): only moves the timer, never waits for the
         // store's lock (a sync may hold it for a while). Refresh finds out whether there is anything to do.
         private void Later(TimeSpan? delay = null)
@@ -515,8 +519,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     return;
                 }
 
-                _store.Update(data => (true, NewResolver().Resolve(data.Playlists.SelectMany(p => p.Tracks))));
                 var lists = Lists();
+                DropOrphans(lists.Select(l => l.Id).ToHashSet());
+                _store.Update(data => (true, NewResolver().Resolve(data.Playlists.SelectMany(p => p.Tracks))));
                 foreach (var list in lists)
                 {
                     UpdateJellyfin(list.Id, list.Settings as SpotifyPlaylistTracksSettings);
@@ -532,6 +537,53 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             {
                 _work.Release();
             }
+        }
+
+        // Playlists whose import list was deleted: dropped, their Jellyfin playlists deleted at the next
+        // Jellyfin update. Their files stay: deleting a whole list isn't saying the music should go.
+        private void DropOrphans(HashSet<int> listIds)
+        {
+            _store.Update(data =>
+            {
+                var orphans = data.Playlists.Where(p => !listIds.Contains(p.ListId)).ToList();
+                if (orphans.Count == 0)
+                {
+                    return (0, false);
+                }
+
+                foreach (var gone in orphans)
+                {
+                    data.Playlists.Remove(gone);
+                    if (!string.IsNullOrEmpty(gone.Jellyfin.PlaylistId) && !data.JellyfinDeletes.Contains(gone.Jellyfin.PlaylistId))
+                    {
+                        data.JellyfinDeletes.Add(gone.Jellyfin.PlaylistId);
+                    }
+
+                    _logger.Info("Playlists: \"{0}\" dropped, its import list is gone (files kept)", gone.Name);
+                }
+
+                // Search and Add states of songs no playlist has any more.
+                var ids = data.Playlists.SelectMany(p => p.Tracks).Select(t => t.SpotifyId).Where(id => id != null).ToHashSet();
+                foreach (var id in data.Searches.Keys.Where(k => !ids.Contains(k)).ToList())
+                {
+                    data.Searches.Remove(id);
+                }
+
+                foreach (var id in data.Adding.Keys.Where(k => !ids.Contains(k)).ToList())
+                {
+                    data.Adding.Remove(id);
+                }
+
+                lock (_jellyfinRetries)
+                {
+                    foreach (var id in orphans.Select(p => p.ListId).Distinct())
+                    {
+                        _jellyfinRetries.Remove(id);
+                    }
+                }
+
+                return (orphans.Count, true);
+            });
         }
 
         // ------------------------------------------------------------ Jellyfin

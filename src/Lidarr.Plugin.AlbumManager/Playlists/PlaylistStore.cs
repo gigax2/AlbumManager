@@ -70,9 +70,11 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     _data = JsonSerializer.Deserialize<PlaylistData>(File.ReadAllText(_path), Json);
                 }
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not IOException && ex is not UnauthorizedAccessException)
             {
-                // Keep the broken file for a look, start empty: the next sync fills it again.
+                // Keep the broken file for a look, start empty: the next sync fills it again. A file that
+                // only can't be read right now (locked, share away) throws instead, and nothing is cached:
+                // starting empty would save the empty store over it.
                 _logger.Error(ex, "Playlists: {0} could not be read; kept as .broken, starting empty", _path);
                 try
                 {

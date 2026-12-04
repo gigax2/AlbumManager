@@ -121,6 +121,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             var refresh = new HashSet<int>();
             var failed = new List<string>();
 
+            // Songs whose album or artist couldn't be added: no "Adding…" for them, Add stays offered.
+            var failedSongs = new HashSet<string>();
+
             // Albums first: adding one adds its artist when needed.
             var albums = songs.Where(s => s.AlbumMbid != null).GroupBy(s => s.AlbumMbid).ToList();
             var done = 0;
@@ -159,6 +162,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 {
                     _logger.Warn(ex, "Playlists: album {0} (\"{1}\") could not be added", group.Key, song.Title);
                     failed.Add(song.Title);
+                    failedSongs.UnionWith(group.Select(s => s.SpotifyId));
                 }
             }
 
@@ -182,6 +186,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 {
                     _logger.Warn(ex, "Playlists: artist {0} could not be added", group.Key);
                     failed.Add(group.First().Title);
+                    failedSongs.UnionWith(group.Select(s => s.SpotifyId));
                 }
             }
 
@@ -206,7 +211,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     d.Adding.Remove(stale);
                 }
 
-                foreach (var s in songs)
+                foreach (var s in songs.Where(s => !failedSongs.Contains(s.SpotifyId)))
                 {
                     d.Adding[s.SpotifyId] = now;
                 }

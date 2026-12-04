@@ -342,7 +342,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
         // ------------------------------------------------------------ downloading
 
-        private bool Start(SlskdClient slskd, Download download)
+        // lastFailure: why the previous file didn't do, for the state when no file is left.
+        private bool Start(SlskdClient slskd, Download download, string lastFailure = null)
         {
             while (download.Next < download.Candidates.Count)
             {
@@ -363,7 +364,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             }
 
             download.Current = null;
-            SetState(download.Song.SpotifyId, SearchState.AlbumSearch, "No slskd user could send it: searching the whole album");
+            SetState(download.Song.SpotifyId, SearchState.AlbumSearch, lastFailure != null
+                ? $"{lastFailure}; no other file on slskd: searching the whole album"
+                : "No slskd user could send it: searching the whole album");
             return false;
         }
 
@@ -376,6 +379,12 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 Thread.Sleep(5000);
                 foreach (var d in pending.Where(p => p.Current != null && !p.Imported))
                 {
+                    if (d.ImportCommandId > 0)
+                    {
+                        CheckImport(slskd, d, retryAlbums);
+                        continue;
+                    }
+
                     SlskdTransfer transfer = null;
                     try
                     {
@@ -388,8 +397,13 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
                     if (transfer != null && transfer.Done && transfer.Succeeded)
                     {
-                        d.Imported = Import(slskd, downloads, d);
-                        if (!d.Imported && !Start(slskd, d))
+                        var (result, why) = Import(slskd, downloads, d);
+                        if (result == ImportStart.Stop)
+                        {
+                            // Another file wouldn't help (Lidarr can't see slskd's downloads): the reason stays shown.
+                            d.Current = null;
+                        }
+                        else if (result == ImportStart.Retry && !Start(slskd, d, why))
                         {
                             retryAlbums.Add(d.Song.AlbumId);
                         }
@@ -410,7 +424,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     {
                         _logger.Info("Playlists: download of \"{0}\" from {1} {2}; trying the next file", d.Song.Title, d.Current.Username,
                             failed ? transfer.State : "made no progress");
-                        if (!Start(slskd, d))
+                        if (!Start(slskd, d, failed ? $"The download from {d.Current.Username} failed" : $"The download from {d.Current.Username} made no progress"))
                         {
                             retryAlbums.Add(d.Song.AlbumId);
                         }
@@ -426,8 +440,20 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             }
         }
 
+        // After a finished download: Queued (Lidarr's Manual Import was asked; CheckImport follows it),
+        // Retry (another file may do), Stop (no file would: the song's state says why).
+        private enum ImportStart
+        {
+            Queued,
+            Retry,
+            Stop
+        }
+
+        // A queued import that hasn't finished in this time counts as failed.
+        private static readonly TimeSpan ImportTimeout = TimeSpan.FromMinutes(30);
+
         // slskd saves a download as <downloads>/<the remote file's folder>/<file name>.
-        private bool Import(SlskdClient slskd, string downloads, Download d)
+        private (ImportStart Result, string Why) Import(SlskdClient slskd, string downloads, Download d)
         {
             var parts = d.Current.Filename.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
             var remote = downloads.TrimEnd('/') + "/" + (parts.Length > 1 ? parts[^2] + "/" : string.Empty) + parts[^1];
@@ -441,13 +467,13 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             {
                 _logger.Warn("Playlists: downloaded \"{0}\", but {1} isn't there (a remote path mapping for slskd's {2}?)", d.Song.Title, local, downloads);
                 SetState(d.Song.SpotifyId, SearchState.Failed, $"Downloaded, but Lidarr can't see {local}: check the remote path mapping for slskd");
-                return false;
+                return (ImportStart.Stop, null);
             }
 
             if (!PlaylistResolver.SameSong(d.Song, d.Track))
             {
                 SetState(d.Song.SpotifyId, SearchState.Failed, $"Lidarr's track \"{d.Track.Title}\" isn't this song; not imported");
-                return false;
+                return (ImportStart.Stop, null);
             }
 
             try
@@ -456,7 +482,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 var album = _albumService.GetAlbum(d.Song.AlbumId);
                 var quality = _manualImport.GetMediaFiles(local, null, null, FilterFilesType.None, false).FirstOrDefault()?.Quality
                               ?? QualityParser.ParseQuality(local, null, 0);
-                _commandQueue.Push(new ManualImportCommand
+                var command = _commandQueue.Push(new ManualImportCommand
                 {
                     ImportMode = ImportMode.Move,
                     ReplaceExistingFiles = false,
@@ -476,13 +502,65 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 });
                 _logger.Info("Playlists: \"{0}\" downloaded from {1}, importing {2}", d.Song.Title, d.Current.Username, local);
                 SetState(d.Song.SpotifyId, SearchState.Importing, $"Importing (from {d.Current.Username})");
-                return true;
+                d.ImportCommandId = command.Id;
+                d.ImportPath = local;
+                d.ImportAt = DateTime.UtcNow;
+                return (ImportStart.Queued, null);
             }
             catch (Exception ex)
             {
                 _logger.Warn(ex, "Playlists: importing {0} failed", local);
-                SetState(d.Song.SpotifyId, SearchState.Failed, "Import failed: " + ex.Message);
-                return false;
+                return (ImportStart.Retry, "Import failed: " + ex.Message);
+            }
+        }
+
+        // A queued Manual Import: done when the track has a file. Lidarr may reject the file (logged,
+        // the command still completes) or fail: then the next file is tried.
+        private void CheckImport(SlskdClient slskd, Download d, HashSet<int> retryAlbums)
+        {
+            CommandModel command = null;
+            try
+            {
+                command = _commandQueue.Get(d.ImportCommandId);
+            }
+            catch (Exception ex)
+            {
+                _logger.Debug(ex, "Playlists: import command {0}", d.ImportCommandId);
+            }
+
+            var running = command != null && (command.Status == CommandStatus.Queued || command.Status == CommandStatus.Started);
+            var late = DateTime.UtcNow - d.ImportAt > ImportTimeout;
+            if (running && !late)
+            {
+                return;
+            }
+
+            d.ImportCommandId = 0;
+            Track track = null;
+            try
+            {
+                track = _trackService.GetTrack(d.Track.Id);
+            }
+            catch (Exception)
+            {
+                // Gone from Lidarr: not imported.
+            }
+
+            if (track != null && track.TrackFileId > 0)
+            {
+                d.Imported = true;
+                SetState(d.Song.SpotifyId, SearchState.Importing, $"Imported (from {d.Current.Username})");
+                return;
+            }
+
+            var why = running ? "Lidarr's import didn't finish in time"
+                : command?.Status == CommandStatus.Failed ? "Lidarr's import failed: " + (command.Message ?? command.Exception ?? "see System → Logs")
+                : "Lidarr didn't import the file (System → Logs says why)";
+            _logger.Warn("Playlists: \"{0}\" from {1} wasn't imported ({2}); trying the next file. The download stays at {3}",
+                d.Song.Title, d.Current.Username, why, d.ImportPath);
+            if (!Start(slskd, d, why))
+            {
+                retryAlbums.Add(d.Song.AlbumId);
             }
         }
 
@@ -574,6 +652,11 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             public int Percent;
             public DateTime ProgressAt;
             public bool Imported;
+
+            // The Manual Import queued for the downloaded file (0: none), its path and when.
+            public int ImportCommandId;
+            public string ImportPath;
+            public DateTime ImportAt;
         }
     }
 }
