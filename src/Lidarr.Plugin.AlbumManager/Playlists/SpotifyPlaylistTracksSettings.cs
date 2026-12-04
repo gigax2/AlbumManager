@@ -86,7 +86,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public IEnumerable<KeyValuePair<string, string>> JellyfinPathMappings { get; set; }
 
         [FieldDefinition(7, Label = "Delete Removed Songs", Type = FieldType.Checkbox,
-            HelpText = "When a song leaves the playlists, delete its file if Add brought it in: not when its album is monitored, another playlist has the song, or the file was in your library before.")]
+            HelpText = "When a song leaves the playlists, delete its file if Add brought it in (not when its album is monitored, another playlist has the song, or the file was in your library before), and remove the albums and artists Add brought in that no playlist needs any more (unless monitored or with files).")]
         public bool DeleteRemovedSongs { get; set; }
 
         // The playlist id in a link (open.spotify.com/playlist/<id>?si=…, spotify:playlist:<id>, or the id).

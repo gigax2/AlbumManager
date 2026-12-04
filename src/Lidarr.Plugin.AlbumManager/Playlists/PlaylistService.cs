@@ -136,6 +136,18 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 var removed = new HashSet<int>();
                 var used = new HashSet<int>();
                 var usedTracks = new HashSet<int>();
+
+                // Where the songs that were in those playlists are in Lidarr: the albums and artists no
+                // playlist song needs any more may go too (RemoveUnneeded).
+                var before = new List<SongPlace>();
+                SongPlace[] after = null;
+                void Leaving(IEnumerable<PlaylistEntry> tracks)
+                {
+                    var list = tracks.ToList();
+                    removed.UnionWith(list.Where(t => t.Status == EntryStatus.OnDisk && t.TrackFileId > 0).Select(t => t.TrackFileId));
+                    before.AddRange(list.Select(SongPlace.Of));
+                }
+
                 _store.Update(data =>
                 {
                     var now = DateTime.UtcNow;
@@ -182,7 +194,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                         // emptying it: nothing of it is deleted.
                         if (f.Tracks.Count > 0 || stored.Tracks.Count == 0)
                         {
-                            removed.UnionWith(stored.Tracks.Where(t => t.Status == EntryStatus.OnDisk && t.TrackFileId > 0).Select(t => t.TrackFileId));
+                            Leaving(stored.Tracks);
                         }
                         else
                         {
@@ -204,7 +216,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     foreach (var gone in data.Playlists.Where(p => p.ListId == listId && !wanted.Contains(p.SpotifyId)).ToList())
                     {
                         data.Playlists.Remove(gone);
-                        removed.UnionWith(gone.Tracks.Where(t => t.Status == EntryStatus.OnDisk && t.TrackFileId > 0).Select(t => t.TrackFileId));
+                        Leaving(gone.Tracks);
                         if (!string.IsNullOrEmpty(gone.Jellyfin.PlaylistId))
                         {
                             data.JellyfinDeletes.Add(gone.Jellyfin.PlaylistId);
@@ -217,6 +229,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     var all = data.Playlists.SelectMany(p => p.Tracks).ToList();
                     used.UnionWith(all.Where(t => t.TrackFileId > 0).Select(t => t.TrackFileId));
                     usedTracks.UnionWith(all.Where(t => t.TrackId > 0).Select(t => t.TrackId));
+                    after = all.Select(SongPlace.Of).ToArray();
 
                     // Search and Add states of songs no playlist has any more.
                     var ids = all.Select(t => t.SpotifyId).Where(id => id != null).ToHashSet();
@@ -234,9 +247,17 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 });
 
                 removed.ExceptWith(used);
-                if (removed.Count > 0 && settings?.DeleteRemovedSongs != false)
+                if (settings?.DeleteRemovedSongs != false)
                 {
-                    DeleteRemoved(removed, usedTracks);
+                    if (removed.Count > 0)
+                    {
+                        DeleteRemoved(removed, usedTracks);
+                    }
+
+                    if (before.Count > 0 && after != null)
+                    {
+                        RemoveUnneeded(before, after);
+                    }
                 }
 
                 foreach (var p in fetched)
@@ -301,6 +322,122 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     _logger.Info("Playlists: deleted {0} (no longer in a playlist)", path);
                 }
             }
+        }
+
+        // Takes albums and artists Add brought in out of Lidarr once no playlist song needs them: an album
+        // only while unmonitored and without files, an artist only while it and all its albums are
+        // unmonitored and it has no files. Anything monitored or with files stays (and stays listed, so
+        // the Playlist-only filter still knows it). A song counts by Lidarr's ids and by MusicBrainz ids
+        // (Spotify's lookup may name another artist id than the one Lidarr has).
+        private void RemoveUnneeded(List<SongPlace> before, SongPlace[] now)
+        {
+            var (addedAlbums, addedArtists) = _store.Read(d => (
+                d.AddedAlbums.ToHashSet(StringComparer.OrdinalIgnoreCase),
+                d.AddedArtists.ToHashSet(StringComparer.OrdinalIgnoreCase)));
+            var usedAlbumIds = now.Where(p => p.AlbumId > 0).Select(p => p.AlbumId).ToHashSet();
+            var usedArtistIds = now.Where(p => p.ArtistId > 0).Select(p => p.ArtistId).ToHashSet();
+            var usedMbids = now.SelectMany(p => new[] { p.AlbumMbid, p.ArtistMbid }).Where(id => !string.IsNullOrEmpty(id))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            var albums = new Dictionary<int, Album>();
+            var artists = new Dictionary<int, Artist>();
+            foreach (var place in before)
+            {
+                var album = place.AlbumId > 0 ? _albumService.GetAlbum(place.AlbumId)
+                    : string.IsNullOrEmpty(place.AlbumMbid) ? null : _albumService.FindById(place.AlbumMbid);
+                if (album != null)
+                {
+                    albums[album.Id] = album;
+                }
+
+                var artist = place.ArtistId > 0 ? _artistService.GetArtist(place.ArtistId)
+                    : album != null ? _artistService.GetArtistByMetadataId(album.ArtistMetadataId)
+                    : string.IsNullOrEmpty(place.ArtistMbid) ? null : _artistService.FindById(place.ArtistMbid);
+                if (artist != null)
+                {
+                    artists[artist.Id] = artist;
+                }
+            }
+
+            var goneAlbums = new List<string>();
+            var goneArtists = new List<string>();
+            foreach (var album in albums.Values)
+            {
+                if (!addedAlbums.Contains(album.ForeignAlbumId) || usedAlbumIds.Contains(album.Id) || usedMbids.Contains(album.ForeignAlbumId)
+                    || album.Monitored || _mediaFileService.GetFilesByAlbum(album.Id).Count > 0)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    _albumService.DeleteAlbum(album.Id, false);
+                    goneAlbums.Add(album.ForeignAlbumId);
+                    _logger.Info("Playlists: removed \"{0}\" from Lidarr (no playlist song left)", album.Title);
+                }
+                catch (Exception ex)
+                {
+                    _logger.Warn(ex, "Playlists: could not remove \"{0}\"", album.Title);
+                }
+            }
+
+            foreach (var artist in artists.Values)
+            {
+                if (!addedArtists.Contains(artist.ForeignArtistId) || usedArtistIds.Contains(artist.Id) || usedMbids.Contains(artist.ForeignArtistId)
+                    || artist.Monitored)
+                {
+                    continue;
+                }
+
+                var own = _albumService.GetAlbumsByArtist(artist.Id);
+                if (own.Any(a => a.Monitored || usedAlbumIds.Contains(a.Id) || usedMbids.Contains(a.ForeignAlbumId))
+                    || _mediaFileService.GetFilesByArtist(artist.Id).Count > 0)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    _artistService.DeleteArtist(artist.Id, false);
+                    goneArtists.Add(artist.ForeignArtistId);
+                    goneAlbums.AddRange(own.Select(a => a.ForeignAlbumId));
+                    _logger.Info("Playlists: removed {0} from Lidarr (no playlist song left)", artist.Name);
+                }
+                catch (Exception ex)
+                {
+                    _logger.Warn(ex, "Playlists: could not remove {0}", artist.Name);
+                }
+            }
+
+            if (goneAlbums.Count + goneArtists.Count > 0)
+            {
+                var albumSet = goneAlbums.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var artistSet = goneArtists.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                _store.Update(d =>
+                {
+                    d.AddedAlbums.RemoveAll(albumSet.Contains);
+                    d.AddedArtists.RemoveAll(artistSet.Contains);
+                    return (true, true);
+                });
+                _logger.ProgressInfo($"Playlists: removed {albums.Values.Count(a => albumSet.Contains(a.ForeignAlbumId))} albums and {goneArtists.Count} artists no playlist needs any more");
+            }
+        }
+
+        // Where a playlist song is in Lidarr (ids), for RemoveUnneeded.
+        private sealed class SongPlace
+        {
+            public int AlbumId;
+            public int ArtistId;
+            public string AlbumMbid;
+            public string ArtistMbid;
+
+            public static SongPlace Of(PlaylistEntry t) => new SongPlace
+            {
+                AlbumId = t.AlbumId,
+                ArtistId = t.ArtistId,
+                AlbumMbid = t.AlbumMbid,
+                ArtistMbid = t.ArtistMbid
+            };
         }
 
         private static string Mbid(PlaylistData data, string spotifyId) =>

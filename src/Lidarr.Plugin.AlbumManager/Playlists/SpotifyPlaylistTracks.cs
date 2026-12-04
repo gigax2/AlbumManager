@@ -147,7 +147,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 _logger.Warn(ex, "Playlists: Spotify playlist {0} could not be read", id);
                 result.Error = ex.Message.Contains("[404]")
                     ? "Spotify doesn't show this playlist: it is private, deleted, or one of Spotify's own (those can't be read by other apps)"
-                    : ex.Message;
+                    : ex.Message.Contains("[401]")
+                        ? "Spotify no longer accepts the sign-in (even after renewing it): open the list in Settings → Import Lists and click Authenticate with Spotify again"
+                        : ex.Message;
             }
 
             return result;
