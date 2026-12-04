@@ -99,10 +99,10 @@ namespace Lidarr.Plugin.AlbumManager.History
             // Groups are built newest first; ascending shows the oldest first.
             var slice = (ascending ? Enumerable.Reverse(groups) : groups).Skip((page - 1) * pageSize).Take(pageSize).ToList();
 
-            var albums = _albumService.GetAlbums(slice.Select(g => g[0].AlbumId).Distinct()).ToDictionary(a => a.Id);
-            var artists = _artistService.GetArtists(slice.Select(g => g[0].ArtistId).Distinct()).ToDictionary(a => a.Id);
+            var albums = _albumService.ExistingAlbums(slice.Select(g => g[0].AlbumId)).ToDictionary(a => a.Id);
+            var artists = _artistService.ExistingArtists(slice.Select(g => g[0].ArtistId)).ToDictionary(a => a.Id);
             var trackIds = slice.SelectMany(g => g).Where(h => h.TrackId > 0).Select(h => h.TrackId).Distinct().ToList();
-            var tracks = trackIds.Count > 0 ? _trackService.GetTracks(trackIds).ToDictionary(t => t.Id) : new Dictionary<int, Track>();
+            var tracks = _trackService.ExistingTracks(trackIds).ToDictionary(t => t.Id);
 
             var result = new HistoryAlbumsPage { Page = page, PageSize = pageSize, TotalRecords = total, TotalPages = totalPages };
             foreach (var g in slice)

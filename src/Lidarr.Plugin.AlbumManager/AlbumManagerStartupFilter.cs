@@ -372,7 +372,8 @@ namespace Lidarr.Plugin.AlbumManager
                     payload = playlist;
                     break;
 
-                // Wanted → Playlist Songs (?kind=wanted) and Activity → Queue (?kind=activity).
+                // Wanted → Playlist Songs (?kind=wanted), Activity → Queue (?kind=activity) and the
+                // playlist markers on Lidarr's pages (?kind=library).
                 case "playlist-status" when !post:
                     payload = _services.GetRequiredService<Playlists.IPlaylistService>().SearchStatus();
                     break;
@@ -473,7 +474,7 @@ namespace Lidarr.Plugin.AlbumManager
                 List<NzbDrone.Core.Music.Album> albums = null;
                 if (int.TryParse(context.Request.Query["albumId"], out var albumId))
                 {
-                    albums = albumService.GetAlbums(new List<int> { albumId });
+                    albums = albumService.ExistingAlbums(new[] { albumId });
                 }
                 else if (int.TryParse(context.Request.Query["artistId"], out var artistId))
                 {

@@ -309,7 +309,7 @@ namespace Lidarr.Plugin.AlbumManager.Rules
             List<Album> albums;
             if (message.AlbumIds != null && message.AlbumIds.Any())
             {
-                albums = _albumService.GetAlbums(message.AlbumIds);
+                albums = _albumService.ExistingAlbums(message.AlbumIds);
             }
             else if (message.ArtistIds != null && message.ArtistIds.Any())
             {
@@ -386,7 +386,7 @@ namespace Lidarr.Plugin.AlbumManager.Rules
             }
 
             var ids = albums.Select(a => a.Id).Distinct().ToList();
-            var fresh = ids.Count > 0 ? _albumService.GetAlbums(ids) : new List<Album>();
+            var fresh = _albumService.ExistingAlbums(ids);
             var done = 0;
             foreach (var group in fresh.GroupBy(a => a.ArtistMetadataId))
             {
@@ -575,7 +575,7 @@ namespace Lidarr.Plugin.AlbumManager.Rules
         public SetManagedResult SetManaged(List<int> albumIds, bool managed)
         {
             var result = new SetManagedResult();
-            var albums = _albumService.GetAlbums(albumIds).Where(a => a.AnyReleaseOk != managed).ToList();
+            var albums = _albumService.ExistingAlbums(albumIds).Where(a => a.AnyReleaseOk != managed).ToList();
             if (albums.Count == 0)
             {
                 return result;

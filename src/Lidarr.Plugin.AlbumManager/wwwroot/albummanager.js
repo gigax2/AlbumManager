@@ -191,7 +191,7 @@
   // Our own nodes: never taken for Lidarr's (some carry its classes), and DOM changes inside them
   // don't need a sync.
   var OWN_NODES = '#av-root, #av-pl-root, .av-menu, .av-modal-bg, #av-toasts, .av-artist-rel, .av-artist-auto, .av-wanted-auto, ' +
-    '.av-relnote, .av-edit-proxy, .av-hdr, .av-hfilters, .av-rr-info, .av-mi, .av-mi-fit, .av-is, .av-is-files, .av-is-folder, .av-dl-ext, .av-ibadge, .av-auto-note, #av-hist, #av-hist-btn, #av-plq, .av-side-child, .av-act-badge';
+    '.av-relnote, .av-edit-proxy, .av-hdr, .av-hfilters, .av-rr-info, .av-mi, .av-mi-fit, .av-is, .av-is-files, .av-is-folder, .av-dl-ext, .av-ibadge, .av-auto-note, #av-hist, #av-hist-btn, #av-plq, .av-side-child, .av-act-badge, .av-plm, .av-pl-del';
 
   function notOurs(el) {
     return !el.closest(OWN_NODES);
@@ -523,6 +523,7 @@
   // by the decorators. A different set of queued albums re-renders the "In Download Queue" filter.
   function onQueueChanged(membershipChanged) {
     paintQueue();
+    plqRender(); // playlist songs waiting on their whole album
     schedule();
     if (membershipChanged && isLibrary() && isOurView() && prefs.filter === 'downloading') {
       var act = document.activeElement;
@@ -830,7 +831,8 @@
     ['complete', 'All Tracks Downloaded'],
     ['wrongRelease', 'Wrong Release'],
     ['fixed', 'Fixed Release (Auto Release off)'],
-    ['downloading', 'In Download Queue']
+    ['downloading', 'In Download Queue'],
+    ['playlist', 'Playlist Songs']
   ];
 
   var SORTS = [
@@ -898,6 +900,7 @@
         case 'wrongRelease': if (!wrongRelease(a)) return false; break;
         case 'fixed': if (managed(a)) return false; break;
         case 'downloading': if (!data.queue[a.id]) return false; break;
+        case 'playlist': if (!plLib.byAlbum[a.id]) return false; break;
       }
       if (prefs.type !== 'any' && (a.albumType || 'Other') !== prefs.type) return false;
       return true;
@@ -1021,6 +1024,8 @@
       '#av-table tbody tr{transition:background-color 500ms}',
       '#av-table tbody tr:hover{background-color:var(--tableRowHoverBackgroundColor,rgba(255,255,255,.05))}',
       '#av-table .av-c-title{max-width:420px;overflow:hidden;text-overflow:ellipsis}',
+      // A long title gives way to its playlist marker.
+      '#av-table .av-c-title > a:not(:only-child){display:inline-block;max-width:calc(100% - 44px);overflow:hidden;text-overflow:ellipsis;vertical-align:bottom}',
       '#av-table .av-c-artist{max-width:260px;overflow:hidden;text-overflow:ellipsis}',
       // Fixed width: which albums the filters leave shown must not resize the column.
       '#av-table .av-c-release{width:300px;min-width:300px;max-width:300px;overflow:hidden;text-overflow:ellipsis}',
@@ -1124,6 +1129,21 @@
       '  font-size:11px;font-weight:600;line-height:16px;cursor:help;vertical-align:middle}',
       '.av-ibadge-over{position:absolute;left:4px;bottom:4px;z-index:3;margin:0}',
       '.av-wmark{margin-right:6px;color:var(--warningColor,#ffa500);cursor:pointer}',
+      // Playlist songs on Lidarr's pages (decorateAlbumPlaylist …)
+      '.av-plm{display:inline-flex;align-items:center;gap:4px;margin-left:8px;font-size:12px;font-weight:normal;line-height:16px;vertical-align:middle;',
+      '  white-space:nowrap;color:var(--helpTextColor,#909293);cursor:pointer}',
+      '.av-plm > svg{flex:0 0 auto;width:12px;height:12px}',
+      '.av-plm-missing{color:var(--warningColor,#ffa500)}',
+      '.av-plm-active{color:var(--primaryColor,#5d9cec)}',
+      '.av-plm-failed{color:var(--dangerColor,#f05050)}',
+      '.av-plm a{color:var(--linkColor,#5d9cec);cursor:pointer;text-decoration:none}',
+      '.av-plm a:hover{text-decoration:underline}',
+      '.av-plm a::before{content:"·";margin-right:4px;color:var(--helpTextColor,#909293)}',
+      '.av-hdr.av-hdr-pl{cursor:pointer}',
+      '.av-hdr.av-hdr-pl svg{width:15px;height:15px;vertical-align:-2px}',
+      '.av-hdr button:disabled{opacity:.5;cursor:default}',
+      '.av-pl-del svg{vertical-align:-2px}',
+      '.av-info .av-plm{margin-left:6px}',
       // Activity → History by album (decorateHistory)
       '.av-lidarr-hidden{display:none !important}',
       '.av-hist-sep{width:1px;height:40px;margin:0 10px;background:currentColor;opacity:.25}',
@@ -1407,6 +1427,7 @@
       return;
     }
 
+    plLibNeed();
     var list = visibleAlbums();
     lastVisible = list;
     pruneSelection(list);
@@ -1451,7 +1472,7 @@
                 ? '<a class="av-artist" href="' + esc(urlBase + '/artist/' + artist.foreignArtistId) + '" data-nav="/artist/' +
                   esc(artist.foreignArtistId) + '" title="' + esc(artistName(a)) + '">' + esc(artistName(a)) + '</a>'
                 : '<div class="av-meta">' + esc(artistName(a)) + '</div>') +
-              '<div class="av-meta">' + esc(meta) + '</div>' +
+              '<div class="av-meta">' + esc(meta) + plmAlbumHtml(a.id) + '</div>' +
               (data.rulesActive ? '<label class="av-auto-lbl" title="' + esc(AUTO_TIP) + '">' + autoToggle(a, true) + ' Auto release</label>' : '') +
             '</div>' +
           '</div>'
@@ -1916,7 +1937,7 @@
       return '<tr data-id="' + a.id + '"' + (rowCls ? ' class="' + rowCls + '"' : '') + '>' +
         '<td class="av-selcol"><span class="av-cb' + (sel ? ' av-on-cb' : '') + '">' + (sel ? CHECK : '') + '</span></td>' +
         '<td>' + monitorToggle(a) + '</td>' +
-        '<td class="av-c-title"><a href="' + esc(urlBase + '/album/' + a.foreignAlbumId) + '" data-nav="/album/' + esc(a.foreignAlbumId) + '" title="' + esc(a.title) + '">' + esc(a.title) + '</a></td>' +
+        '<td class="av-c-title"><a href="' + esc(urlBase + '/album/' + a.foreignAlbumId) + '" data-nav="/album/' + esc(a.foreignAlbumId) + '" title="' + esc(a.title) + '">' + esc(a.title) + '</a>' + plmAlbumHtml(a.id) + '</td>' +
         '<td class="av-c-artist">' + (artist.foreignArtistId
           ? '<a href="' + esc(urlBase + '/artist/' + artist.foreignArtistId) + '" data-nav="/artist/' + esc(artist.foreignArtistId) + '" title="' + esc(artistName(a)) + '">' + esc(artistName(a)) + '</a>'
           : esc(artistName(a))) + '</td>' +
@@ -2398,8 +2419,10 @@
   }
 
   function filterMenu() {
-    var items = FILTERS.map(function (f) {
-      return item(f[1], prefs.filter === f[0], function () { prefs.filter = f[0]; savePrefs(); renderContent(); });
+    // Playlist Songs: albums with songs of the playlists (Library → Playlists), once there are any.
+    var items = FILTERS.filter(function (f) { return f[0] !== 'playlist' || (plLib.songs && plLib.songs.length) || prefs.filter === 'playlist'; }).map(function (f) {
+      return item(f[1], prefs.filter === f[0], function () { prefs.filter = f[0]; savePrefs(); renderContent(); },
+        '', f[0] === 'playlist' ? 'Albums with songs of your playlists (Library → Playlists)' : undefined);
     });
     var types = {};
     (data.albums || []).forEach(function (a) { types[a.albumType || 'Other'] = true; });
@@ -4047,7 +4070,7 @@
       var dl = slot === 'dl' ? null : headerSlot(box, 'dl');
       box.insertBefore(el, dl);
     }
-    el.className = ['av-hdr', slot === 'dl' ? 'av-hdr-dl' : '', cls('Label-label'), cls('Label-large'), cls('Label-' + kind), cls(prefix + '-detailsLabel')].filter(Boolean).join(' ');
+    el.className = ['av-hdr', slot && slot !== 'rel' ? 'av-hdr-' + slot : '', cls('Label-label'), cls('Label-large'), cls('Label-' + kind), cls(prefix + '-detailsLabel')].filter(Boolean).join(' ');
     el.setAttribute('data-av-key', key);
     el.setAttribute('data-av-kind', kind);
     el.title = tip;
@@ -6049,6 +6072,11 @@
   };
 
   function plqKind(t) {
+    // Searched as a whole album: that album's download, once it's in Lidarr's queue.
+    if (t.search.state === 'albumSearch' && t.albumId && t.status !== 'onDisk') {
+      var st = dlState(t.albumId);
+      if (st) return [st.main.kind, dlFailed(st.main.kind) ? 3 : 0, '', 'Whole album: ' + dlText(st.main)];
+    }
     var k = PLQ_KIND[t.search.state] || ['queued', 3];
     // A run that stopped (Lidarr restarted) leaves its songs "queued": stale after half an hour.
     return PL_ACTIVE_SEARCH[t.search.state] && !plSearching(t) ? ['failed', 3, 'Stopped'] : k;
@@ -6077,7 +6105,7 @@
     });
     var rows = shown.map(function (t) {
       var k = plqKind(t);
-      var text = k[2] ? k[2] + ': ' + t.search.text : t.search.text;
+      var text = k[3] || (k[2] ? k[2] + ': ' + t.search.text : t.search.text);
       var chip = k[0] === 'done'
         ? '<span class="av-plq-done">✓ ' + esc(text) + '</span>'
         : '<span class="av-dl av-dl-' + k[0] + '"><span class="av-dl-i">' + dlIcon(k[0]) + '</span><span>' + esc(text) + '</span></span>';
@@ -6142,13 +6170,373 @@
     }
   }
 
+  // ---------------------------------------------------------------- playlist songs on Lidarr's pages
+  //
+  // The playlist songs in the library (playlist-songs?kind=library) are marked where Lidarr shows
+  // their tracks or albums. Album page: a ♫ after each such track (its playlists, its search, a Search
+  // link while it's missing) and a header label (Search for all). Artist page: the header label (also
+  // Add for songs whose album isn't in Lidarr) and a ♫ after each album title. Wanted → Missing /
+  // Cutoff Unmet and Activity → Queue: a ♫ after the album. Our Albums view: a ♫ and the "Playlist
+  // Songs" filter. Lidarr's Delete Album / Delete Artist dialogs: which playlist songs go with it.
+  // Loaded while such a page is open: every minute, every 5s while songs are being searched.
+
+  var plLib = { songs: null, text: '', loading: false, loadedAt: 0, rev: 0, sig: '', adding: false,
+    byTrack: {}, byAlbum: {}, byAlbumFid: {}, byArtist: {}, byArtistFid: {} };
+
+  function plLibPage() {
+    var p = relPath();
+    return /^\/(album|artist)\//.test(p) || /^\/wanted\/(missing|cutoffunmet)/.test(p) || /^\/activity\/queue/.test(p) ||
+      (isLibrary() && isOurView()) || !!document.querySelector('.av-pl-del');
+  }
+
+  function plLibLoad() {
+    if (plLib.loading) return;
+    plLib.loading = true;
+    pluginApi('playlist-songs?kind=library').then(okOrThrow).then(function (r) { return r.text(); })
+      .then(function (text) {
+        if (text === plLib.text) return;
+        var songs = JSON.parse(text).songs || [];
+        var maps = { byTrack: {}, byAlbum: {}, byAlbumFid: {}, byArtist: {}, byArtistFid: {} };
+        var add = function (map, k, t) { if (k) (map[k] = map[k] || []).push(t); };
+        songs.forEach(function (t) {
+          add(maps.byTrack, t.trackId, t);
+          add(maps.byAlbum, t.albumId, t);
+          add(maps.byAlbumFid, t.albumFid, t);
+          add(maps.byArtist, t.artistId, t);
+          add(maps.byArtistFid, t.artistFid, t);
+        });
+        Object.keys(maps).forEach(function (k) { plLib[k] = maps[k]; });
+        plLib.text = text;
+        plLib.songs = songs;
+        plLibChanged();
+      })
+      .catch(function () { /* not signed in yet, or Lidarr restarting: next time */ })
+      .then(function () { plLib.loading = false; plLib.loadedAt = Date.now(); });
+  }
+
+  // Lidarr's pages pick the change up in the next sync; our Albums view is redrawn only when what it
+  // shows of the songs changed (not for every search step).
+  function plLibChanged() {
+    plLib.rev++;
+    schedule();
+    var sig = JSON.stringify(Object.keys(plLib.byAlbum).map(function (id) { var m = plmAlbumInfo(plLib.byAlbum[id]); return [id, m.kind, m.text]; }));
+    if (sig !== plLib.sig) {
+      plLib.sig = sig;
+      if (document.getElementById('av-root') && data.albums) keepScroll(render);
+    }
+  }
+
+  // The songs (null until loaded); loaded again once older than a minute (5s while songs are searched).
+  function plLibNeed() {
+    if (!plLib.loading && Date.now() - plLib.loadedAt > (plStatus.active ? 4500 : 60000)) plLibLoad();
+    return plLib.songs;
+  }
+
+  setInterval(function () {
+    if (!document.hidden && plLibPage()) plLibNeed();
+  }, 5000);
+
+  var PLM_SEARCH = { queued: 'Waiting', searching: 'Searching', downloading: 'Downloading', importing: 'Importing' };
+  var PLM_RANK = { active: 0, failed: 1, missing: 2, none: 3, ok: 4 };
+
+  // A song on the markers: [kind (active, failed, missing, none, ok), short text, full text].
+  function plmState(t) {
+    var s = t.search;
+    if (s && plSearching(t)) return ['active', PLM_SEARCH[s.state] || 'Searching', s.text];
+    if (t.status === 'onDisk') return ['ok', '', 'Downloaded' + (t.otherAlbum && t.libraryAlbum ? ' (the file is on ' + t.libraryAlbum + ')' : '')];
+    if (s && s.state === 'failed') return ['failed', 'Not downloaded', s.text];
+    if (s && PL_ACTIVE_SEARCH[s.state]) return ['failed', 'Stopped', 'Stopped: ' + s.text];
+    if (s && s.state === 'albumSearch') return ['missing', 'Album searched', s.text];
+    // Its album is in Lidarr, without the song on the selected release.
+    if (t.status === 'notInLibrary' && t.albumId) {
+      return ['none', '', t.otherVersionMs ? 'The album has it only in another version (' + plDuration(t.otherVersionMs) + ')' : 'Not on the album\'s selected release'];
+    }
+    var st = PL_STATUS[t.status] || PL_STATUS.notInLibrary;
+    return [t.status === 'missing' ? 'missing' : 'none', '', st[0]];
+  }
+
+  function plmTop(songs) {
+    return songs.map(plmState).sort(function (a, b) { return PLM_RANK[a[0]] - PLM_RANK[b[0]]; })[0];
+  }
+
+  function plmLists(songs) {
+    var seen = {}, out = [];
+    songs.forEach(function (t) {
+      (t.playlists || []).forEach(function (p) { if (!seen[p.spotifyId]) { seen[p.spotifyId] = true; out.push(p); } });
+    });
+    return out;
+  }
+
+  // Where a marker leads: the playlist, or all of them when the songs are in several.
+  function plmNav(songs) {
+    var lists = plmLists(songs);
+    return lists.length === 1 ? '/playlists/' + encodeURIComponent(lists[0].spotifyId) : '/playlists';
+  }
+
+  function plmLine(t) {
+    var st = plmState(t);
+    return '• ' + t.title + ' (' + plmLists([t]).map(function (p) { return p.name; }).join(', ') + '): ' + st[2];
+  }
+
+  function plmLines(songs) {
+    return songs.slice(0, 15).map(plmLine).join('\n') + (songs.length > 15 ? '\n… and ' + (songs.length - 15) + ' more' : '');
+  }
+
+  function plmSearchable(songs) {
+    return songs.filter(function (t) { return t.canSearch && !plSearching(t); }).map(function (t) { return t.spotifyId; });
+  }
+
+  function plmClickTip(songs) {
+    return 'Click ♫ to open ' + (plmLists(songs).length === 1 ? 'the playlist' : 'Library → Playlists') + '.';
+  }
+
+  // An album's songs as a marker: its kind, its text (how many) and its tooltip.
+  function plmAlbumInfo(songs, extraTip) {
+    var top = plmTop(songs);
+    var open = songs.filter(function (t) { return t.status !== 'onDisk'; }).length;
+    return {
+      kind: top[0],
+      text: String(songs.length),
+      tip: plural(songs.length, 'playlist song') + (open ? ', ' + open + ' not downloaded' : '') + ':\n' + plmLines(songs) +
+        (extraTip ? '\n\n' + extraTip : '') + '\n\n' + plmClickTip(songs),
+      nav: plmNav(songs)
+    };
+  }
+
+  function plmAlbumHtml(albumId) {
+    var songs = plLib.byAlbum[albumId];
+    if (!songs || !songs.length) return '';
+    var m = plmAlbumInfo(songs);
+    return '<span class="av-plm av-plm-' + m.kind + '" data-plm-nav="' + esc(m.nav) + '" title="' + esc(m.tip) + '">' +
+      PL_ICONS.playlists + '<span>' + esc(m.text) + '</span></span>';
+  }
+
+  // The marker after an album link in one of Lidarr's rows.
+  function plmPlaceAfter(link, songs, extraTip) {
+    var host = link.parentNode;
+    var mark = host.querySelector(':scope > .av-plm');
+    if (!songs || !songs.length) { if (mark) mark.remove(); return; }
+    var m = plmAlbumInfo(songs, extraTip);
+    if (!mark) {
+      mark = document.createElement('span');
+    }
+    if (mark.previousSibling !== link) host.insertBefore(mark, link.nextSibling);
+    var key = JSON.stringify([m.kind, m.text, m.tip, m.nav]);
+    if (mark.getAttribute('data-av-key') === key) return;
+    mark.setAttribute('data-av-key', key);
+    mark.className = 'av-plm av-plm-' + m.kind;
+    mark.setAttribute('data-plm-nav', m.nav);
+    mark.title = m.tip;
+    mark.innerHTML = PL_ICONS.playlists + '<span>' + esc(m.text) + '</span>';
+  }
+
+  // The marker in a track's title cell (album page): its state while that matters, and Search.
+  function plmTrack(td, songs) {
+    var mark = td.querySelector(':scope > .av-plm');
+    if (!songs || !songs.length) { if (mark) mark.remove(); return; }
+    var top = plmTop(songs);
+    var ids = plmSearchable(songs);
+    var lists = plmLists(songs).map(function (p) { return p.name; });
+    var when = songs.filter(function (t) { return t.search; }).map(function (t) { return t.search.at; }).sort().pop();
+    var tip = 'In ' + (lists.length > 1 ? 'the playlists ' : 'the playlist ') + lists.join(', ') + '\n' + top[2] +
+      (when && top[0] !== 'ok' ? ' (' + plAgo(when) + ')' : '') + '\n\n' + plmClickTip(songs);
+    var html = PL_ICONS.playlists + (top[1] ? '<span>' + esc(top[1]) + '</span>' : '') +
+      (ids.length ? '<a data-plm-search="' + esc(ids.join(',')) + '" title="Download this song: from slskd, else the whole album">Search</a>' : '');
+    if (!mark) {
+      mark = document.createElement('span');
+      td.appendChild(mark);
+    } else if (td.lastChild !== mark) {
+      td.appendChild(mark);
+    }
+    var key = JSON.stringify([top[0], html, tip]);
+    if (mark.getAttribute('data-av-key') === key) return;
+    mark.setAttribute('data-av-key', key);
+    mark.className = 'av-plm av-plm-' + top[0];
+    mark.setAttribute('data-plm-nav', plmNav(songs));
+    mark.title = tip;
+    mark.innerHTML = html;
+  }
+
+  // Album and artist page: "♫ 3 playlist songs · 1 missing", Search (and Add on the artist page).
+  function plmHeader(box, prefix, songs, note) {
+    var missing = songs.filter(function (t) { return t.status === 'missing'; });
+    var notIn = songs.filter(function (t) { return t.status === 'notInLibrary' && !t.albumId; });
+    var active = songs.filter(plSearching);
+    var ids = plmSearchable(songs);
+    var addIds = notIn.filter(function (t) { return t.canAdd && !t.adding; }).map(function (t) { return t.spotifyId; });
+    var parts = [];
+    if (active.length) parts.push(active.length + ' searching');
+    else if (missing.length) parts.push(missing.length + ' missing');
+    if (notIn.length) parts.push(notIn.length + ' not in Lidarr');
+    var tip = (note ? note + '\n\n' : '') + plmLines(songs) + '\n\n' + plmClickTip(songs).replace('Click ♫', 'Click');
+    var html = '<span>' + PL_ICONS.playlists + ' ' + esc(plural(songs.length, 'playlist song')) + '</span>' +
+      (parts.length ? '<span>' + esc(parts.join(' · ')) + '</span>' : '') +
+      (ids.length ? '<button type="button" data-plm-search="' + esc(ids.join(',')) + '" title="Download the ' +
+        esc(plural(ids.length, 'missing playlist song')) + ': each from slskd, else its whole album">Search</button>' : '') +
+      (addIds.length ? '<button type="button" data-plm-add="' + esc(addIds.join(',')) + '"' + (plLib.adding ? ' disabled' : '') +
+        ' title="Add the albums of the ' + esc(plural(addIds.length, 'song')) + ' not in Lidarr (unmonitored). Nothing is searched.">' +
+        (plLib.adding ? 'Adding…' : 'Add') + '</button>' : '');
+    headerLabel(box, prefix, 'default', JSON.stringify(['pl', html, tip]), tip, html, 'pl');
+    var el = headerSlot(box, 'pl');
+    var nav = plmNav(songs);
+    if (el.getAttribute('data-plm-nav') !== nav) el.setAttribute('data-plm-nav', nav);
+  }
+
+  var PLM_ONLY_NOTE = 'Playlist-only: in Lidarr only for these songs, and not monitored. Only they are downloaded; ' +
+    'when the whole album comes in, the files of the other tracks are deleted again.';
+
+  function decorateAlbumPlaylist() {
+    var fid = pathFid('album');
+    if (!fid) return;
+    var all = plLibNeed();
+    if (!all) return;
+    var songs = plLib.byAlbumFid[fid] || [];
+    var box = labelBox('AlbumDetails');
+    var a = data.albums ? albumByFid(fid) : null;
+    if (box) {
+      if (songs.length) plmHeader(box, 'AlbumDetails', songs, a && data.playlistOnly[a.id] ? PLM_ONLY_NOTE : '');
+      else dropHeaderLabel(box, 'pl');
+    }
+    var titleCls = cls('TrackRow-title');
+    if (!titleCls) return;
+    Array.prototype.forEach.call(document.querySelectorAll('td.' + titleCls), function (td) {
+      if (!notOurs(td)) return;
+      var p = songs.length ? reactProps(td.parentNode, function (x) { return x.id && x.albumId && x.trackNumber !== undefined; }) : null;
+      plmTrack(td, p ? plLib.byTrack[p.id] : null);
+    });
+  }
+
+  function decorateArtistPlaylist() {
+    var fid = pathFid('artist');
+    var box = fid && labelBox('ArtistDetails');
+    if (!box || !plLibNeed()) return;
+    var songs = plLib.byArtistFid[fid] || [];
+    if (songs.length) plmHeader(box, 'ArtistDetails', songs, '');
+    else dropHeaderLabel(box, 'pl');
+  }
+
+  // Album rows: the artist page, Wanted → Missing / Cutoff Unmet, Activity → Queue.
+  function decoratePlaylistAlbumRows() {
+    var p = relPath();
+    var queue = /^\/activity\/queue/.test(p);
+    if (!(queue || /^\/artist\//.test(p) || /^\/wanted\/(missing|cutoffunmet)/.test(p))) return;
+    var rows = albumRows();
+    if (!rows.length || !plLibNeed()) return;
+    ensureStyle();
+    rows.forEach(function (tr) {
+      var link = tr.querySelector('td a[href*="/album/"]');
+      var fid = fidFrom(link.getAttribute('href'), 'album');
+      var songs = plLib.byAlbumFid[fid];
+      // The queue: whether only these songs stay (a playlist-only album) needs the album list.
+      var a = queue && songs && needAlbums() ? albumByFid(fid) : null;
+      plmPlaceAfter(link, songs, a && data.playlistOnly[a.id] ? PLM_ONLY_NOTE : '');
+    });
+  }
+
+  // Lidarr's Delete Album / Delete Artist dialogs (also the Library's mass delete): which playlist
+  // songs go with it.
+  function decoratePlaylistDelete() {
+    var contentCls = cls('ModalContent-modalContent');
+    if (!contentCls) return;
+    Array.prototype.forEach.call(document.querySelectorAll('.' + contentCls), function (m) {
+      var input = m.querySelector('input[name="deleteFiles"]');
+      if (!input || !notOurs(m)) return;
+      var props = reactProps(m, function (x) { return x.albumId || x.artistId || (x.artistIds && x.artistIds.length); });
+      if (!props || !plLibNeed()) return;
+      var album = !!props.albumId;
+      var songs = album ? plLib.byAlbum[props.albumId] || []
+        : [].concat.apply([], (props.artistIds || [props.artistId]).map(function (id) { return plLib.byArtist[id] || []; }));
+      var note = m.querySelector('.av-pl-del');
+      if (!songs.length) { if (note) note.remove(); return; }
+      var onDisk = songs.filter(function (t) { return t.status === 'onDisk'; }).length;
+      var lists = plmLists(songs).map(function (p) { return p.name; });
+      var what = album ? 'this album' : props.artistIds && props.artistIds.length > 1 ? 'these artists' : 'this artist';
+      var html = PL_ICONS.playlists + ' ' + esc(plural(songs.length, 'song')) + ' of ' + what + (songs.length > 1 ? ' are' : ' is') +
+        ' in your playlists (' + esc(lists.join(', ')) + '): ' + esc(songs.slice(0, 5).map(function (t) { return t.title; }).join(', ') +
+        (songs.length > 5 ? ' …' : '')) + '. ' +
+        (onDisk ? 'Deleting the files takes ' + (onDisk === songs.length ? (songs.length > 1 ? 'them' : 'it') : onDisk + ' of them') +
+          ' out of the playlists (in Jellyfin too) until downloaded again. ' : '') +
+        'Without the ' + (album ? 'album' : 'artist') + ' in Lidarr the playlist page shows ' + (songs.length > 1 ? 'them' : 'it') +
+        ' as Not in Lidarr; its Add Missing brings ' + (album ? 'the album' : 'their albums') + ' back.';
+      var key = JSON.stringify(html);
+      if (note && note.getAttribute('data-av-key') === key) return;
+      var group = input.closest('[class*="FormGroup-group"]') || input.parentNode;
+      if (!note) {
+        note = document.createElement('div');
+        note.className = 'av-pl-del';
+        group.parentNode.insertBefore(note, group.parentNode.firstChild);
+      }
+      note.setAttribute('data-av-key', key);
+      note.innerHTML = plNote(html, 'warning');
+    });
+  }
+
+  // Search from Lidarr's pages: the songs of all playlists (by Spotify id).
+  function plmSearch(ids) {
+    api('POST', '/command', { name: 'SearchPlaylistSongs', playlistId: '', trackIds: ids })
+      .then(function () {
+        toast(ids.length === 1 ? 'Searching the song…' : 'Searching ' + plural(ids.length, 'song') + '… (Activity → Queue)');
+        var now = new Date().toISOString();
+        (plLib.songs || []).forEach(function (t) {
+          if (ids.indexOf(t.spotifyId) >= 0) t.search = { state: 'queued', text: 'Waiting to be searched', at: now };
+        });
+        plLib.text = '';
+        plLibChanged();
+        setTimeout(function () { plStatusLoad(); plLibLoad(); }, 2000);
+      })
+      .catch(function (e) { toast('Search failed: ' + (e.message || e), 'error'); });
+  }
+
+  // Add (artist page): one AddPlaylistSongs per playlist (its list's root folder and profiles), each
+  // song with the first playlist that has it.
+  function plmAdd(ids) {
+    if (plLib.adding) return;
+    var byList = {};
+    (plLib.songs || []).forEach(function (t) {
+      if (!t.canAdd || ids.indexOf(t.spotifyId) < 0 || !(t.playlists || []).length) return;
+      (byList[t.playlists[0].spotifyId] = byList[t.playlists[0].spotifyId] || []).push(t.spotifyId);
+    });
+    var lists = Object.keys(byList);
+    if (!lists.length) return;
+    plLib.adding = true;
+    schedule();
+    Promise.all(lists.map(function (id) {
+      return api('POST', '/command', { name: 'AddPlaylistSongs', playlistId: id, trackIds: byList[id] })
+        .then(function (r) { return r.json(); })
+        .then(function (cmd) { return waitForCommand(cmd.id, 900); });
+    }))
+      .then(function (cmds) {
+        toast(cmds.length === 1 ? (cmds[0].message || 'Added').replace(/^Playlists: /, '') : 'Added the songs of ' + cmds.length + ' playlists');
+      })
+      .catch(function (e) { toast('Add failed: ' + (e.message || e), 'error'); })
+      .then(function () {
+        plLib.adding = false;
+        plLib.text = '';
+        plLibLoad();
+        loadAlbums(true).then(schedule);
+      });
+  }
+
+  // The markers' clicks (capture: before Lidarr's row and link handlers).
+  document.addEventListener('click', function (e) {
+    var el = e.target && e.target.closest && e.target.closest('[data-plm-search], [data-plm-add], [data-plm-nav]');
+    if (!el || e.button !== 0) return;
+    if (select.on && el.closest('#av-root')) return; // select mode: the click selects the album
+    e.preventDefault();
+    e.stopPropagation();
+    if (el.hasAttribute('data-plm-search')) plmSearch(el.getAttribute('data-plm-search').split(','));
+    else if (el.hasAttribute('data-plm-add')) { if (!el.disabled) plmAdd(el.getAttribute('data-plm-add').split(',')); }
+    else if (!e.metaKey && !e.ctrlKey && !e.shiftKey) navigate(el.getAttribute('data-plm-nav'));
+  }, true);
+
   var DECORATORS = [
     ensureSidebarItem, injectViewMenuItem, decorateArtistIndex,
     decorateArtistPage, decorateArtistHeader,
     decorateAlbumHeader, decorateAlbumTracks, decorateAlbumToolbar, openPendingInteractive,
     decorateEditRelease, decorateAutoSwitch, decorateManualImport, decorateInteractiveSearch,
     decorateWanted, decorateUnmapped, decorateHistory, decoratePlugins,
-    decorateRulesForm, decorateRulesLinks, decorateHideIcons, decoratePlaylists, decoratePlaylistQueue, decorateActivityBadge
+    decorateRulesForm, decorateRulesLinks, decorateHideIcons, decoratePlaylists, decoratePlaylistQueue, decorateActivityBadge,
+    decorateAlbumPlaylist, decorateArtistPlaylist, decoratePlaylistAlbumRows, decoratePlaylistDelete
   ];
 
   function sync() {

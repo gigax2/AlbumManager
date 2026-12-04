@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Lidarr.Plugin.AlbumManager.Rules;
 using NzbDrone.Core.MediaFiles;
 using NzbDrone.Core.Music;
@@ -22,6 +23,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         private readonly IMediaFileService _mediaFileService;
 
         private Dictionary<string, Artist> _artistsByMbid;
+        private Dictionary<int, Artist> _artistsByMetadata;
         private Dictionary<string, List<Artist>> _artistsByName;
         private Dictionary<string, Album> _albumsByMbid;
         private Dictionary<int, Album> _albumsById;
@@ -57,7 +59,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 .Select(f => f.Match.TrackFileId).Distinct().ToList();
             if (fileIds.Count > 0)
             {
-                foreach (var file in _mediaFileService.Get(fileIds))
+                foreach (var file in _mediaFileService.ExistingFiles(fileIds))
                 {
                     _paths[file.Id] = file.Path;
                 }
@@ -119,6 +121,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     same.Add(artist);
                 }
             }
+
+            _artistsByMetadata = artists.GroupBy(a => a.ArtistMetadataId).ToDictionary(g => g.Key, g => g.First());
 
             var albums = _albumService.GetAllAlbums();
             _albumsById = albums.ToDictionary(a => a.Id);
@@ -216,7 +220,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
             if (spotifyAlbum != null)
             {
-                Add(_artistsByMbid.Values.FirstOrDefault(a => a.ArtistMetadataId == spotifyAlbum.ArtistMetadataId));
+                Add(_artistsByMetadata.GetValueOrDefault(spotifyAlbum.ArtistMetadataId));
             }
 
             if (!string.IsNullOrEmpty(entry.ArtistMbid) && _artistsByMbid.TryGetValue(entry.ArtistMbid, out var byId))
@@ -250,6 +254,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     Track = t,
                     AlbumId = _albumOfRelease[t.AlbumReleaseId],
                     Words = TrackMatch.Words(t.Title),
+                    Core = CoreWords(t.Title),
                     Versions = VersionsOf(t.Title),
                     Duration = t.Duration
                 })
@@ -267,8 +272,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             "bootleg", "mashup", "vip", "nightcore", "slowed", "sped", "reverb", "8d", "unplugged", "orchestral"
         };
 
-        // The same title (one may continue the other: "Song - 2011 Remaster", "Song (feat. X)", but not with
-        // words of another version: "Song (X Remix)"), and the same version when both lengths are known.
+        // The same title (one may carry an addition the other lacks: "Song - 2011 Remaster", "Song feat. X",
+        // brackets; not just more words: "Love" isn't "Love Me Again"), the same version words ("Song
+        // (X Remix)" isn't "Song"), and about the same length when both are known.
         private static bool SameSong(Song a, Song b)
         {
             var x = a.Words;
@@ -278,8 +284,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 return false;
             }
 
-            var (shorter, longer) = x.Count <= y.Count ? (x, y) : (y, x);
-            var sameTitle = longer.Take(shorter.Count).SequenceEqual(shorter) && a.Versions.SetEquals(b.Versions);
+            var sameTitle = (x.SequenceEqual(y) || x.SequenceEqual(b.Core) || a.Core.SequenceEqual(y)) && a.Versions.SetEquals(b.Versions);
             return sameTitle && (a.Duration <= 0 || b.Duration <= 0 || Math.Abs(a.Duration - b.Duration) <= MaxLengthDifferenceMs);
         }
 
@@ -291,6 +296,13 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         internal static HashSet<string> VersionsOf(string title) =>
             TrackMatch.AllWords(title).Where(VersionWords.Contains).Select(w => w == "remixes" || w == "rmx" ? "remix" : w).ToHashSet();
 
+        private static readonly Regex Bracketed = new Regex(@"[\(\[][^\)\]]*[\)\]]", RegexOptions.Compiled);
+        private static readonly Regex Addition = new Regex(@"\s+[-–—]\s+.*$|\s+(feat\.?|ft\.|featuring)\s.*$",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        // The title's words without what is added after a dash or "feat.".
+        private static List<string> CoreWords(string title) => TrackMatch.Words(Addition.Replace(Bracketed.Replace(title ?? string.Empty, " "), string.Empty));
+
         private static int LengthDifference(Song a, Song b) =>
             a.Duration > 0 && b.Duration > 0 ? Math.Abs(a.Duration - b.Duration) : MaxLengthDifferenceMs;
 
@@ -301,11 +313,12 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             public Track Track;
             public int AlbumId;
             public List<string> Words;
+            public List<string> Core;
             public HashSet<string> Versions;
             public int Duration;
 
             public static Song Of(string title, int duration) =>
-                new Song { Words = TrackMatch.Words(title), Versions = VersionsOf(title), Duration = duration };
+                new Song { Words = TrackMatch.Words(title), Core = CoreWords(title), Versions = VersionsOf(title), Duration = duration };
         }
 
         private sealed class Match

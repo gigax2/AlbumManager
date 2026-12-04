@@ -68,7 +68,7 @@ namespace Lidarr.Plugin.AlbumManager.Rules
                 // through every complete album first.
                 var albums = model.Body switch
                 {
-                    AlbumSearchCommand c => c.AlbumIds != null && c.AlbumIds.Any() ? _albumService.GetAlbums(c.AlbumIds) : null,
+                    AlbumSearchCommand c => c.AlbumIds != null && c.AlbumIds.Any() ? _albumService.ExistingAlbums(c.AlbumIds) : null,
                     ArtistSearchCommand c => _albumService.GetAlbumsByArtist(c.ArtistId).Where(a => a.Monitored).ToList(),
                     MissingAlbumSearchCommand c => _albumService.AlbumsWithoutFiles(SearchSpec()).Records
                         .Where(a => !c.ArtistId.HasValue || a.ArtistId == c.ArtistId.Value).ToList(),

@@ -20,6 +20,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public List<string> TrackIds { get; set; } = new List<string>();
 
         public override bool SendUpdatesToClient => true;
+
+        // One at a time: two adding the same new artist would collide.
+        public override bool IsTypeExclusive => true;
     }
 
     // Adds what a playlist song needs as Lidarr's import lists add albums, but unmonitored: the album
@@ -174,6 +177,12 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     var existing = _artistService.FindById(group.Key);
                     if (existing != null)
                     {
+                        // Nothing to add for these songs (no "Adding…"), unless the artist was added just now.
+                        if (!refresh.Contains(existing.Id))
+                        {
+                            failedSongs.UnionWith(group.Select(s => s.SpotifyId));
+                        }
+
                         continue;
                     }
 
@@ -323,7 +332,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                                           StringComparer.OrdinalIgnoreCase);
                 });
 
-                foreach (var album in refreshed.Where(a => songsByAlbum.ContainsKey(a.ForeignAlbumId)))
+                // A monitored album is the user's to manage.
+                foreach (var album in refreshed.Where(a => !a.Monitored && songsByAlbum.ContainsKey(a.ForeignAlbumId)))
                 {
                     ReleaseWithSongs(album, songsByAlbum[album.ForeignAlbumId]);
                 }
@@ -342,7 +352,14 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 return;
             }
 
-            var tracks = _trackService.GetTracksByReleases(releases.Select(r => r.Id).ToList()).ToLookup(t => t.AlbumReleaseId);
+            var all = _trackService.GetTracksByReleases(releases.Select(r => r.Id).ToList());
+            if (all.Any(t => t.TrackFileId > 0))
+            {
+                // With files the release stays: switching would unlink them.
+                return;
+            }
+
+            var tracks = all.ToLookup(t => t.AlbumReleaseId);
             int Has(AlbumRelease r) => songs.Count(s => tracks[r.Id].Any(t => PlaylistResolver.SameSong(s, t)));
 
             var current = releases.FirstOrDefault(r => r.Monitored);

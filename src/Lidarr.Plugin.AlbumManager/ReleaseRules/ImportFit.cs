@@ -17,7 +17,7 @@ namespace Lidarr.Plugin.AlbumManager.Rules
                 return results;
             }
 
-            var matched = trackService.GetTracks(files.SelectMany(f => f.TrackIds).Distinct().ToList()).ToDictionary(t => t.Id);
+            var matched = trackService.ExistingTracks(files.SelectMany(f => f.TrackIds)).ToDictionary(t => t.Id);
             var target = request.TargetReleaseId > 0
                 ? TrackMatch.Ordered(trackService.GetTracksByRelease(request.TargetReleaseId))
                 : new List<Track>();

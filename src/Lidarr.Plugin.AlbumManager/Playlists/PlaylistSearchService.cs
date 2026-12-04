@@ -29,6 +29,10 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         // Spotify ids of the songs; empty: every Missing song of the playlist.
         public List<string> TrackIds { get; set; } = new List<string>();
 
+        // Makes every command its own: Lidarr drops one equal to a queued or running one, and a running
+        // search stays "running" while the same song may be asked for again.
+        public string Request { get; set; } = Guid.NewGuid().ToString("N");
+
         public override bool SendUpdatesToClient => true;
     }
 
@@ -58,12 +62,13 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         };
 
 
-        private static readonly object Running = new object();
+        // The one search run (Soulseek bans clients that search too much at once). A command that comes
+        // while it runs hands it its songs and ends: waiting instead would hold one of Lidarr's three
+        // command threads each, with none left for the Manual Import the run waits on.
+        private static readonly object Gate = new object();
+        private static SearchRun _run;
 
-        // Search runs started and not finished (one runs, others wait for it).
-        private static int _runs;
-
-        public static bool SearchRunning => Volatile.Read(ref _runs) > 0;
+        public static bool SearchRunning => Volatile.Read(ref _run) != null;
 
         private readonly IPlaylistStore _store;
         private readonly IDownloadClientRepository _downloadClients;
@@ -130,42 +135,79 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 return;
             }
 
-            // Songs whose download was under way (a run cut off, or searched again): that file is followed
-            // first. The others wait for their search.
-            var ids = songs.Select(s => s.SpotifyId).Where(id => id != null).ToHashSet();
-            var resume = _store.Update(d =>
+            SearchRun run;
+            lock (Gate)
             {
-                var files = new Dictionary<string, Candidate>();
-                foreach (var id in ids)
+                if (_run != null)
                 {
-                    if (d.Searches.TryGetValue(id, out var s) && s.File != null && s.User != null &&
-                        (s.State == SearchState.Downloading || s.State == SearchState.Importing))
-                    {
-                        files[id] = new Candidate { Username = s.User, Filename = s.File, Size = s.Size };
-                    }
-                    else
-                    {
-                        d.Searches[id] = new SongSearch { State = SearchState.Queued, Text = "Waiting to be searched", At = DateTime.UtcNow };
-                    }
+                    var added = Add(_run, songs);
+                    _logger.ProgressInfo($"Playlists: {added} song{(added == 1 ? "" : "s")} added to the running search");
+                    return;
                 }
 
-                return (files, true);
-            });
+                run = new SearchRun();
+                Add(run, songs);
+                _run = run;
+            }
 
-            // One search run at a time: Soulseek bans clients that search too much at once.
-            Interlocked.Increment(ref _runs);
             try
             {
-                lock (Running)
-                {
-                    Run(songs, resume);
-                }
+                Run(run);
             }
             finally
             {
-                Interlocked.Decrement(ref _runs);
+                lock (Gate)
+                {
+                    if (_run == run)
+                    {
+                        _run = null;
+                    }
+                }
             }
         }
+
+        // Queues the songs the run isn't already working on. Songs whose download was under way (a run cut
+        // off by a restart): that file is followed first. The others wait for their search. Gate held.
+        private int Add(SearchRun run, List<PlaylistEntry> songs)
+        {
+            return _store.Update(d =>
+            {
+                var added = 0;
+                foreach (var song in songs)
+                {
+                    SongSearch s = null;
+                    if (song.SpotifyId != null)
+                    {
+                        d.Searches.TryGetValue(song.SpotifyId, out s);
+                    }
+
+                    if (run.Tracks.Contains(song.TrackId) && s != null && UnderWay(s.State))
+                    {
+                        continue;
+                    }
+
+                    var job = new Job { Song = song };
+                    if (s?.File != null && s.User != null && (s.State == SearchState.Downloading || s.State == SearchState.Importing))
+                    {
+                        job.Resume = new Candidate { Username = s.User, Filename = s.File, Size = s.Size };
+                    }
+                    else if (song.SpotifyId != null)
+                    {
+                        d.Searches[song.SpotifyId] = new SongSearch { State = SearchState.Queued, Text = "Waiting to be searched", At = DateTime.UtcNow };
+                    }
+
+                    run.Tracks.Add(song.TrackId);
+                    run.Queue.Enqueue(job);
+                    run.Total++;
+                    added++;
+                }
+
+                return (added, added > 0);
+            });
+        }
+
+        private static bool UnderWay(string state) =>
+            state == SearchState.Queued || state == SearchState.Searching || state == SearchState.Downloading || state == SearchState.Importing;
 
         // At start: the songs a run left under way (Lidarr stopped meanwhile) are taken up again.
         public void Handle(ApplicationStartedEvent message)
@@ -174,9 +216,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             {
                 var since = DateTime.UtcNow - TimeSpan.FromDays(1);
                 var ids = _store.Read(d => d.Playlists.SelectMany(p => p.Tracks)
-                    .Where(t => CanSearch(t) && t.SpotifyId != null && d.Searches.TryGetValue(t.SpotifyId, out var s) && s.At > since &&
-                                (s.State == SearchState.Queued || s.State == SearchState.Searching ||
-                                 s.State == SearchState.Downloading || s.State == SearchState.Importing))
+                    .Where(t => CanSearch(t) && t.SpotifyId != null && d.Searches.TryGetValue(t.SpotifyId, out var s) && s.At > since && UnderWay(s.State))
                     .Select(t => t.SpotifyId).Distinct().ToList());
                 if (ids.Count > 0)
                 {
@@ -190,7 +230,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             }
         }
 
-        private void Run(List<PlaylistEntry> songs, Dictionary<string, Candidate> resume)
+        private void Run(SearchRun run)
         {
             var slskd = Slskd();
             string downloads = null;
@@ -208,93 +248,139 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             }
 
             var pending = new List<Download>();
-            var albumSearches = new HashSet<int>();
+
+            // Albums to search as a whole: not asked for yet, and asked for.
+            var toSearch = new HashSet<int>();
+            var searched = new HashSet<int>();
             var retryAlbums = new HashSet<int>();
             var done = 0;
-            foreach (var song in songs)
+            while (true)
             {
+                Job job;
+                lock (Gate)
+                {
+                    run.Queue.TryDequeue(out job);
+                }
+
                 // The downloads so far are followed (and imported) between the searches, not only after the last.
                 Poll(slskd, downloads, pending, retryAlbums);
-                _logger.ProgressInfo($"Playlists: searching {++done} of {songs.Count}: {song.Title}");
-                Track track;
-                try
+                if (job != null)
                 {
-                    track = _trackService.GetTrack(song.TrackId);
-                }
-                catch (Exception)
-                {
-                    SetState(song.SpotifyId, SearchState.Failed, "The track is no longer in Lidarr");
+                    _logger.ProgressInfo($"Playlists: searching {++done} of {run.Total}: {job.Song.Title}");
+                    SearchSong(slskd, job, pending, toSearch);
                     continue;
                 }
 
-                if (track.TrackFileId > 0)
+                SearchAlbums(toSearch, searched);
+                if (pending.Any(p => p.Current != null && !p.Imported))
                 {
-                    SetState(song.SpotifyId, SearchState.Imported, "Imported");
+                    Thread.Sleep(5000);
                     continue;
                 }
 
-                if (!PlaylistResolver.SameSong(song, track))
+                retryAlbums.ExceptWith(searched);
+                SearchAlbums(retryAlbums, searched);
+                lock (Gate)
                 {
-                    SetState(song.SpotifyId, SearchState.Failed, $"Lidarr's track \"{track.Title}\" isn't this song");
-                    continue;
-                }
-
-                if (slskd != null && song.SpotifyId != null && resume.TryGetValue(song.SpotifyId, out var file))
-                {
-                    // Already asked of slskd: followed from there; a search only if that file fails.
-                    _logger.Info("Playlists: following the download of \"{0}\" from {1} again", song.Title, file.Username);
-                    pending.Add(new Download
+                    // Songs handed over meanwhile; else the run ends here, so the next command starts one.
+                    if (run.Queue.Count == 0)
                     {
-                        Song = song, Track = track, Candidates = new List<Candidate> { file }, Next = 1, Current = file,
-                        ProgressAt = DateTime.UtcNow, Percent = -1, SearchLater = true
-                    });
-                    continue;
-                }
-
-                List<Candidate> candidates = null;
-                if (slskd != null)
-                {
-                    SetState(song.SpotifyId, SearchState.Searching, "Searching slskd");
-                    try
-                    {
-                        candidates = Candidates(slskd, song, track);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.Warn(ex, "Playlists: slskd search for \"{0}\" failed", song.Title);
+                        _run = null;
+                        break;
                     }
                 }
-
-                if (candidates == null || candidates.Count == 0)
-                {
-                    albumSearches.Add(song.AlbumId);
-                    SetState(song.SpotifyId, SearchState.AlbumSearch,
-                        slskd == null ? "No slskd download client: searching the whole album" : "Not on slskd: searching the whole album");
-                    continue;
-                }
-
-                var download = new Download { Song = song, Track = track, Candidates = candidates };
-                if (Start(slskd, download))
-                {
-                    pending.Add(download);
-                }
-                else
-                {
-                    albumSearches.Add(song.AlbumId);
-                }
             }
-
-            if (albumSearches.Count > 0)
-            {
-                // Manual: Lidarr searches an unmonitored album only when the user asks for it.
-                _commandQueue.Push(new AlbumSearchCommand(albumSearches.ToList()), CommandPriority.Normal, CommandTrigger.Manual);
-            }
-
-            Wait(slskd, downloads, pending, albumSearches, retryAlbums);
 
             var imported = pending.Count(p => p.Imported);
-            _logger.ProgressInfo($"Playlists: {imported} of {songs.Count} songs downloaded from slskd" +
-                                 (albumSearches.Count > 0 ? $"; whole-album search for {albumSearches.Count} album{(albumSearches.Count == 1 ? "" : "s")}" : ""));
+            _logger.ProgressInfo($"Playlists: {imported} of {run.Total} songs downloaded from slskd" +
+                                 (searched.Count > 0 ? $"; whole-album search for {searched.Count} album{(searched.Count == 1 ? "" : "s")}" : ""));
+        }
+
+        // Lidarr's search for these albums; they move to `searched`.
+        private void SearchAlbums(HashSet<int> albums, HashSet<int> searched)
+        {
+            if (albums.Count == 0)
+            {
+                return;
+            }
+
+            // Manual: Lidarr searches an unmonitored album only when the user asks for it.
+            _commandQueue.Push(new AlbumSearchCommand(albums.ToList()), CommandPriority.Normal, CommandTrigger.Manual);
+            searched.UnionWith(albums);
+            albums.Clear();
+        }
+
+        // One song: its file on slskd asked for (followed by Poll), else its album marked for a search.
+        private void SearchSong(SlskdClient slskd, Job job, List<Download> pending, HashSet<int> toSearch)
+        {
+            var song = job.Song;
+            Track track;
+            try
+            {
+                track = _trackService.GetTrack(song.TrackId);
+            }
+            catch (Exception)
+            {
+                SetState(song.SpotifyId, SearchState.Failed, "The track is no longer in Lidarr");
+                return;
+            }
+
+            if (track.TrackFileId > 0)
+            {
+                SetState(song.SpotifyId, SearchState.Imported, "Imported");
+                return;
+            }
+
+            if (!PlaylistResolver.SameSong(song, track))
+            {
+                SetState(song.SpotifyId, SearchState.Failed, $"Lidarr's track \"{track.Title}\" isn't this song");
+                return;
+            }
+
+            if (slskd != null && job.Resume != null)
+            {
+                // Already asked of slskd: followed from there; a search only if that file fails.
+                var file = job.Resume;
+                _logger.Info("Playlists: following the download of \"{0}\" from {1} again", song.Title, file.Username);
+                pending.Add(new Download
+                {
+                    Song = song, Track = track, Candidates = new List<Candidate> { file }, Next = 1, Current = file,
+                    ProgressAt = DateTime.UtcNow, Percent = -1, SearchLater = true
+                });
+                return;
+            }
+
+            List<Candidate> candidates = null;
+            if (slskd != null)
+            {
+                SetState(song.SpotifyId, SearchState.Searching, "Searching slskd");
+                try
+                {
+                    candidates = Candidates(slskd, song, track);
+                }
+                catch (Exception ex)
+                {
+                    _logger.Warn(ex, "Playlists: slskd search for \"{0}\" failed", song.Title);
+                }
+            }
+
+            if (candidates == null || candidates.Count == 0)
+            {
+                toSearch.Add(song.AlbumId);
+                SetState(song.SpotifyId, SearchState.AlbumSearch,
+                    slskd == null ? "No slskd download client: searching the whole album" : "Not on slskd: searching the whole album");
+                return;
+            }
+
+            var download = new Download { Song = song, Track = track, Candidates = candidates };
+            if (Start(slskd, download))
+            {
+                pending.Add(download);
+            }
+            else
+            {
+                toSearch.Add(song.AlbumId);
+            }
         }
 
         // The slskd download client (Tubifarry) Lidarr has, as an API client.
@@ -327,6 +413,11 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             var artistName = song.Artists?.FirstOrDefault() ?? song.AlbumArtist ?? artist.Name;
             var artistWords = Words(artistName);
             var seconds = (track.Duration > 0 ? track.Duration : song.DurationMs) / 1000;
+            if (title.Count == 0)
+            {
+                return new List<Candidate>();
+            }
+
             var query = string.Join(" ", artistWords.Concat(title));
             var versions = PlaylistResolver.VersionsOf(song.Title);
 
@@ -341,9 +432,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     }
 
                     var name = Path.GetFileNameWithoutExtension(file.Filename.Replace('\\', '/').Split('/').Last());
-                    var nameWords = TrackMatch.AllWords(name);
-                    var pathWords = Words(file.Filename).ToHashSet();
-                    if (!title.All(nameWords.Contains) || !artistWords.All(pathWords.Contains) ||
+                    var pathWords = TrackMatch.AllWords(file.Filename).ToHashSet();
+                    if (!FileTitle.Names(name, title, artistWords, TrackMatch.AllWords(song.Title)) || !artistWords.All(pathWords.Contains) ||
                         !PlaylistResolver.VersionsOf(name).SetEquals(versions))
                     {
                         continue;
@@ -449,6 +539,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     download.Current = c;
                     download.ProgressAt = DateTime.UtcNow;
                     download.Percent = -1;
+                    download.Shown = null;
                     SetState(download, SearchState.Downloading, $"Queued at {c.Username}");
                     return true;
                 }
@@ -465,24 +556,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             return false;
         }
 
-        // Follows the downloads; each finished one is imported, a failed or stalled one tries the next file.
-        private void Wait(SlskdClient slskd, string downloads, List<Download> pending, HashSet<int> albumSearches, HashSet<int> retryAlbums)
-        {
-            while (pending.Any(p => p.Current != null && !p.Imported))
-            {
-                Thread.Sleep(5000);
-                Poll(slskd, downloads, pending, retryAlbums);
-            }
-
-            retryAlbums.ExceptWith(albumSearches);
-            if (retryAlbums.Count > 0)
-            {
-                _commandQueue.Push(new AlbumSearchCommand(retryAlbums.ToList()), CommandPriority.Normal, CommandTrigger.Manual);
-                albumSearches.UnionWith(retryAlbums);
-            }
-        }
-
-        // One look at each running download: progress, import when done, the next file when it failed.
+        // One look at each running download (a finished one is imported, a failed or stalled one tries the next file): progress, import when done, the next file when it failed.
         private void Poll(SlskdClient slskd, string downloads, List<Download> pending, HashSet<int> retryAlbums)
         {
             foreach (var d in pending.Where(p => p.Current != null && !p.Imported).ToList())
@@ -524,8 +598,14 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 {
                     d.Percent = (int)transfer.PercentComplete;
                     d.ProgressAt = DateTime.UtcNow;
-                    SetState(d, SearchState.Downloading,
-                        transfer.State == "InProgress" ? $"Downloading ({d.Percent}%)" : $"{transfer.State} at {d.Current.Username}");
+                    // Every save writes the whole store: in steps of 5%, not at every percent.
+                    var shown = transfer.State == "InProgress" ? $"InProgress {d.Percent / 5}" : transfer.State;
+                    if (shown != d.Shown)
+                    {
+                        d.Shown = shown;
+                        SetState(d, SearchState.Downloading,
+                            transfer.State == "InProgress" ? $"Downloading ({d.Percent}%)" : $"{transfer.State} at {d.Current.Username}");
+                    }
                 }
 
                 if (failed || DateTime.UtcNow - d.ProgressAt > Stalled)
@@ -706,7 +786,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             try
             {
                 var album = message.Album;
-                if (album == null || album.Monitored)
+                // Downloads only: files a rescan finds are the user's own.
+                if (album == null || album.Monitored || !(message.NewDownload || message.DownloadId != null))
                 {
                     return;
                 }
@@ -730,13 +811,23 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 // A file holding a wanted track too (one file for several tracks) stays.
                 var wantedFiles = tracks.Where(t => keep.Contains(t.Id) || songs.Any(s => PlaylistResolver.SameSong(s, t))).Select(t => t.TrackFileId).ToHashSet();
                 drop.RemoveAll(wantedFiles.Contains);
+
+                // Only files of this import.
+                var imported = (message.ImportedTracks ?? new List<TrackFile>()).Select(f => f.Id).ToHashSet();
+                drop.RemoveAll(id => !imported.Contains(id));
                 if (drop.Count == 0)
                 {
                     return;
                 }
 
+                if (wantedFiles.Count == 0)
+                {
+                    _logger.Warn("Playlists: \"{0}\" came in without a file recognized as one of its playlist songs; keeping all its files", album.Title);
+                    return;
+                }
+
                 var artist = message.Artist ?? _artistService.GetArtist(album.Artist.Value.Id);
-                foreach (var file in _mediaFileService.Get(drop))
+                foreach (var file in _mediaFileService.ExistingFiles(drop))
                 {
                     _deleteMediaFiles.DeleteTrackFile(artist, file);
                 }
@@ -747,6 +838,23 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             {
                 _logger.Warn(ex, "Playlists: removing the non-playlist songs of an imported album failed");
             }
+        }
+
+        private sealed class SearchRun
+        {
+            public readonly Queue<Job> Queue = new Queue<Job>();
+
+            // Track ids handed to the run, and how many songs.
+            public readonly HashSet<int> Tracks = new HashSet<int>();
+            public int Total;
+        }
+
+        private sealed class Job
+        {
+            public PlaylistEntry Song;
+
+            // The file already asked of slskd, if any.
+            public Candidate Resume;
         }
 
         private sealed class Candidate
@@ -769,6 +877,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             public int Next;
             public Candidate Current;
             public int Percent;
+
+            // The progress last saved (state, 5% step).
+            public string Shown;
             public DateTime ProgressAt;
             public bool Imported;
 
