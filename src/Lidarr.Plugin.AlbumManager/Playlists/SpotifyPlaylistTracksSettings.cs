@@ -55,6 +55,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             PlaylistIds = Array.Empty<string>();
             PlaylistLinks = Array.Empty<string>();
             JellyfinPathMappings = Array.Empty<KeyValuePair<string, string>>();
+            DeleteRemovedSongs = true;
         }
 
         public override string Scope => "playlist-read-private";
@@ -83,6 +84,10 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         [FieldDefinition(6, Label = "Jellyfin Path Mappings", Type = FieldType.KeyValueList,
             HelpText = "When Jellyfin sees the music under another path: Lidarr's path (e.g. /music) and Jellyfin's (e.g. /media/music).")]
         public IEnumerable<KeyValuePair<string, string>> JellyfinPathMappings { get; set; }
+
+        [FieldDefinition(7, Label = "Delete Removed Songs", Type = FieldType.Checkbox,
+            HelpText = "When a song leaves the playlists, delete its file if Add brought it in: not when its album is monitored, another playlist has the song, or the file was in your library before.")]
+        public bool DeleteRemovedSongs { get; set; }
 
         // The playlist id in a link (open.spotify.com/playlist/<id>?si=…, spotify:playlist:<id>, or the id).
         public static string PlaylistId(string link)

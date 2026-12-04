@@ -179,6 +179,12 @@ Each song shows its state (queued, searching, downloading, importing, album sear
 saves to a folder Lidarr sees under another path? Add a Remote Path Mapping (Settings → Download
 Clients).
 
+When a song leaves the playlists (or a playlist is taken out of the list), its file is deleted if Add
+brought it in: the album is unmonitored and was added by Add, or its artist was. Files stay when the
+album is monitored, another playlist has the song, or the file was in your library before. A playlist
+that suddenly reads without songs deletes nothing. **Delete Removed Songs** in the list's settings
+turns this off.
+
 ### Jellyfin
 
 With an **Emby / Jellyfin** connection (Settings → Connect, with an API key), every playlist is kept as

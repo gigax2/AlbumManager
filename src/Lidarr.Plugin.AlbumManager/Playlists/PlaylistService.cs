@@ -70,6 +70,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         private readonly IReleaseService _releaseService;
         private readonly ITrackService _trackService;
         private readonly IMediaFileService _mediaFileService;
+        private readonly IDeleteMediaFiles _deleteMediaFiles;
         private readonly IManageCommandQueue _commandQueue;
         private readonly Logger _logger;
 
@@ -88,6 +89,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                                IReleaseService releaseService,
                                ITrackService trackService,
                                IMediaFileService mediaFileService,
+                               IDeleteMediaFiles deleteMediaFiles,
                                IManageCommandQueue commandQueue,
                                Logger logger)
         {
@@ -99,6 +101,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             _releaseService = releaseService;
             _trackService = trackService;
             _mediaFileService = mediaFileService;
+            _deleteMediaFiles = deleteMediaFiles;
             _commandQueue = commandQueue;
             _logger = logger;
             _timer = new Timer(_ => RunLater(), null, Timeout.Infinite, Timeout.Infinite);
@@ -128,6 +131,11 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             _work.Wait();
             try
             {
+                // Files of songs that were on disk before this sync (the playlists read now, and those no
+                // longer synced): the ones no playlist has any more are deleted after it (DeleteRemoved).
+                var removed = new HashSet<int>();
+                var used = new HashSet<int>();
+                var usedTracks = new HashSet<int>();
                 _store.Update(data =>
                 {
                     var now = DateTime.UtcNow;
@@ -170,6 +178,17 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                             t.ArtistMbid = Mbid(data, t.AlbumArtistSpotifyId);
                         }
 
+                        // A playlist that suddenly reads empty is more likely Spotify refusing than the user
+                        // emptying it: nothing of it is deleted.
+                        if (f.Tracks.Count > 0 || stored.Tracks.Count == 0)
+                        {
+                            removed.UnionWith(stored.Tracks.Where(t => t.Status == EntryStatus.OnDisk && t.TrackFileId > 0).Select(t => t.TrackFileId));
+                        }
+                        else
+                        {
+                            _logger.Warn("Playlists: \"{0}\" read without songs; keeping its files", stored.Name);
+                        }
+
                         // What the last pass found stays until the next one (just below).
                         var before = stored.Tracks.Where(t => t.SpotifyId != null).GroupBy(t => t.SpotifyId).ToDictionary(g => g.Key, g => g.First());
                         foreach (var t in f.Tracks.Where(t => t.SpotifyId != null && before.ContainsKey(t.SpotifyId)))
@@ -185,6 +204,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     foreach (var gone in data.Playlists.Where(p => p.ListId == listId && !wanted.Contains(p.SpotifyId)).ToList())
                     {
                         data.Playlists.Remove(gone);
+                        removed.UnionWith(gone.Tracks.Where(t => t.Status == EntryStatus.OnDisk && t.TrackFileId > 0).Select(t => t.TrackFileId));
                         if (!string.IsNullOrEmpty(gone.Jellyfin.PlaylistId))
                         {
                             data.JellyfinDeletes.Add(gone.Jellyfin.PlaylistId);
@@ -194,8 +214,30 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     }
 
                     NewResolver().Resolve(data.Playlists.SelectMany(p => p.Tracks));
+                    var all = data.Playlists.SelectMany(p => p.Tracks).ToList();
+                    used.UnionWith(all.Where(t => t.TrackFileId > 0).Select(t => t.TrackFileId));
+                    usedTracks.UnionWith(all.Where(t => t.TrackId > 0).Select(t => t.TrackId));
+
+                    // Search and Add states of songs no playlist has any more.
+                    var ids = all.Select(t => t.SpotifyId).Where(id => id != null).ToHashSet();
+                    foreach (var id in data.Searches.Keys.Where(k => !ids.Contains(k)).ToList())
+                    {
+                        data.Searches.Remove(id);
+                    }
+
+                    foreach (var id in data.Adding.Keys.Where(k => !ids.Contains(k)).ToList())
+                    {
+                        data.Adding.Remove(id);
+                    }
+
                     return (true, true);
                 });
+
+                removed.ExceptWith(used);
+                if (removed.Count > 0 && settings?.DeleteRemovedSongs != false)
+                {
+                    DeleteRemoved(removed, usedTracks);
+                }
 
                 foreach (var p in fetched)
                 {
@@ -209,6 +251,55 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             finally
             {
                 _work.Release();
+            }
+        }
+
+        // Deletes the files of songs no playlist has any more, when the plugin brought them in: the album
+        // is unmonitored and was added by Add (or its artist was), and no playlist wants a track the file
+        // holds. Files that were in the library before, or of albums wanted whole, stay.
+        private void DeleteRemoved(HashSet<int> fileIds, HashSet<int> usedTracks)
+        {
+            var (addedAlbums, addedArtists) = _store.Read(d => (
+                d.AddedAlbums.ToHashSet(StringComparer.OrdinalIgnoreCase),
+                d.AddedArtists.ToHashSet(StringComparer.OrdinalIgnoreCase)));
+            var deleted = new List<string>();
+            foreach (var file in _mediaFileService.Get(fileIds))
+            {
+                try
+                {
+                    var album = _albumService.GetAlbum(file.AlbumId);
+                    if (album == null || album.Monitored)
+                    {
+                        continue;
+                    }
+
+                    var artist = _artistService.GetArtistByMetadataId(album.ArtistMetadataId);
+                    if (artist == null || !(addedAlbums.Contains(album.ForeignAlbumId) || addedArtists.Contains(artist.ForeignArtistId)))
+                    {
+                        continue;
+                    }
+
+                    if (_trackService.GetTracksByFileId(file.Id).Any(t => usedTracks.Contains(t.Id)))
+                    {
+                        continue;
+                    }
+
+                    _deleteMediaFiles.DeleteTrackFile(artist, file);
+                    deleted.Add(file.Path);
+                }
+                catch (Exception ex)
+                {
+                    _logger.Warn(ex, "Playlists: could not delete {0}", file.Path);
+                }
+            }
+
+            if (deleted.Count > 0)
+            {
+                _logger.ProgressInfo($"Playlists: deleted {deleted.Count} files of songs no longer in a playlist");
+                foreach (var path in deleted)
+                {
+                    _logger.Info("Playlists: deleted {0} (no longer in a playlist)", path);
+                }
             }
         }
 
