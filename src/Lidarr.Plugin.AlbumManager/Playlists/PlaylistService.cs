@@ -1,5 +1,7 @@
 using NLog;
 using NzbDrone.Common.Instrumentation.Extensions;
+using NzbDrone.Core.Download.Pending;
+using NzbDrone.Core.IndexerSearch;
 using NzbDrone.Core.ImportLists;
 using NzbDrone.Core.MediaFiles;
 using NzbDrone.Core.MediaFiles.Events;
@@ -9,6 +11,7 @@ using NzbDrone.Core.Music;
 using NzbDrone.Core.Music.Events;
 using NzbDrone.Core.Notifications;
 using NzbDrone.Core.Notifications.Emby;
+using NzbDrone.Core.Queue;
 using NzbDrone.Core.ThingiProvider.Events;
 
 namespace Lidarr.Plugin.AlbumManager.Playlists
@@ -60,6 +63,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         // A failed Spotify -> MusicBrainz lookup is tried again after this.
         private static readonly TimeSpan RetryUnmapped = TimeSpan.FromDays(7);
 
+        // After a whole-album search ends, its download takes this long at most to show in the queue.
+        private static readonly TimeSpan AlbumSearchGrace = TimeSpan.FromMinutes(3);
+
         // Library changes come in bursts (an import, a scan): one look after they settle.
         private static readonly TimeSpan Settle = TimeSpan.FromSeconds(15);
 
@@ -82,6 +88,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         private readonly IMediaFileService _mediaFileService;
         private readonly IDeleteMediaFiles _deleteMediaFiles;
         private readonly IManageCommandQueue _commandQueue;
+        private readonly IQueueService _queue;
+        // Releases held back (delay profile). The repository: the service builds the import lists too.
+        private readonly IPendingReleaseRepository _pendingReleases;
         private readonly Logger _logger;
 
         // One library pass or Jellyfin update at a time.
@@ -104,6 +113,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                                IMediaFileService mediaFileService,
                                IDeleteMediaFiles deleteMediaFiles,
                                IManageCommandQueue commandQueue,
+                               IQueueService queue,
+                               IPendingReleaseRepository pendingReleases,
                                Logger logger)
         {
             _store = store;
@@ -116,6 +127,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             _mediaFileService = mediaFileService;
             _deleteMediaFiles = deleteMediaFiles;
             _commandQueue = commandQueue;
+            _queue = queue;
+            _pendingReleases = pendingReleases;
             _logger = logger;
             _timer = new Timer(_ => RunLater(), null, Timeout.Infinite, Timeout.Infinite);
         }
@@ -990,6 +1003,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             }
 
             AddLibraryInfo(detail.Tracks);
+            EndAlbumSearches(detail.Tracks);
             return detail;
         }
 
@@ -1044,6 +1058,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 return new PlaylistSongs { Songs = songs };
             });
             AddLibraryInfo(result.Songs);
+            EndAlbumSearches(result.Songs);
             return result;
         }
 
@@ -1099,6 +1114,38 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 CanSearch = PlaylistSearchService.CanSearch(t),
                 Search = search
             };
+        }
+
+        // A song searched as a whole album is followed through Lidarr: once no search command and no
+        // download of the album is left, it is shown as failed (instead of "searching" for good). Only
+        // what is shown changes.
+        private void EndAlbumSearches(List<PlaylistTrackInfo> tracks)
+        {
+            var waiting = tracks.Where(t => t.Search?.State == SearchState.AlbumSearch).ToList();
+
+            // A running song search asks for its albums only later.
+            if (waiting.Count == 0 || PlaylistSearchService.SearchRunning)
+            {
+                return;
+            }
+
+            var now = DateTime.UtcNow;
+            var recent = now - AlbumSearchGrace;
+            var busy = _commandQueue.All()
+                .Where(c => c.Status == CommandStatus.Queued || c.Status == CommandStatus.Started || c.EndedAt > recent)
+                .SelectMany(c => (c.Body as AlbumSearchCommand)?.AlbumIds ?? new List<int>())
+                .ToHashSet();
+            busy.UnionWith(_queue.GetQueue().Where(q => q.Album != null).Select(q => q.Album.Id));
+            var held = _pendingReleases.All().Select(p => p.ArtistId).ToHashSet();
+            foreach (var t in waiting.Where(t => t.Search.At < recent && !busy.Contains(t.AlbumId) && !held.Contains(t.ArtistId)))
+            {
+                t.Search = new SongSearch
+                {
+                    State = SearchState.Failed,
+                    Text = (t.Search.Text ?? string.Empty).Replace("searching the whole album", "the album search brought no download"),
+                    At = t.Search.At
+                };
+            }
         }
 
         // Links to Lidarr's artist and album pages, and the album's title there.
