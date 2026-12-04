@@ -32,6 +32,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         // downloaded (Missing, Not in Lidarr, No match); "activity": searched in the last days.
         PlaylistSongs Songs(string kind);
 
+        // For the Activity badge: whether a search runs, and how many songs are in progress.
+        PlaylistSearchStatus SearchStatus();
+
         // Queues Lidarr's Import List Sync for every enabled playlist list (or one); returns the command ids.
         List<int> SyncLists(int? listId);
 
@@ -949,6 +952,18 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             return result;
         }
 
+        public PlaylistSearchStatus SearchStatus()
+        {
+            var running = PlaylistSearchService.SearchRunning;
+            // Without a run, a song still "in progress" was left by one that stopped (just started: the
+            // command is on its way).
+            var since = DateTime.UtcNow - (running ? TimeSpan.FromDays(1) : TimeSpan.FromMinutes(2));
+            var active = _store.Read(d => d.Searches.Values.Count(s => s.At > since &&
+                (s.State == SearchState.Queued || s.State == SearchState.Searching ||
+                 s.State == SearchState.Downloading || s.State == SearchState.Importing)));
+            return new PlaylistSearchStatus { Running = running, Active = active };
+        }
+
         // Activity → Queue shows the searches of the last week (Wanted and the playlist page only the last day's).
         private static readonly TimeSpan ActivityFor = TimeSpan.FromDays(7);
 
@@ -1066,6 +1081,12 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
     public class PlaylistSongs
     {
         public List<PlaylistTrackInfo> Songs { get; set; }
+    }
+
+    public class PlaylistSearchStatus
+    {
+        public bool Running { get; set; }
+        public int Active { get; set; }
     }
 
     public class PlaylistLink

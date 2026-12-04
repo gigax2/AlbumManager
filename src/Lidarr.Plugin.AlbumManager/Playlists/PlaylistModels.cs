@@ -37,6 +37,14 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public string State { get; set; }
         public string Text { get; set; }
         public DateTime At { get; set; }
+
+        // While downloading or importing: the slskd user and file (a run cut off by a restart goes on with it).
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public string User { get; set; }
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public string File { get; set; }
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+        public long Size { get; set; }
     }
 
     public static class SearchState

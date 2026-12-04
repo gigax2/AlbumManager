@@ -373,6 +373,10 @@ namespace Lidarr.Plugin.AlbumManager
                     break;
 
                 // Wanted → Playlist Songs (?kind=wanted) and Activity → Queue (?kind=activity).
+                case "playlist-status" when !post:
+                    payload = _services.GetRequiredService<Playlists.IPlaylistService>().SearchStatus();
+                    break;
+
                 case "playlist-songs" when !post:
                     payload = _services.GetRequiredService<Playlists.IPlaylistService>().Songs(context.Request.Query["kind"].ToString());
                     break;

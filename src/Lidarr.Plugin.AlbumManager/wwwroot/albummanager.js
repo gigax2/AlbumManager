@@ -191,7 +191,7 @@
   // Our own nodes: never taken for Lidarr's (some carry its classes), and DOM changes inside them
   // don't need a sync.
   var OWN_NODES = '#av-root, #av-pl-root, .av-menu, .av-modal-bg, #av-toasts, .av-artist-rel, .av-artist-auto, .av-wanted-auto, ' +
-    '.av-relnote, .av-edit-proxy, .av-hdr, .av-hfilters, .av-rr-info, .av-mi, .av-mi-fit, .av-is, .av-is-files, .av-is-folder, .av-dl-ext, .av-ibadge, .av-auto-note, #av-hist, #av-hist-btn, #av-plq, .av-side-child';
+    '.av-relnote, .av-edit-proxy, .av-hdr, .av-hfilters, .av-rr-info, .av-mi, .av-mi-fit, .av-is, .av-is-files, .av-is-folder, .av-dl-ext, .av-ibadge, .av-auto-note, #av-hist, #av-hist-btn, #av-plq, .av-side-child, .av-act-badge';
 
   function notOurs(el) {
     return !el.closest(OWN_NODES);
@@ -5887,9 +5887,75 @@
 
   var PL_ACTIVE_SEARCH = { queued: 1, searching: 1, downloading: 1, importing: 1 };
 
-  // A search for the song is running (or its import just started).
+  // A search for the song is running (or its import just started). Without a search run on the server
+  // (plStatus), a song left "in progress" was cut off: only one just asked for counts.
   function plSearching(t) {
-    return !!(t.search && PL_ACTIVE_SEARCH[t.search.state] && Date.now() - Date.parse(t.search.at) < 30 * 60000);
+    return !!(t.search && PL_ACTIVE_SEARCH[t.search.state] &&
+      Date.now() - Date.parse(t.search.at) < (plStatus.running ? 24 * 3600000 : 2 * 60000));
+  }
+
+  // ---------------------------------------------------------------- Activity badge
+  //
+  // Lidarr's Activity entry counts its queue; the playlist songs in progress (slskd, not in that queue)
+  // are added: Lidarr's label is hidden and ours shows the sum, in Lidarr's colour (blue, yellow with
+  // warnings, red with errors).
+
+  var plStatus = { running: true, active: 0, loadedAt: 0, loading: false };
+
+  function plStatusLoad() {
+    if (plStatus.loading) return;
+    plStatus.loading = true;
+    pluginApi('playlist-status').then(okOrThrow).then(function (r) { return r.json(); })
+      .then(function (j) {
+        var changed = j.running !== plStatus.running || j.active !== plStatus.active;
+        plStatus.running = j.running;
+        plStatus.active = j.active;
+        if (changed) schedule();
+      })
+      .catch(function () { /* not signed in yet, or Lidarr restarting: next time */ })
+      .then(function () { plStatus.loading = false; plStatus.loadedAt = Date.now(); });
+  }
+
+  // Every 5s while songs are in progress, else every 30s.
+  setInterval(function () {
+    if (!document.hidden && Date.now() - plStatus.loadedAt > (plStatus.active ? 4500 : 30000)) plStatusLoad();
+  }, 5000);
+
+  function decorateActivityBadge() {
+    var sidebar = q('PageSidebar-sidebar');
+    var childCls = cls('PageSidebarItem-childLink');
+    var statusCls = cls('PageSidebarItem-status');
+    if (!sidebar || !statusCls) return;
+    var link = Array.prototype.filter.call(sidebar.querySelectorAll('a[href="' + urlBase + '/activity/queue"]'), function (a) {
+      return !(childCls && a.classList.contains(childCls));
+    })[0];
+    var box = link && link.querySelector('.' + statusCls);
+    if (!box) return;
+    if (!plStatus.loadedAt && !plStatus.loading) plStatusLoad();
+    var ours = box.querySelector(':scope > .av-act-badge');
+    var theirs = Array.prototype.filter.call(box.children, function (el) { return !el.classList.contains('av-act-badge'); })[0];
+    if (!plStatus.active) {
+      if (ours) ours.remove();
+      if (theirs && theirs.hasAttribute('data-av-hidden')) { theirs.removeAttribute('data-av-hidden'); theirs.style.display = ''; }
+      return;
+    }
+    var lidarrCount = theirs ? Number(theirs.textContent) || 0 : 0;
+    var kind = 'info';
+    if (theirs) {
+      if (cls('Label-danger') && theirs.classList.contains(cls('Label-danger'))) kind = 'danger';
+      else if (cls('Label-warning') && theirs.classList.contains(cls('Label-warning'))) kind = 'warning';
+      if (!theirs.hasAttribute('data-av-hidden')) { theirs.setAttribute('data-av-hidden', ''); theirs.style.display = 'none'; }
+    }
+    if (!ours) {
+      ours = document.createElement('span');
+      box.appendChild(ours);
+    }
+    var c = [cls('Label-label'), cls('Label-' + kind), cls('Label-medium'), 'av-act-badge'].filter(Boolean).join(' ');
+    var text = String(lidarrCount + plStatus.active);
+    var tip = (lidarrCount ? plural(lidarrCount, 'item') + ' in Lidarr\'s queue, ' : '') + plural(plStatus.active, 'playlist song') + ' in progress';
+    if (ours.className !== c) ours.className = c;
+    if (ours.textContent !== text) ours.textContent = text;
+    if (ours.title !== tip) ours.title = tip;
   }
 
   // Search / Search Missing: Lidarr's command; it runs long (one slskd search after another, then the
@@ -6082,7 +6148,7 @@
     decorateAlbumHeader, decorateAlbumTracks, decorateAlbumToolbar, openPendingInteractive,
     decorateEditRelease, decorateAutoSwitch, decorateManualImport, decorateInteractiveSearch,
     decorateWanted, decorateUnmapped, decorateHistory, decoratePlugins,
-    decorateRulesForm, decorateRulesLinks, decorateHideIcons, decoratePlaylists, decoratePlaylistQueue
+    decorateRulesForm, decorateRulesLinks, decorateHideIcons, decoratePlaylists, decoratePlaylistQueue, decorateActivityBadge
   ];
 
   function sync() {
