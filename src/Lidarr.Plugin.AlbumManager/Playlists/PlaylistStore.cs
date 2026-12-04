@@ -87,6 +87,10 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             _data.Playlists ??= new List<StoredPlaylist>();
             _data.SpotifyMap ??= new Dictionary<string, SpotifyMapping>();
             _data.JellyfinDeletes ??= new List<string>();
+            _data.AddedAlbums ??= new List<string>();
+            _data.AddedArtists ??= new List<string>();
+            _data.Adding ??= new Dictionary<string, DateTime>();
+            _data.Searches ??= new Dictionary<string, SongSearch>();
             foreach (var p in _data.Playlists)
             {
                 p.Tracks ??= new List<PlaylistEntry>();

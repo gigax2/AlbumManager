@@ -14,6 +14,41 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         // Jellyfin playlists of playlists no longer synced: deleted at the next Jellyfin update, and only
         // dropped from here once Jellyfin confirms (it may be down, or the connection gone for a while).
         public List<string> JellyfinDeletes { get; set; } = new List<string>();
+
+        // Albums and artists added to Lidarr for playlist songs (MusicBrainz ids). While such an album
+        // isn't monitored it is "playlist-only" (the Hide filter), as are the file-less albums of such
+        // an artist. Only the plugin's own additions: an artist or album already in Lidarr isn't listed.
+        public List<string> AddedAlbums { get; set; } = new List<string>();
+        public List<string> AddedArtists { get; set; } = new List<string>();
+
+        // Spotify track id -> when Add was asked: the page shows "Adding…" until the library has the
+        // song or AddingFor has passed (Lidarr's refresh of a new artist takes a while).
+        public Dictionary<string, DateTime> Adding { get; set; } = new Dictionary<string, DateTime>();
+
+        public static readonly TimeSpan AddingFor = TimeSpan.FromMinutes(10);
+
+        // Spotify track id -> the last Search for the song (PlaylistSearchService), shown on the page.
+        public Dictionary<string, SongSearch> Searches { get; set; } = new Dictionary<string, SongSearch>();
+    }
+
+    public class SongSearch
+    {
+        // One of SearchState; Text: what the page shows ("Downloading (40%)", the reason it failed…).
+        public string State { get; set; }
+        public string Text { get; set; }
+        public DateTime At { get; set; }
+    }
+
+    public static class SearchState
+    {
+        public const string Queued = "queued";
+        public const string Searching = "searching";
+        public const string Downloading = "downloading";
+        public const string Importing = "importing";
+
+        // Not on slskd: Lidarr's search for the whole album was started.
+        public const string AlbumSearch = "albumSearch";
+        public const string Failed = "failed";
     }
 
     public class SpotifyMapping
@@ -104,5 +139,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
         // The file is on another album than the one Spotify lists (another edition, a compilation...).
         public bool OtherAlbum { get; set; }
+
+        // Not in Lidarr, but the album is, with only another version of the song (this length; another
+        // mix or edit). 0: not so.
+        public int OtherVersionMs { get; set; }
     }
 }

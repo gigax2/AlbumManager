@@ -196,15 +196,17 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 return map;
             }
 
-            // Fills the items in place (and drops the "0" ones from its result).
+            // Fills the items in place: an MBID, or "0" when the server has no match. When the server
+            // fails (it logs the error and returns), the items stay empty: those ids are left out of the
+            // map, so they are asked again next sync instead of counting as not found.
             MapSpotifyReleases(items);
             foreach (var item in items)
             {
-                if (item.AlbumSpotifyId != null && item.AlbumMusicBrainzId != null)
+                if (item.AlbumSpotifyId != null && !string.IsNullOrEmpty(item.AlbumMusicBrainzId))
                 {
                     map[item.AlbumSpotifyId] = item.AlbumMusicBrainzId;
                 }
-                else if (item.ArtistSpotifyId != null && item.ArtistMusicBrainzId != null)
+                else if (item.ArtistSpotifyId != null && !string.IsNullOrEmpty(item.ArtistMusicBrainzId))
                 {
                     map[item.ArtistSpotifyId] = item.ArtistMusicBrainzId;
                 }
@@ -218,7 +220,19 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         private static T Execute<T>(SpotifyWebAPI api, Func<SpotifyWebAPI, T> call, Func<string> renew, bool retry = true)
             where T : BasicModel
         {
-            var result = call(api);
+            T result;
+            try
+            {
+                result = call(api);
+            }
+            catch (FormatException)
+            {
+                // SpotifyAPI.Web fails on an error reply that isn't JSON. Spotify sends plain text when it
+                // refuses an app, mostly "Active premium subscription required for the owner of the app"
+                // (since 2026 for apps in development mode).
+                throw new SpotifyException("Spotify refused the request. Apps in development mode only work while their owner has Spotify Premium, and only read playlists the signed-in user owns; use Authenticate with Spotify instead");
+            }
+
             if (result.HasError())
             {
                 if (result.Error.Status == 401 && retry)
@@ -309,12 +323,18 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     using var api = ownApp ? AppApi() : GetApi();
                     foreach (var id in links)
                     {
-                        var playlist = api.GetPlaylist(playlistId: id, fields: "id,name", market: "");
-                        if (playlist.HasError())
+                        try
                         {
-                            failures.Add(new ValidationFailure("PlaylistLinks", playlist.Error.Status == 404
-                                ? $"Playlist {id}: Spotify doesn't show it (private, deleted, or one of Spotify's own playlists)"
-                                : $"Playlist {id}: {playlist.Error.Message}"));
+                            Execute(api, a => a.GetPlaylist(playlistId: id, fields: "id,name", market: ""), ownApp ? RenewApp : RenewUser);
+                        }
+                        catch (SpotifyException ex) when (ex.Message.StartsWith("[404]"))
+                        {
+                            failures.Add(new ValidationFailure("PlaylistLinks",
+                                $"Playlist {id}: Spotify doesn't show it (private, deleted, or one of Spotify's own playlists)"));
+                        }
+                        catch (SpotifyException ex) when (ex.Message.StartsWith("["))
+                        {
+                            failures.Add(new ValidationFailure("PlaylistLinks", $"Playlist {id}: {ex.Message}"));
                         }
                     }
                 }

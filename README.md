@@ -27,7 +27,9 @@ Open it from **Library → View** or from **Albums** below Library in the sideba
 ## Hide icons
 
 Right of Lidarr's search box on the artist page, the Albums view and Wanted: hide albums that are
-**Unmonitored**, **On the rules pick** (★), have **Auto Release on**, or have **All tracks downloaded**.
+**Unmonitored**, **On the rules pick** (★), have **Auto Release on**, have **All tracks downloaded**, or
+are **Playlist-only** (in Lidarr only for playlist songs: added by Add, or without files by an artist Add
+added, and not monitored; shown once there are such albums).
 On the Library's artist list, Unmonitored switches Lidarr's filter to Monitored Only. One setting for
 all pages, saved in the browser.
 
@@ -126,21 +128,23 @@ Otherwise they stay in the queue as *Import failed*; use Manual Import.
 ## Playlists
 
 Lidarr's own Spotify Playlists list adds the whole album of every song. This one works song by song.
-So far it shows where each song stands and keeps Jellyfin playlists of the songs you have; adding and
-downloading the missing songs is still to come.
+It shows where each song stands, adds the albums of missing songs to Lidarr without monitoring them, and
+downloads single songs, and keeps Jellyfin playlists of the songs you have.
 
 ### Setting up
 
 **Settings → Import Lists → + → Spotify Playlists (AlbumManager)**, with *Enable Automatic Add* on
-(that lets Lidarr sync it; the list itself never adds artists or albums). Turn off any of Lidarr's own
-Spotify Playlists lists for the same playlists.
+(that lets Lidarr sync it; a sync never adds artists or albums by itself). Its **Root Folder**, **Quality
+Profile**, **Metadata Profile** and **Tags** are used for what **Add** brings in; *Monitor* and *Search*
+are not (nothing is monitored or searched). Turn off any of Lidarr's own Spotify Playlists lists for the
+same playlists.
 
-- **Playlist Links**: links to public playlists (Spotify: Share → Copy link to playlist). They are read
-  with your own Spotify app: create one at developer.spotify.com (any redirect URI, e.g.
-  `https://localhost/`; Web API) and enter its **Client ID** and **Client Secret**. No sign-in needed.
-- **Playlists**: your own playlists, picked after **Authenticate with Spotify**. That sign-in goes
-  through Lidarr's relay, which has been unreliable since November 2026
-  ([Lidarr #6195](https://github.com/Lidarr/Lidarr/issues/6195)).
+- **Playlists**: click **Authenticate with Spotify** (Lidarr's own Spotify app, through its relay
+  spotify.lidarr.audio), then pick the playlists, also ones you follow.
+- **Playlist Links**: links to playlists (Spotify: Share → Copy link to playlist), read with your own
+  Spotify app (**Client ID** and **Client Secret** from developer.spotify.com). Since 2026 Spotify only
+  serves such apps (development mode) while their owner has Premium, and without a sign-in it returns no
+  songs for other people's playlists, so this mostly doesn't work any more; prefer **Playlists**.
 
 Spotify's own playlists (Discover Weekly, Top 50…) can't be read by other apps.
 
@@ -149,8 +153,31 @@ Spotify's own playlists (Discover Weekly, Top 50…) can't be read by other apps
 Each playlist with its songs: **Downloaded** (a file in the library has the song, also on another
 edition or a compilation), **Missing** (the album is in Lidarr, the track has no file), **Not in
 Lidarr**, **No match** (Lidarr's metadata doesn't know the Spotify album or artist) or
-**Unavailable** (local files, songs Spotify no longer offers). The page follows imports, deletions and
-renames.
+**Unavailable** (local files, songs Spotify no longer offers). **Sort** and **Filter** (by status, or
+everything not downloaded) on a playlist's page. The page follows imports, deletions and renames.
+
+**Add** (per song) and **Add Missing** (the whole playlist) bring the songs that aren't in Lidarr in:
+- the song's album, unmonitored, as a manual addition (a refresh never removes it, even a single your
+  metadata profile leaves out);
+- its artist if new: unmonitored, new albums not monitored, tagged `playlist`;
+- albums Lidarr's Spotify lookup doesn't know are looked up by title and artist;
+- once Lidarr has refreshed the artist, an added album whose selected release lacks the song is moved to
+  a release that has it (its Auto Release turns off unless that is the rules' pick).
+
+The songs then show as **Missing**. When the album has the song only in another version (another
+length), the page says so. Add runs as a Lidarr task (System → Tasks); nothing is searched.
+
+**Search** (per song) and **Search Missing** download the **Missing** songs:
+- first the single file from slskd, through Tubifarry's slskd download client (its address and API
+  key): the file name must have the title, the path the artist, the same version (remix, live…) and
+  about the same length, in a quality the artist's profile allows; up to three sources are tried, and
+  the file is imported onto the song's track;
+- otherwise Lidarr searches the whole album with its indexers; when a playlist-only album comes in
+  whole, its tracks no playlist has are deleted again.
+
+Each song shows its state (queued, searching, downloading, importing, album search, failed). slskd
+saves to a folder Lidarr sees under another path? Add a Remote Path Mapping (Settings → Download
+Clients).
 
 ### Jellyfin
 

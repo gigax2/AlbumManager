@@ -64,7 +64,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public IEnumerable<string> PlaylistIds { get; set; }
 
         [FieldDefinition(2, Label = "Playlist Links", Type = FieldType.Tag,
-            HelpText = "Public playlists, no sign-in needed: paste the link (Share → Copy link to playlist). Read with your Spotify app below.")]
+            HelpText = "Paste a playlist link (Share → Copy link to playlist), read with your own Spotify app below. Since 2026 Spotify only serves such apps while their owner has Premium, and only for playlists you own: prefer Playlists above.")]
         public IEnumerable<string> PlaylistLinks { get; set; }
 
         // Not "ClientId": SpotifySettingsBase.ClientId is Lidarr's own app, which the sign-in uses.

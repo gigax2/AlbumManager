@@ -21,6 +21,10 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     SpotifyPlaylistTracksSettings settings);
 
         PlaylistsOverview Overview();
+
+        // Ids of the albums that are in Lidarr only for playlist songs (the Hide filter "Playlist-only"):
+        // not monitored, and added by the playlists or (without files) of an artist they added.
+        HashSet<int> PlaylistOnlyAlbums(IEnumerable<Album> albums, IReadOnlyDictionary<int, Artist> artistByMetadata, Func<int, int> trackFiles);
         PlaylistDetail Detail(string spotifyId);
 
         // Queues Lidarr's Import List Sync for every enabled playlist list (or one); returns the command ids.
@@ -129,10 +133,11 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     var now = DateTime.UtcNow;
                     if (mapped != null)
                     {
-                        // Ids the server didn't answer for count as not found, so they aren't asked every sync.
-                        foreach (var id in albumIds.Concat(artistIds))
+                        // Only the server's answers ("0": no match, asked again after RetryUnmapped). Ids it
+                        // didn't answer (server down) stay unknown and are asked at the next sync.
+                        foreach (var kv in mapped)
                         {
-                            data.SpotifyMap[id] = new SpotifyMapping { Mbid = mapped.TryGetValue(id, out var mbid) ? mbid : "0", At = now };
+                            data.SpotifyMap[kv.Key] = new SpotifyMapping { Mbid = kv.Value, At = now };
                         }
                     }
 
@@ -219,6 +224,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             to.TrackFileId = from.TrackFileId;
             to.Path = from.Path;
             to.OtherAlbum = from.OtherAlbum;
+            to.OtherVersionMs = from.OtherVersionMs;
         }
 
         private PlaylistResolver NewResolver() =>
@@ -531,6 +537,23 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
         // ------------------------------------------------------------ Playlists page
 
+        public HashSet<int> PlaylistOnlyAlbums(IEnumerable<Album> albums, IReadOnlyDictionary<int, Artist> artistByMetadata, Func<int, int> trackFiles)
+        {
+            var (addedAlbums, addedArtists) = _store.Read(d => (d.AddedAlbums.ToHashSet(StringComparer.OrdinalIgnoreCase),
+                                                                d.AddedArtists.ToHashSet(StringComparer.OrdinalIgnoreCase)));
+            if (addedAlbums.Count == 0 && addedArtists.Count == 0)
+            {
+                return new HashSet<int>();
+            }
+
+            return albums.Where(a => !a.Monitored &&
+                                     (addedAlbums.Contains(a.ForeignAlbumId) ||
+                                      (artistByMetadata.TryGetValue(a.ArtistMetadataId, out var artist) &&
+                                       addedArtists.Contains(artist.ForeignArtistId) && trackFiles(a.Id) == 0)))
+                .Select(a => a.Id)
+                .ToHashSet();
+        }
+
         public PlaylistsOverview Overview()
         {
             var lists = Lists();
@@ -566,9 +589,16 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
         public PlaylistDetail Detail(string spotifyId)
         {
+            var now = DateTime.UtcNow;
             var detail = _store.Read(d =>
             {
                 var p = d.Playlists.FirstOrDefault(x => x.SpotifyId == spotifyId);
+                // The last Search, while the song is still missing (and for a day, unless it's still running).
+                SongSearch Search(PlaylistEntry t) =>
+                    t.Status != EntryStatus.OnDisk && t.SpotifyId != null && d.Searches.TryGetValue(t.SpotifyId, out var s) &&
+                    now - s.At < TimeSpan.FromDays(1) ? s : null;
+                bool Adding(PlaylistEntry t) => t.Status == EntryStatus.NotInLibrary && t.AlbumId == 0 && t.SpotifyId != null &&
+                                                d.Adding.TryGetValue(t.SpotifyId, out var at) && now - at < PlaylistData.AddingFor;
                 return p == null ? null : new PlaylistDetail
                 {
                     SpotifyId = p.SpotifyId,
@@ -595,8 +625,13 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                         ArtistId = t.ArtistId,
                         AlbumId = t.AlbumId,
                         OtherAlbum = t.OtherAlbum,
+                        OtherVersionMs = t.OtherVersionMs,
                         File = t.Path != null ? Path.GetFileName(t.Path) : null,
-                        Mapped = t.AlbumMbid != null || t.ArtistMbid != null
+                        Mapped = t.AlbumMbid != null || t.ArtistMbid != null,
+                        Adding = Adding(t),
+                        CanAdd = PlaylistAddService.CanAdd(t) && !Adding(t),
+                        CanSearch = PlaylistSearchService.CanSearch(t),
+                        Search = Search(t)
                     }).ToList()
                 };
             });
@@ -702,11 +737,21 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public int ArtistId { get; set; }
         public int AlbumId { get; set; }
         public bool OtherAlbum { get; set; }
+        public int OtherVersionMs { get; set; }
         public string File { get; set; }
         public string LibraryArtist { get; set; }
         public string ArtistFid { get; set; }
         public string LibraryAlbum { get; set; }
         public string AlbumFid { get; set; }
         public bool AlbumMonitored { get; set; }
+
+        // Add can bring it into Lidarr (its album or artist is known to Lidarr's metadata); Adding: asked,
+        // waiting for Lidarr's refresh.
+        public bool CanAdd { get; set; }
+        public bool Adding { get; set; }
+
+        // Search can download it (Missing); Search: the last search's state.
+        public bool CanSearch { get; set; }
+        public SongSearch Search { get; set; }
     }
 }
