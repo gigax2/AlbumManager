@@ -6,6 +6,15 @@
     "overview": "Hides tagged albums and artists from the library pages.",
     "owner": "gigax2",
     "category": "General",
-    "versions": []
+    "versions": [
+      {
+        "version": "1.0.4.0",
+        "changelog": "https://github.com/gigax2/AlbumManager/releases/tag/jellyfin-v1.0.4.0",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/gigax2/AlbumManager/releases/download/jellyfin-v1.0.4.0/HideTagged-jellyfin-1.0.4.0.zip",
+        "checksum": "d9dabb04f55007162ef6bb218de4b260",
+        "timestamp": "2026-12-05T15:19:41Z"
+      }
+    ]
   }
 ]
