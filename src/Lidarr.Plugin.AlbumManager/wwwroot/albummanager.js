@@ -5805,7 +5805,7 @@
         plCover(p) +
         '<div class="av-pl-main">' +
           '<div class="av-pl-title">' + esc(p.name) + '</div>' +
-          '<div class="av-pl-sub">' + plural(total, 'track') + (p.owner ? ' · by ' + esc(p.owner) : '') + ' · read from Spotify ' + esc(plAgo(p.syncedAt)) +
+          '<div class="av-pl-sub">' + plural(total, 'track') + (p.owner ? ' · by ' + esc(p.owner) : '') + ' · ' + (p.syncedAt || p.syncError ? 'read from Spotify ' + esc(plAgo(p.syncedAt)) : 'reading from Spotify…') +
             (o.lists.length > 1 && p.listName ? ' · ' + esc(p.listName) : '') + '</div>' +
           plCountsBar(p.counts, total) + plCountsText(p.counts) +
           (p.syncError ? '<div class="av-pl-jf av-pl-jf-err">Last sync failed: ' + esc(p.syncError) + '</div>' : '') +
@@ -5831,7 +5831,7 @@
     var head = '<div class="av-pl-head">' + plCover(p, true) +
       '<div class="av-pl-main">' +
         '<div class="av-pl-big-title">' + esc(p.name) + '</div>' +
-        '<div class="av-pl-sub">' + plural(total, 'track') + (p.owner ? ' · by ' + esc(p.owner) : '') + ' · synced ' + esc(plAgo(p.syncedAt)) +
+        '<div class="av-pl-sub">' + plural(total, 'track') + (p.owner ? ' · by ' + esc(p.owner) : '') + ' · ' + (p.syncedAt || p.syncError ? 'synced ' + esc(plAgo(p.syncedAt)) : 'reading from Spotify…') +
           ' · <a class="av-pl-link" href="https://open.spotify.com/playlist/' + esc(p.spotifyId) + '" target="_blank" rel="noreferrer">Spotify</a></div>' +
         (p.description ? '<div class="av-pl-desc">' + p.description.replace(/<[^>]*>/g, '').replace(/&amp;/g, '&').replace(/&#x27;|&#39;/g, '\'').replace(/&quot;/g, '"').replace(/[<>&"]/g, function (c) { return esc(c); }) + '</div>' : '') +
         plCountsBar(p.counts, total) + plCountsText(p.counts) +
@@ -5883,7 +5883,9 @@
       if (t.adding) {
         lib += (lib ? ' ' : '') + '<span class="av-pl-meta" title="Added; Lidarr is refreshing the artist">Adding…</span>';
       } else if (t.canAdd) {
-        lib += (lib ? ' · ' : '') + '<a class="av-pl-link" data-pl-add="' + esc(t.spotifyId) + '" title="Add this song\'s album to Lidarr (unmonitored; its artist too if new)">Add</a>';
+        lib += (lib ? ' · ' : '') + '<a class="av-pl-link" data-pl-add="' + esc(t.spotifyId) + '" title="Add an album with this song to Lidarr (unmonitored; its artist too if new, without their other albums)">Add</a>';
+      } else if (t.noAlbumMatch) {
+        lib += (lib ? ' · ' : '') + '<span class="av-pl-meta" title="' + esc('No album of the artist with this song was found. Add such an album in Lidarr yourself, or use Link… if you have the file.') + '">no album match</span>';
       }
       var first = pl.wanted
         ? '<td title="' + esc((t.playlists || []).map(function (x) { return x.name; }).join(', ')) + '">' + (t.playlists || []).map(function (x) {

@@ -8,6 +8,7 @@ using NzbDrone.Core.MetadataSource;
 using NzbDrone.Core.Music;
 using NzbDrone.Core.Music.Commands;
 using NzbDrone.Core.Music.Events;
+using NzbDrone.Core.Profiles.Metadata;
 using NzbDrone.Core.Tags;
 
 namespace Lidarr.Plugin.AlbumManager.Playlists
@@ -27,8 +28,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
     // Adds what a playlist song needs as Lidarr's import lists add albums, but unmonitored: the album
     // as a manual addition (a refresh never removes it, whatever the metadata profile), its artist if
-    // new (unmonitored, no new albums monitored, tagged "playlist"), with the list's root folder and
-    // profiles. Nothing is searched. After Lidarr's refresh, an added album whose selected release
+    // new (unmonitored, no new albums monitored, tagged "playlist", metadata profile "None"), with the
+    // list's root folder and quality profile. Nothing is searched. After Lidarr's refresh, an added album whose selected release
     // lacks the song is moved to a release that has it.
     public class PlaylistAddService : IExecute<AddPlaylistSongsCommand>,
                                       IHandle<AlbumInfoRefreshedEvent>
@@ -46,6 +47,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         private readonly IReleaseRulesService _releaseRules;
         private readonly ITagService _tagService;
         private readonly ISearchForNewAlbum _albumSearch;
+        private readonly IProvideAlbumInfo _albumInfo;
+        private readonly IMetadataProfileService _metadataProfiles;
         private readonly IManageCommandQueue _commandQueue;
         private readonly Logger _logger;
 
@@ -60,6 +63,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                                   IReleaseRulesService releaseRules,
                                   ITagService tagService,
                                   ISearchForNewAlbum albumSearch,
+                                  IProvideAlbumInfo albumInfo,
+                                  IMetadataProfileService metadataProfiles,
                                   IManageCommandQueue commandQueue,
                                   Logger logger)
         {
@@ -74,6 +79,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             _releaseRules = releaseRules;
             _tagService = tagService;
             _albumSearch = albumSearch;
+            _albumInfo = albumInfo;
+            _metadataProfiles = metadataProfiles;
             _commandQueue = commandQueue;
             _logger = logger;
         }
@@ -81,7 +88,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         // A song can be added when its album isn't in Lidarr and Lidarr's metadata knows the album or at
         // least its artist.
         public static bool CanAdd(PlaylistEntry t) =>
-            t.Status == EntryStatus.NotInLibrary && !t.Local && t.AlbumId == 0 && (t.AlbumMbid != null || t.ArtistMbid != null);
+            t.Status == EntryStatus.NotInLibrary && !t.Local && t.AlbumId == 0 &&
+            (t.AlbumMbid != null || t.ArtistMbid != null && !t.NoAlbum);
 
         public void Execute(AddPlaylistSongsCommand message)
         {
@@ -96,6 +104,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                         {
                             SpotifyId = t.SpotifyId,
                             Title = t.Title,
+                            Artists = t.Artists,
                             DurationMs = t.DurationMs,
                             Album = t.Album,
                             AlbumSpotifyId = t.AlbumSpotifyId,
@@ -117,6 +126,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             }
 
             var found = FindAlbums(songs);
+            var (byTrack, without, unanswered) = FindByTracks(songs);
             var tagId = _tagService.Add(new NzbDrone.Core.Tags.Tag { Label = Tag }).Id;
             var known = _artistService.GetAllArtists().Select(a => a.Id).ToHashSet();
             var addedAlbums = new List<string>();
@@ -169,35 +179,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 }
             }
 
-            // Songs whose album Lidarr's metadata doesn't know: their artist, in case one of its albums has them.
-            foreach (var group in songs.Where(s => s.AlbumMbid == null).GroupBy(s => s.ArtistMbid))
-            {
-                try
-                {
-                    var existing = _artistService.FindById(group.Key);
-                    if (existing != null)
-                    {
-                        // Nothing to add for these songs (no "Adding…"), unless the artist was added just now.
-                        if (!refresh.Contains(existing.Id))
-                        {
-                            failedSongs.UnionWith(group.Select(s => s.SpotifyId));
-                        }
-
-                        continue;
-                    }
-
-                    var artist = _addArtistService.AddArtist(NewArtist(group.First(), list, tagId), false);
-                    known.Add(artist.Id);
-                    addedArtists.Add(artist.ForeignArtistId);
-                    refresh.Add(artist.Id);
-                }
-                catch (Exception ex)
-                {
-                    _logger.Warn(ex, "Playlists: artist {0} could not be added", group.Key);
-                    failed.Add(group.First().Title);
-                    failedSongs.UnionWith(group.Select(s => s.SpotifyId));
-                }
-            }
+            failedSongs.UnionWith(without);
+            failedSongs.UnionWith(unanswered);
 
             var now = DateTime.UtcNow;
             _store.Update(d =>
@@ -220,6 +203,25 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     d.Adding.Remove(stale);
                 }
 
+                foreach (var (songId, mbid) in byTrack)
+                {
+                    d.FoundAlbums[songId] = mbid;
+                    d.NoAlbum.Remove(songId);
+                    foreach (var t in d.Playlists.SelectMany(p => p.Tracks).Where(t => t.SpotifyId == songId))
+                    {
+                        t.AlbumMbid = mbid;
+                    }
+                }
+
+                foreach (var songId in without)
+                {
+                    d.NoAlbum[songId] = now;
+                    foreach (var t in d.Playlists.SelectMany(p => p.Tracks).Where(t => t.SpotifyId == songId))
+                    {
+                        t.NoAlbum = true;
+                    }
+                }
+
                 foreach (var s in songs.Where(s => !failedSongs.Contains(s.SpotifyId)))
                 {
                     d.Adding[s.SpotifyId] = now;
@@ -236,6 +238,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
             var text = $"Playlists: added {addedAlbums.Count} album{(addedAlbums.Count == 1 ? "" : "s")}" +
                        (addedArtists.Count > 0 ? $" and {addedArtists.Count} new artist{(addedArtists.Count == 1 ? "" : "s")}" : "") +
+                       (without.Count > 0 ? $"; no album with the song found for {without.Count}" : "") +
+                       (unanswered.Count > 0 ? $"; the metadata server didn't answer for {unanswered.Count}" : "") +
                        (failed.Count > 0 ? $"; {failed.Count} failed (see the log): {string.Join(", ", failed.Take(5))}" : "");
             _logger.ProgressInfo(text);
         }
@@ -272,6 +276,45 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             return found;
         }
 
+        // Songs still without an album: one of the artist that has the song (AlbumByTrack). Sets
+        // AlbumMbid. Returns the finds (song id -> album id), the songs without one, and those that
+        // couldn't be looked up.
+        private (Dictionary<string, string> Found, List<string> Without, List<string> Unanswered) FindByTracks(List<PlaylistEntry> songs)
+        {
+            var found = new Dictionary<string, string>();
+            var without = new List<string>();
+            var unanswered = new List<string>();
+            var left = songs.Where(s => s.AlbumMbid == null && s.SpotifyId != null).ToList();
+            var done = 0;
+            foreach (var song in left)
+            {
+                _logger.ProgressInfo($"Playlists: looking for an album with the song, {++done} of {left.Count}");
+                try
+                {
+                    var album = AlbumByTrack.Find(_albumSearch, _albumInfo, song, _logger);
+                    if (album == null)
+                    {
+                        _logger.Info("Playlists: no album with \"{0}\" by {1} found", song.Title, song.AlbumArtist);
+                        without.Add(song.SpotifyId);
+                        continue;
+                    }
+
+                    _logger.Info("Playlists: \"{0}\" is on \"{1}\"", song.Title, album.Title);
+                    song.AlbumMbid = album.ForeignAlbumId;
+                    found[song.SpotifyId] = album.ForeignAlbumId;
+                }
+                catch (Exception ex)
+                {
+                    _logger.Warn(ex, "Playlists: looking for an album with \"{0}\" failed", song.Title);
+                    unanswered.Add(song.SpotifyId);
+                }
+            }
+
+            return (found, without, unanswered);
+        }
+
+        // A new artist gets Lidarr's "None" metadata profile: only the albums added for songs come in,
+        // not the whole discography. (The list's profile where "None" is gone.)
         private Artist NewArtist(PlaylistEntry song, ImportListDefinition list, int tagId)
         {
             var tags = new HashSet<int>(list.Tags ?? new HashSet<int>()) { tagId };
@@ -286,7 +329,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 MonitorNewItems = NewItemMonitorTypes.None,
                 RootFolderPath = list.RootFolderPath,
                 QualityProfileId = list.ProfileId,
-                MetadataProfileId = list.MetadataProfileId,
+                MetadataProfileId = _metadataProfiles.All().FirstOrDefault(p => p.Name == "None")?.Id ?? list.MetadataProfileId,
                 Tags = tags,
                 AddOptions = new AddArtistOptions
                 {

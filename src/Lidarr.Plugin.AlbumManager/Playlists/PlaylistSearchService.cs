@@ -84,6 +84,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         private readonly IArtistService _artistService;
         private readonly IAlbumService _albumService;
         private readonly ITrackService _trackService;
+        private readonly IReleaseService _releaseService;
         private readonly IMediaFileService _mediaFileService;
         private readonly IDeleteMediaFiles _deleteMediaFiles;
         private readonly IQualityProfileService _qualityProfiles;
@@ -97,6 +98,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                                      IArtistService artistService,
                                      IAlbumService albumService,
                                      ITrackService trackService,
+                                     IReleaseService releaseService,
                                      IMediaFileService mediaFileService,
                                      IDeleteMediaFiles deleteMediaFiles,
                                      IQualityProfileService qualityProfiles,
@@ -110,6 +112,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             _artistService = artistService;
             _albumService = albumService;
             _trackService = trackService;
+            _releaseService = releaseService;
             _mediaFileService = mediaFileService;
             _deleteMediaFiles = deleteMediaFiles;
             _qualityProfiles = qualityProfiles;
@@ -137,6 +140,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     ArtistId = t.ArtistId,
                     AlbumId = t.AlbumId,
                     TrackId = t.TrackId,
+                    RecordingId = t.RecordingId,
                     Link = t.Link
                 }).ToList());
             if (songs.Count == 0)
@@ -455,6 +459,16 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             var title = Words(Bare(song.Title));
             var artistName = song.Artists?.FirstOrDefault() ?? song.AlbumArtist ?? artist.Name;
             var artistWords = Words(artistName);
+
+            // Classical files name the composer by surname, and the piece in folder and file together.
+            var composer = Classical.Is(song.Title, song.Album, song.Artists) ? song.Artists[0] : null;
+            List<string> keys = null;
+            if (composer != null)
+            {
+                keys = Classical.Keys(song.Title, composer);
+                artistWords = new List<string> { Classical.Surname(composer) };
+                title = keys;
+            }
             var seconds = (track.Duration > 0 ? track.Duration : song.DurationMs) / 1000;
             if (title.Count == 0)
             {
@@ -491,7 +505,10 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                         files++;
                         var parts = file.Filename.Replace('\\', '/').Split('/');
                         var name = Path.GetFileNameWithoutExtension(parts.Last());
-                        if (!FileTitle.Names(name, title, artistWords, TrackMatch.AllWords(song.Title)) ||
+                        var names = keys == null
+                            ? FileTitle.Names(name, title, artistWords, TrackMatch.AllWords(song.Title))
+                            : keys.All(TrackMatch.AllWords(file.Filename).Contains) && TrackMatch.AllWords(name).Contains(keys.Last());
+                        if (!names ||
                             !PlaylistResolver.VersionsOf(name).SetEquals(versions))
                         {
                             continue;
@@ -512,7 +529,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                         }
 
                         named++;
-                        if (file.Length > 0 && seconds > 0 && Math.Abs(file.Length.Value - seconds) > MaxLengthDifferenceSeconds)
+                        if (file.Length > 0 && seconds > 0 && (keys == null
+                                ? Math.Abs(file.Length.Value - seconds) > MaxLengthDifferenceSeconds
+                                : !Classical.SameLength(file.Length.Value, seconds)))
                         {
                             wrongLength++;
                             continue;
@@ -706,6 +725,14 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
                 if (transfer != null && transfer.Done && transfer.Succeeded)
                 {
+                    // One import per album at a time: an import may be followed by a release switch,
+                    // which the next one has to see.
+                    if (pending.Any(p => p != d && p.Current != null && p.ImportCommandId > 0 && p.Song.AlbumId == d.Song.AlbumId))
+                    {
+                        d.ProgressAt = DateTime.UtcNow;
+                        continue;
+                    }
+
                     var (result, why) = Import(slskd, downloads, d);
                     if (result == ImportStart.Stop)
                     {
@@ -777,6 +804,23 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 return (ImportStart.Stop, null);
             }
 
+            try
+            {
+                d.Track = OnSelectedRelease(d.Song, d.Track);
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn(ex, "Playlists: importing {0} failed", local);
+                return (ImportStart.Retry, "Import failed: " + ex.Message);
+            }
+
+            if (d.Track.TrackFileId > 0)
+            {
+                d.Imported = true;
+                SetState(d.Job, SearchState.Imported, "Imported");
+                return (ImportStart.Stop, null);
+            }
+
             if (!PlaylistResolver.SameSong(d.Song, d.Track))
             {
                 SetState(d.Job, SearchState.Failed, $"Lidarr's track \"{d.Track.Title}\" isn't this song; not imported");
@@ -819,6 +863,28 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 _logger.Warn(ex, "Playlists: importing {0} failed", local);
                 return (ImportStart.Retry, "Import failed: " + ex.Message);
             }
+        }
+
+        // The song's track on the album's selected release, which may have changed since the song was
+        // queued (the release rules switch it after an import). Importing into a track of another
+        // release would switch the album back and drop the files imported meanwhile. The track as it is
+        // when the selected release lacks the song.
+        private Track OnSelectedRelease(PlaylistEntry song, Track track)
+        {
+            track = _trackService.GetTrack(track.Id);
+            var releases = _releaseService.GetReleasesByAlbum(song.AlbumId);
+            var selected = releases.FirstOrDefault(r => r.Monitored);
+            if (selected == null || selected.Id == track.AlbumReleaseId)
+            {
+                return track;
+            }
+
+            var tracks = _trackService.GetTracksByReleases(new List<int> { track.AlbumReleaseId, selected.Id });
+            var from = TrackMatch.Ordered(tracks.Where(t => t.AlbumReleaseId == track.AlbumReleaseId));
+            var to = TrackMatch.Ordered(tracks.Where(t => t.AlbumReleaseId == selected.Id));
+            return TrackMatch.Map(from, to).TryGetValue(track.Id, out var id)
+                ? to.First(t => t.Id == id)
+                : to.FirstOrDefault(t => PlaylistResolver.SameSong(song, t)) ?? track;
         }
 
         // A queued Manual Import: done when the track has a file. Lidarr may reject the file (logged,

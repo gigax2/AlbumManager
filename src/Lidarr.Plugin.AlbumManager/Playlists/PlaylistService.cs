@@ -14,6 +14,7 @@ using NzbDrone.Core.Music.Events;
 using NzbDrone.Core.Notifications;
 using NzbDrone.Core.Notifications.Emby;
 using NzbDrone.Core.Queue;
+using NzbDrone.Core.ThingiProvider;
 using NzbDrone.Core.ThingiProvider.Events;
 
 namespace Lidarr.Plugin.AlbumManager.Playlists
@@ -74,6 +75,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                                    IHandle<AlbumEditedEvent>,
                                    IHandle<AlbumUpdatedEvent>,
                                    IHandle<AlbumInfoRefreshedEvent>,
+                                   IHandle<ProviderAddedEvent<IImportList>>,
+                                   IHandle<ProviderUpdatedEvent<IImportList>>,
                                    IHandle<ProviderDeletedEvent<IImportList>>
     {
         // A failed Spotify -> MusicBrainz lookup is tried again after this.
@@ -177,7 +180,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             var (checkedAt, saved, readable) = _store.Read(d =>
             {
                 var p = d.Playlists.FirstOrDefault(x => x.SpotifyId == spotifyId);
-                return (p?.CheckedAt ?? p?.SyncedAt, p?.Tracks.Count > 0 ? p.SnapshotId : null, p != null);
+                return (p?.CheckedAt ?? p?.SyncedAt, p?.Tracks.Count > 0 && p.ReadVersion == StoredPlaylist.CurrentReadVersion ? p.SnapshotId : null, p != null);
             });
             snapshot = saved;
             return asked || !readable || checkedAt == null || DateTime.UtcNow - checkedAt >= every;
@@ -255,7 +258,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
                         mapping.Mbid = album.ForeignAlbumId;
                         var artist = album.ArtistMetadata?.Value?.ForeignArtistId;
-                        if (!string.IsNullOrEmpty(artist) && !string.IsNullOrEmpty(song.AlbumArtistSpotifyId))
+                        if (!string.IsNullOrEmpty(artist) && !string.IsNullOrEmpty(song.AlbumArtistSpotifyId) &&
+                            Mbid(data, song.AlbumArtistSpotifyId) == null)
                         {
                             data.SpotifyMap[song.AlbumArtistSpotifyId] = new SpotifyMapping { Mbid = artist, At = now };
                         }
@@ -292,6 +296,11 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                         stored.Owner = f.Owner;
                         stored.ImageUrl = f.ImageUrl;
                         stored.SnapshotId = f.SnapshotId;
+                        if (!f.Saved)
+                        {
+                            stored.ReadVersion = StoredPlaylist.CurrentReadVersion;
+                        }
+
                         stored.SyncedAt = now;
                         stored.SyncError = null;
                         if (f.Saved)
@@ -391,8 +400,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             }
         }
 
-        // The albums of songs Lidarr's Spotify lookup knows neither the album nor the artist of ("No
-        // match"), looked up by name: once per lookup answer. One entry per album searched, with what
+        // The albums of songs Lidarr's Spotify lookup doesn't know, looked up by name: once per lookup answer. One entry per album searched, with what
         // was found (or null). A search that fails is tried again at the next sync.
         private List<(PlaylistEntry Song, Album Album)> SearchByName(List<PlaylistEntry> tracks, Dictionary<string, string> mapped)
         {
@@ -402,8 +410,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     ? fresh == "0"
                     : d.SpotifyMap.TryGetValue(id, out var m) && m.Mbid == "0";
                 bool Searched(string id) => (mapped == null || !mapped.ContainsKey(id)) && d.SpotifyMap[id].NameSearched;
-                return tracks.Where(t => !string.IsNullOrEmpty(t.AlbumSpotifyId) && Unknown(t.AlbumSpotifyId) && !Searched(t.AlbumSpotifyId) &&
-                                         (string.IsNullOrEmpty(t.AlbumArtistSpotifyId) || Unknown(t.AlbumArtistSpotifyId)))
+                return tracks.Where(t => !string.IsNullOrEmpty(t.AlbumSpotifyId) && Unknown(t.AlbumSpotifyId) && !Searched(t.AlbumSpotifyId))
                     .GroupBy(t => t.AlbumSpotifyId).Select(g => g.First()).ToList();
             });
 
@@ -630,6 +637,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             to.Path = from.Path;
             to.OtherAlbum = from.OtherAlbum;
             to.OtherVersionMs = from.OtherVersionMs;
+            to.RecordingId = from.RecordingId;
+            to.NoAlbum = from.NoAlbum;
         }
 
         private PlaylistResolver NewResolver() =>
@@ -643,7 +652,11 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             foreach (var t in data.Playlists.SelectMany(p => p.Tracks))
             {
                 t.Link = t.SpotifyId != null ? data.Links.GetValueOrDefault(t.SpotifyId) : null;
-                var album = Mbid(data, t.AlbumSpotifyId);
+                var album = Mbid(data, t.AlbumSpotifyId) ?? (t.SpotifyId != null ? data.FoundAlbums.GetValueOrDefault(t.SpotifyId) : null);
+                var noAlbum = album == null && t.SpotifyId != null && data.NoAlbum.TryGetValue(t.SpotifyId, out var at) &&
+                              DateTime.UtcNow - at < PlaylistData.RetryNoAlbum;
+                changed |= t.NoAlbum != noAlbum;
+                t.NoAlbum = noAlbum;
                 var artist = Mbid(data, t.AlbumArtistSpotifyId);
                 changed |= t.AlbumMbid != album || t.ArtistMbid != artist;
                 t.AlbumMbid = album;
@@ -814,6 +827,34 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         // A release switched with its files moved along (the release rules) publishes only this.
         public void Handle(AlbumUpdatedEvent message) => Later();
         public void Handle(AlbumInfoRefreshedEvent message) => Later();
+
+        public void Handle(ProviderAddedEvent<IImportList> message) => ListSaved(message.Definition);
+        public void Handle(ProviderUpdatedEvent<IImportList> message) => ListSaved(message.Definition);
+
+        // A playlist list saved with other playlists picked: synced at once. Lidarr's Import List Sync
+        // would leave the list alone until its hour is up. New playlists are listed right away, their
+        // songs once read.
+        private void ListSaved(ProviderDefinition definition)
+        {
+            if (definition is not ImportListDefinition list || list.Settings is not SpotifyPlaylistTracksSettings settings ||
+                !list.EnableAutomaticAdd)
+            {
+                return;
+            }
+
+            var picked = settings.PlaylistIds.Distinct().ToList();
+            var changed = _store.Update(d =>
+            {
+                var added = picked.Where(id => d.Playlists.All(p => p.SpotifyId != id)).ToList();
+                d.Playlists.AddRange(added.Select(id => new StoredPlaylist { SpotifyId = id, ListId = list.Id, Name = "New playlist" }));
+                var removed = d.Playlists.Any(p => p.ListId == list.Id && !picked.Contains(p.SpotifyId));
+                return (added.Count > 0 || removed, added.Count > 0);
+            });
+            if (changed)
+            {
+                _commandQueue.Push(new ImportListSyncCommand(list.Id));
+            }
+        }
 
         // An import list deleted: its playlists go at the next look (Refresh → DropOrphans).
         public void Handle(ProviderDeletedEvent<IImportList> message) => Later();
@@ -1479,6 +1520,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 Mapped = t.AlbumMbid != null || t.ArtistMbid != null,
                 Adding = adding,
                 CanAdd = PlaylistAddService.CanAdd(t) && !adding,
+                NoAlbumMatch = t.Status == EntryStatus.NotInLibrary && !t.Local && t.AlbumId == 0 && t.AlbumMbid == null && t.NoAlbum && !adding,
                 CanSearch = PlaylistSearchService.CanSearch(t),
                 Linked = t.Link == null ? null : t.Link.ArtistName + " – " + t.Link.AlbumTitle + ": " + t.Link.TrackTitle,
                 Search = search
@@ -1665,6 +1707,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         // Add can bring it into Lidarr (its album or artist is known to Lidarr's metadata); Adding: asked,
         // waiting for Lidarr's refresh.
         public bool CanAdd { get; set; }
+
+        // Nothing to add: Add found no album of the artist with this song.
+        public bool NoAlbumMatch { get; set; }
         public bool Adding { get; set; }
 
         // Search can download it (Missing); Search: the last search's state.

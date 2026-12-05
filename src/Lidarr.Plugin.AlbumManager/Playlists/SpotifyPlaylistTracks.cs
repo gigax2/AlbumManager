@@ -1,6 +1,3 @@
-using System.Net.Http.Headers;
-using System.Text;
-using System.Text.Json;
 using FluentValidation.Results;
 using NLog;
 using NzbDrone.Common.Http;
@@ -20,10 +17,6 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
     // nothing: Lidarr would add every song's whole album. The tracks go to the PlaylistService instead,
     // which works per song. Lidarr calls Fetch on its Import List Sync schedule, or the Playlists page's
     // Sync button does.
-    //
-    // Playlists come two ways: picked after Lidarr's sign-in (read as the signed-in user; the sign-in
-    // and its token renewal go through Lidarr's relay spotify.lidarr.audio), or as links to public
-    // playlists, read with the user's own Spotify app (client credentials: no sign-in, no relay).
     public class SpotifyPlaylistTracks : SpotifyImportListBase<SpotifyPlaylistTracksSettings>
     {
         private const string TrackFields =
@@ -31,11 +24,6 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             "artists(id,name),album(id,name,album_type,artists(id,name))))";
 
         private const string PlaylistFields = "id,name,description,snapshot_id,owner(display_name),images";
-
-        private static readonly System.Net.Http.HttpClient Http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(30) };
-
-        // The own app's token per client id (an hour long; not stored).
-        private static readonly Dictionary<string, (string Token, DateTime Expires)> AppTokens = new Dictionary<string, (string, DateTime)>();
 
         private readonly IPlaylistService _playlists;
 
@@ -62,66 +50,58 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         {
             var fetched = new List<FetchedPlaylist>();
             var picked = Settings.PlaylistIds.Distinct().ToList();
-            var linked = Settings.PlaylistLinks.Select(SpotifyPlaylistTracksSettings.PlaylistId)
-                .Where(id => id != null && !picked.Contains(id)).Distinct().ToList();
 
-            // A failed sign-in or app token fails only the playlists read with it: the others are still
-            // stored, and these keep their tracks with the error shown.
+
+            // A playlist that can't be read keeps its tracks, with the error shown.
             // Spotify is only asked about a playlist now and then (or when Sync asks): in between, the
             // saved copy serves, and the sync only looks at the library again.
             var asked = _playlists.TakeAsked(Definition.Id);
             var every = TimeSpan.FromHours(Math.Max(0, Settings.CheckHours));
             var snapshots = new Dictionary<string, string>();
 
-            void Read(List<string> all, Func<SpotifyWebAPI> api, Func<string> renew)
+            var ids = new List<string>();
+            foreach (var id in picked)
             {
-                var ids = new List<string>();
-                foreach (var id in all)
+                if (_playlists.Due(id, every, asked, out var snapshot))
                 {
-                    if (_playlists.Due(id, every, asked, out var snapshot))
-                    {
-                        ids.Add(id);
-                        snapshots[id] = snapshot;
-                    }
-                    else
-                    {
-                        fetched.Add(new FetchedPlaylist { SpotifyId = id, Cached = true });
-                    }
+                    ids.Add(id);
+                    snapshots[id] = snapshot;
                 }
-
-                if (ids.Count == 0)
+                else
                 {
-                    return;
-                }
-
-                SpotifyWebAPI client;
-                try
-                {
-                    client = api();
-                }
-                catch (Exception ex)
-                {
-                    _logger.Warn(ex, "Playlists: Spotify refused the access");
-                    ids.ForEach(id => fetched.Add(new FetchedPlaylist { SpotifyId = id, Error = ex.Message }));
-                    return;
-                }
-
-                using (client)
-                {
-                    ids.ForEach(id => fetched.Add(FetchPlaylist(client, id, snapshots[id], renew)));
+                    fetched.Add(new FetchedPlaylist { SpotifyId = id, Cached = true });
                 }
             }
 
-            Read(picked, GetApi, RenewUser);
-
-            // Links: with the own app when there is one, else as the signed-in user.
-            var ownApp = !string.IsNullOrWhiteSpace(Settings.ClientIdOwn);
-            Read(linked, ownApp ? AppApi : GetApi, ownApp ? RenewApp : RenewUser);
+            if (ids.Count > 0)
+            {
+                ReadFromSpotify(ids, snapshots, fetched);
+            }
 
             _playlists.Synced(Definition.Id, fetched, MapIds, Settings);
 
             // Nothing for Lidarr to add itself.
             return new List<ImportListItemInfo>();
+        }
+
+        private void ReadFromSpotify(List<string> ids, Dictionary<string, string> snapshots, List<FetchedPlaylist> fetched)
+        {
+            SpotifyWebAPI client;
+            try
+            {
+                client = GetApi();
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn(ex, "Playlists: Spotify refused the access");
+                ids.ForEach(id => fetched.Add(new FetchedPlaylist { SpotifyId = id, Error = ex.Message }));
+                return;
+            }
+
+            using (client)
+            {
+                ids.ForEach(id => fetched.Add(FetchPlaylist(client, id, snapshots[id], RenewUser)));
+            }
         }
 
         // Not used: Fetch above reads the playlists itself.
@@ -191,6 +171,12 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             }
 
             var albumArtist = track.Album?.Artists?.FirstOrDefault() ?? track.Artists?.FirstOrDefault();
+            // Classical: Spotify names the composer first and files the album under whoever recorded it.
+            if (Classical.Is(track.Name, track.Album?.Name, track.Artists?.Select(a => a.Name).ToList()))
+            {
+                albumArtist = track.Artists[0];
+            }
+
             string isrc = null;
             track.ExternalIds?.TryGetValue("isrc", out isrc);
 
@@ -256,10 +242,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             }
             catch (FormatException)
             {
-                // SpotifyAPI.Web fails on an error reply that isn't JSON. Spotify sends plain text when it
-                // refuses an app, mostly "Active premium subscription required for the owner of the app"
-                // (since 2026 for apps in development mode).
-                throw new SpotifyException("Spotify refused the request. Apps in development mode only work while their owner has Spotify Premium, and only read playlists the signed-in user owns; use Authenticate with Spotify instead");
+                // SpotifyAPI.Web fails on an error reply that isn't JSON (Spotify's plain text refusals).
+                throw new SpotifyException("Spotify refused the request");
             }
 
             if (result.HasError())
@@ -282,91 +266,13 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             return AccessToken;
         }
 
-        private string RenewApp() => AppToken(true);
-
-        private SpotifyWebAPI AppApi() => new SpotifyWebAPI { AccessToken = AppToken(false), TokenType = "Bearer" };
-
-        // Client credentials: the own app's token, without a user. Enough for public playlists.
-        private string AppToken(bool renew)
-        {
-            var id = Settings.ClientIdOwn.Trim();
-            lock (AppTokens)
-            {
-                if (!renew && AppTokens.TryGetValue(id, out var cached) && cached.Expires > DateTime.UtcNow.AddMinutes(5))
-                {
-                    return cached.Token;
-                }
-            }
-
-            using var request = new HttpRequestMessage(HttpMethod.Post, "https://accounts.spotify.com/api/token")
-            {
-                Content = new FormUrlEncodedContent(new Dictionary<string, string> { ["grant_type"] = "client_credentials" })
-            };
-            request.Headers.Authorization = new AuthenticationHeaderValue("Basic",
-                Convert.ToBase64String(Encoding.UTF8.GetBytes(id + ":" + (Settings.ClientSecret ?? string.Empty).Trim())));
-            using var response = Http.Send(request);
-            var body = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
-            if (!response.IsSuccessStatusCode)
-            {
-                string reason = null;
-                try
-                {
-                    using var error = JsonDocument.Parse(body);
-                    reason = error.RootElement.TryGetProperty("error_description", out var d) ? d.GetString()
-                        : error.RootElement.TryGetProperty("error", out var e) ? e.ToString() : null;
-                }
-                catch (JsonException)
-                {
-                }
-
-                throw new SpotifyException("Your Spotify app was refused ({0}): {1}", (int)response.StatusCode, reason ?? "check the Client ID and Secret");
-            }
-
-            using var json = JsonDocument.Parse(body);
-            var token = json.RootElement.GetProperty("access_token").GetString();
-            var expires = DateTime.UtcNow.AddSeconds(json.RootElement.TryGetProperty("expires_in", out var s) ? s.GetInt32() : 3600);
-            lock (AppTokens)
-            {
-                AppTokens[id] = (token, expires);
-            }
-
-            return token;
-        }
-
-        // Settings → Test (and Save): the way each kind of playlist is read must work, and each link must
-        // lead to a playlist.
+        // Settings → Test (and Save): the sign-in must work.
         protected override void Test(List<ValidationFailure> failures)
         {
             try
             {
-                if (Settings.PlaylistIds.Any())
-                {
-                    using var api = GetApi();
-                    Execute(api, a => a.GetPrivateProfile(), RenewUser);
-                }
-
-                var links = Settings.PlaylistLinks.Select(SpotifyPlaylistTracksSettings.PlaylistId).Where(id => id != null).Distinct().ToList();
-                if (links.Count > 0)
-                {
-                    var ownApp = !string.IsNullOrWhiteSpace(Settings.ClientIdOwn);
-                    using var api = ownApp ? AppApi() : GetApi();
-                    foreach (var id in links)
-                    {
-                        try
-                        {
-                            Execute(api, a => a.GetPlaylist(playlistId: id, fields: "id,name", market: ""), ownApp ? RenewApp : RenewUser);
-                        }
-                        catch (SpotifyException ex) when (ex.Message.StartsWith("[404]"))
-                        {
-                            failures.Add(new ValidationFailure("PlaylistLinks",
-                                $"Playlist {id}: Spotify doesn't show it (private, deleted, or one of Spotify's own playlists)"));
-                        }
-                        catch (SpotifyException ex) when (ex.Message.StartsWith("["))
-                        {
-                            failures.Add(new ValidationFailure("PlaylistLinks", $"Playlist {id}: {ex.Message}"));
-                        }
-                    }
-                }
+                using var api = GetApi();
+                Execute(api, a => a.GetPrivateProfile(), RenewUser);
             }
             catch (Exception ex)
             {

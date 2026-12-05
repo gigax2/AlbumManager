@@ -145,12 +145,8 @@ Profile**, **Metadata Profile** and **Tags** are used for what **Add** brings in
 are not (nothing is monitored or searched). Turn off any of Lidarr's own Spotify Playlists lists for the
 same playlists.
 
-- **Playlists**: click **Authenticate with Spotify** (Lidarr's own Spotify app, through its relay
-  spotify.lidarr.audio), then pick the playlists, also ones you follow.
-- **Playlist Links**: links to playlists (Spotify: Share → Copy link to playlist), read with your own
-  Spotify app (**Client ID** and **Client Secret** from developer.spotify.com). Since 2026 Spotify only
-  serves such apps (development mode) while their owner has Premium, and without a sign-in it returns no
-  songs for other people's playlists, so this mostly doesn't work any more; prefer **Playlists**.
+Click **Authenticate with Spotify** (Lidarr's own Spotify app, through its relay spotify.lidarr.audio),
+then pick the playlists, also ones you follow.
 
 Spotify's own playlists (Discover Weekly, Top 50…) can't be read by other apps.
 
@@ -166,10 +162,20 @@ everything not downloaded) on a playlist's page. The page follows imports, delet
 **Add** (per song) and **Add Missing** (the whole playlist) bring the songs that aren't in Lidarr in:
 - the song's album, unmonitored, as a manual addition (a refresh never removes it, even a single your
   metadata profile leaves out);
-- its artist if new: unmonitored, new albums not monitored, tagged `playlist`;
-- albums Lidarr's Spotify lookup doesn't know are looked up by title and artist;
+- its artist if new: unmonitored, new albums not monitored, tagged `playlist`, with Lidarr's **None**
+  metadata profile, so their other albums don't come in (change the artist's profile for the whole
+  discography);
+- albums Lidarr's Spotify lookup doesn't know are looked up by title and artist; failing that, the
+  artist's most likely albums are read and one that has the song is added;
 - once Lidarr has refreshed the artist, an added album whose selected release lacks the song is moved to
   a release that has it (its Auto Release turns off unless that is the rules' pick).
+
+When no album with the song is found, it says **no album match** (Add is offered again after a
+week).
+
+**Classical songs** (a composer and performers, a title or album that reads like a classical work) are
+filed under the composer, not under whoever recorded them. The composer's tracks match by catalogue
+number or by the words of the piece's name, in any performance of a similar length (within a quarter).
 
 The songs then show as **Missing**. When the album has the song only in another version (another
 length), the page says so. Add runs as a Lidarr task (System → Tasks); nothing is searched.
@@ -203,6 +209,8 @@ Songs** in the list's settings turns both off.
 automatic matching missed it: search your files by title, artist or album and pick the track. Nothing
 is added or downloaded. The link is kept across syncs while that file is there (else the song is
 matched as usual); **Unlink** takes it away.
+
+Saving the list with other playlists picked syncs it right away.
 
 The playlists are saved locally. Spotify is asked for changes only every **Check Spotify Every** hours
 (a list setting, 24 by default), and a playlist's songs are read again only when Spotify says it

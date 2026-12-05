@@ -29,6 +29,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         private Dictionary<int, Album> _albumsById;
         private Dictionary<int, int> _albumOfRelease;
         private readonly Dictionary<int, List<Song>> _songsByArtist = new Dictionary<int, List<Song>>();
+        private readonly Dictionary<int, ILookup<int, Track>> _releaseTracks = new Dictionary<int, ILookup<int, Track>>();
         private readonly Dictionary<int, string> _paths = new Dictionary<int, string>();
 
         public PlaylistResolver(IArtistService artistService, IAlbumService albumService, IReleaseService releaseService,
@@ -78,7 +79,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
                 changed |= entry.Status != match.Status || entry.ArtistId != match.ArtistId || entry.AlbumId != match.AlbumId ||
                            entry.TrackId != match.TrackId || entry.TrackFileId != match.TrackFileId || entry.Path != match.Path ||
-                           entry.OtherAlbum != match.OtherAlbum || entry.OtherVersionMs != match.OtherVersionMs;
+                           entry.OtherAlbum != match.OtherAlbum || entry.OtherVersionMs != match.OtherVersionMs ||
+                           entry.RecordingId != match.RecordingId;
                 entry.Status = match.Status;
                 entry.ArtistId = match.ArtistId;
                 entry.AlbumId = match.AlbumId;
@@ -87,6 +89,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 entry.Path = match.Path;
                 entry.OtherAlbum = match.OtherAlbum;
                 entry.OtherVersionMs = match.OtherVersionMs;
+                entry.RecordingId = match.RecordingId;
             }
 
             return changed;
@@ -160,7 +163,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
             var song = Song.Of(entry);
             var candidates = artists.SelectMany(a => SongsOf(a.Id).Select(s => (Artist: a, Song: s)))
-                .Where(c => SameSong(song, c.Song))
+                .Where(c => SameSong(song, c.Song) ||
+                            song.Composer != null && IsComposer(c.Artist, entry) && SamePiece(song, c.Song))
                 .ToList();
 
             // A file of the song: on Spotify's album first, then the closest length.
@@ -179,6 +183,11 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     TrackFileId = withFile.Song.Track.TrackFileId,
                     OtherAlbum = spotifyAlbum == null || withFile.Song.AlbumId != spotifyAlbum.Id
                 };
+            }
+
+            if (candidates.Count == 0 && spotifyAlbum != null && FindByOtherRelease(entry, song, spotifyAlbum, artists) is Match renamed)
+            {
+                return renamed;
             }
 
             // No file: the song's track on Spotify's album, else on another album in the library.
@@ -209,6 +218,65 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 ArtistId = (spotifyAlbum != null ? artists.FirstOrDefault(a => a.ArtistMetadataId == spotifyAlbum.ArtistMetadataId) : null)?.Id ?? artists[0].Id,
                 AlbumId = spotifyAlbum?.Id ?? 0
             };
+        }
+
+        // By MusicBrainz id: Lidarr may have the composer's name in their own script.
+        private static bool IsComposer(Artist artist, PlaylistEntry entry) =>
+            NameKey(artist.Name) == NameKey(entry.Artists[0]) ||
+            entry.ArtistMbid != null && string.Equals(artist.Metadata?.Value?.ForeignArtistId, entry.ArtistMbid, StringComparison.OrdinalIgnoreCase);
+
+        // The song under this title on another release of Spotify's album, when the selected one titles
+        // it differently (a Japanese edition and its romanized one): the selected release's track of the
+        // same recording, position or length (TrackMatch, as when files move between releases).
+        private Match FindByOtherRelease(PlaylistEntry entry, Song song, Album album, List<Artist> artists)
+        {
+            var artist = artists.FirstOrDefault(a => a.ArtistMetadataId == album.ArtistMetadataId);
+            if (artist == null)
+            {
+                return null;
+            }
+
+            if (!_releaseTracks.TryGetValue(album.Id, out var releases))
+            {
+                var ids = _releaseService.GetReleasesByAlbum(album.Id).Select(r => r.Id).ToList();
+                _releaseTracks[album.Id] = releases = _trackService.GetTracksByReleases(ids).ToLookup(t => t.AlbumReleaseId);
+            }
+
+            var selected = SongsOf(artist.Id).Where(s => s.AlbumId == album.Id).Select(s => s.Track).ToList();
+            if (selected.Count == 0)
+            {
+                return null;
+            }
+
+            var ordered = TrackMatch.Ordered(selected);
+            foreach (var release in releases.Where(r => r.Key != selected[0].AlbumReleaseId))
+            {
+                var named = release.Where(t => SameSong(song, Song.Of(entry, t))).ToList();
+                if (named.Count == 0)
+                {
+                    continue;
+                }
+
+                var map = TrackMatch.Map(TrackMatch.Ordered(release), ordered);
+                foreach (var other in named)
+                {
+                    var track = map.TryGetValue(other.Id, out var id) ? selected.First(t => t.Id == id) : null;
+                    if (track != null && Math.Abs(track.Duration - song.Duration) <= MaxLengthDifferenceMs)
+                    {
+                        return new Match
+                        {
+                            Status = track.TrackFileId > 0 ? EntryStatus.OnDisk : EntryStatus.Missing,
+                            ArtistId = artist.Id,
+                            AlbumId = album.Id,
+                            TrackId = track.Id,
+                            TrackFileId = track.TrackFileId,
+                            RecordingId = track.ForeignRecordingId
+                        };
+                    }
+                }
+            }
+
+            return null;
         }
 
         // The Lidarr artists the song may be filed under: the album's artist (by MusicBrainz id, else by
@@ -292,6 +360,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 {
                     Track = t,
                     AlbumId = _albumOfRelease[t.AlbumReleaseId],
+                    Title = t.Title,
                     Words = TrackMatch.Words(t.Title),
                     Core = CoreWords(t.Title),
                     Versions = VersionsOf(t.Title),
@@ -344,7 +413,13 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         // A playlist song against one of Lidarr's tracks, the same way (PlaylistAddService's release choice).
         internal static bool SameSong(PlaylistEntry entry, Track track) =>
             entry.Link != null && LinkedTrack(entry.Link, new[] { track }) != null ||
-            SameSong(Song.Of(entry), Song.Of(entry, track));
+            entry.RecordingId != null && entry.RecordingId == track.ForeignRecordingId ||
+            SameSong(Song.Of(entry), Song.Of(entry, track)) ||
+            Song.Of(entry).Composer != null && SamePiece(Song.Of(entry), Song.Of(entry, track));
+
+        private static bool SamePiece(Song song, Song track) =>
+            song.Versions.SetEquals(track.Versions) && Classical.SameLength(song.Duration, track.Duration) &&
+            Classical.SamePiece(song.Title, song.Composer, track.Title);
 
         // The version words of a title, brackets included ("Song (Slushii Remix)": remix).
         internal static HashSet<string> VersionsOf(string title) =>
@@ -379,6 +454,10 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         private sealed class Song
         {
             public Track Track;
+            public string Title;
+
+            // A classical playlist song's (Classical.Is).
+            public string Composer;
             public int AlbumId;
             public List<string> Words;
             public List<string> Core;
@@ -394,6 +473,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
             public static Song Of(PlaylistEntry entry) => new Song
             {
+                Title = entry.Title,
+                Composer = Classical.Is(entry.Title, entry.Album, entry.Artists) ? entry.Artists[0] : null,
                 Words = TrackMatch.Words(entry.Title),
                 Core = CoreWords(entry.Title),
                 Versions = VersionsOf(entry.Title),
@@ -405,6 +486,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             // A track of one of the releases of the song's own album, as far as the album's title goes.
             public static Song Of(PlaylistEntry entry, Track track) => new Song
             {
+                Title = track.Title,
                 Words = TrackMatch.Words(track.Title),
                 Core = CoreWords(track.Title),
                 Versions = VersionsOf(track.Title),
@@ -431,6 +513,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             public string Path;
             public bool OtherAlbum;
             public int OtherVersionMs;
+
+            // Set when the track was found under another release's title.
+            public string RecordingId;
         }
     }
 }

@@ -32,6 +32,15 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         // return.
         public Dictionary<string, ManualLink> Links { get; set; } = new Dictionary<string, ManualLink>();
 
+        // Spotify track id -> for a song whose Spotify album has no MusicBrainz match: the album Add
+        // found with the song (AlbumByTrack), which then counts as the song's album.
+        public Dictionary<string, string> FoundAlbums { get; set; } = new Dictionary<string, string>();
+
+        // Spotify track id -> when Add found no such album; it may be asked again after RetryNoAlbum.
+        public Dictionary<string, DateTime> NoAlbum { get; set; } = new Dictionary<string, DateTime>();
+
+        public static readonly TimeSpan RetryNoAlbum = TimeSpan.FromDays(7);
+
         public Dictionary<string, SongSearch> Searches { get; set; } = new Dictionary<string, SongSearch>();
     }
 
@@ -101,6 +110,12 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public string Description { get; set; }
         public string ImageUrl { get; set; }
         public string SnapshotId { get; set; }
+
+        // How the tracks were read: an older copy is read again although unchanged on Spotify.
+        public int ReadVersion { get; set; }
+
+        // 1: classical songs filed under their composer.
+        public const int CurrentReadVersion = 1;
         public DateTime? SyncedAt { get; set; }
 
         // When Spotify was last asked, successfully or not.
@@ -159,6 +174,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             AlbumArtist = AlbumArtist,
             DurationMs = DurationMs,
             TrackId = TrackId,
+            RecordingId = RecordingId,
             Link = Link
         };
 
@@ -182,6 +198,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public string ArtistMbid { get; set; }
         public string AlbumMbid { get; set; }
 
+        // Add found no album of the artist with this song (a copy of PlaylistData.NoAlbum).
+        public bool NoAlbum { get; set; }
+
         // Where it stands in Lidarr (PlaylistResolver).
         public string Status { get; set; }
         public int ArtistId { get; set; }
@@ -196,5 +215,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         // Not in Lidarr, but the album is, with only another version of the song (this length; another
         // mix or edit). 0: not so.
         public int OtherVersionMs { get; set; }
+
+        // The recording of the track, when it was found under its title on another release of the album.
+        public string RecordingId { get; set; }
     }
 }
