@@ -94,6 +94,13 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             _data.Adding ??= new Dictionary<string, DateTime>();
             _data.Searches ??= new Dictionary<string, SongSearch>();
             _data.Links ??= new Dictionary<string, ManualLink>();
+            if (_data.LookupVersion < PlaylistData.CurrentLookupVersion)
+            {
+                _data.NoAlbum?.Clear();
+                _data.Playlists.ForEach(p => p.Tracks?.ForEach(t => t.NoAlbum = false));
+                _data.LookupVersion = PlaylistData.CurrentLookupVersion;
+            }
+
             foreach (var p in _data.Playlists)
             {
                 p.Tracks ??= new List<PlaylistEntry>();

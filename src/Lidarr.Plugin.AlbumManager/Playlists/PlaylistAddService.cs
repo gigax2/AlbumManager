@@ -20,6 +20,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public string PlaylistId { get; set; }
         public List<string> TrackIds { get; set; } = new List<string>();
 
+        // Also search the songs once they are in Lidarr.
+        public bool Search { get; set; }
+
         public override bool SendUpdatesToClient => true;
 
         // One at a time: two adding the same new artist would collide.
@@ -88,8 +91,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         // A song can be added when its album isn't in Lidarr and Lidarr's metadata knows the album or at
         // least its artist.
         public static bool CanAdd(PlaylistEntry t) =>
-            t.Status == EntryStatus.NotInLibrary && !t.Local && t.AlbumId == 0 &&
-            (t.AlbumMbid != null || t.ArtistMbid != null && !t.NoAlbum);
+            (t.Status == EntryStatus.NotInLibrary || t.Status == EntryStatus.Unmapped) && !t.Local && t.AlbumId == 0 &&
+            (t.AlbumMbid != null || !t.NoAlbum && AlbumByTrack.CanLook(t));
 
         public void Execute(AddPlaylistSongsCommand message)
         {
@@ -110,7 +113,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                             AlbumSpotifyId = t.AlbumSpotifyId,
                             AlbumArtist = t.AlbumArtist,
                             AlbumMbid = t.AlbumMbid,
-                            ArtistMbid = t.ArtistMbid
+                            ArtistMbid = t.ArtistMbid,
+                            Link = t.Link
                         }).ToList());
             });
             if (songs.Count == 0)
@@ -123,6 +127,14 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             if (list == null || string.IsNullOrWhiteSpace(list.RootFolderPath) || list.ProfileId == 0 || list.MetadataProfileId == 0)
             {
                 throw new InvalidOperationException("The playlist's import list needs a root folder, a quality profile and a metadata profile (Settings → Import Lists)");
+            }
+
+            // Picked by hand: that album, under its own artist.
+            foreach (var s in songs.Where(s => s.Link?.Picked == true))
+            {
+                s.AlbumMbid = s.Link.AlbumMbid;
+                s.ArtistMbid = s.Link.ArtistMbid;
+                s.AlbumArtist = s.Link.ArtistName ?? s.AlbumArtist;
             }
 
             var found = FindAlbums(songs);
@@ -225,6 +237,10 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 foreach (var s in songs.Where(s => !failedSongs.Contains(s.SpotifyId)))
                 {
                     d.Adding[s.SpotifyId] = now;
+                    if (message.Search)
+                    {
+                        d.SearchAfterAdd[s.SpotifyId] = now;
+                    }
                 }
 
                 return (true, true);
@@ -286,22 +302,27 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             var unanswered = new List<string>();
             var left = songs.Where(s => s.AlbumMbid == null && s.SpotifyId != null).ToList();
             var done = 0;
+            var lookup = new AlbumByTrack(_albumSearch, _albumInfo, _logger);
             foreach (var song in left)
             {
                 _logger.ProgressInfo($"Playlists: looking for an album with the song, {++done} of {left.Count}");
                 try
                 {
-                    var album = AlbumByTrack.Find(_albumSearch, _albumInfo, song, _logger);
-                    if (album == null)
+                    var result = lookup.Find(song);
+                    if (result == null)
                     {
                         _logger.Info("Playlists: no album with \"{0}\" by {1} found", song.Title, song.AlbumArtist);
                         without.Add(song.SpotifyId);
                         continue;
                     }
 
-                    _logger.Info("Playlists: \"{0}\" is on \"{1}\"", song.Title, album.Title);
-                    song.AlbumMbid = album.ForeignAlbumId;
-                    found[song.SpotifyId] = album.ForeignAlbumId;
+                    _logger.Info("Playlists: \"{0}\" is on \"{1}\" by {2}", song.Title, result.Album.Title, result.ArtistName);
+
+                    // The album's artist, who for a soundtrack may be another than Spotify's.
+                    song.ArtistMbid = result.ArtistMbid;
+                    song.AlbumArtist = result.ArtistName ?? song.AlbumArtist;
+                    song.AlbumMbid = result.Album.ForeignAlbumId;
+                    found[song.SpotifyId] = result.Album.ForeignAlbumId;
                 }
                 catch (Exception ex)
                 {

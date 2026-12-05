@@ -456,7 +456,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             var profile = _qualityProfiles.Get(artist.QualityProfileId);
             var allowed = Allowed(profile);
 
-            var title = Words(Bare(song.Title));
+            // A track picked by hand may be titled otherwise than on Spotify.
+            var title = Words(Bare(song.Link?.Picked == true ? track.Title : song.Title));
             var artistName = song.Artists?.FirstOrDefault() ?? song.AlbumArtist ?? artist.Name;
             var artistWords = Words(artistName);
 
@@ -506,7 +507,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                         var parts = file.Filename.Replace('\\', '/').Split('/');
                         var name = Path.GetFileNameWithoutExtension(parts.Last());
                         var names = keys == null
-                            ? FileTitle.Names(name, title, artistWords, TrackMatch.AllWords(song.Title))
+                            ? FileTitle.Names(name, title, artistWords, TrackMatch.AllWords(song.Link?.Picked == true ? track.Title : song.Title))
                             : keys.All(TrackMatch.AllWords(file.Filename).Contains) && TrackMatch.AllWords(name).Contains(keys.Last());
                         if (!names ||
                             !PlaylistResolver.VersionsOf(name).SetEquals(versions))

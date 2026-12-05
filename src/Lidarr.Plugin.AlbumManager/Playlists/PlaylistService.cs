@@ -54,6 +54,14 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         List<PlaylistLinkFile> LinkFiles(string spotifyId, string words);
         void Link(PlaylistLinkRequest request);
 
+        // The playlist's monitored flag; turned on, its songs are added and searched right away.
+        void Monitor(string spotifyId, bool monitored);
+
+        // Find album…: albums with their tracks for the words; and taking one of those tracks for the
+        // song (its album is added if Lidarr lacks it).
+        List<PlaylistAlbumChoice> FindAlbums(string spotifyId, string words);
+        void Pick(PlaylistPickRequest request);
+
         // Queues Lidarr's Import List Sync for every enabled playlist list (or one); returns the command ids.
         List<int> SyncLists(int? listId);
 
@@ -111,6 +119,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         // Releases held back (delay profile). The repository: the service builds the import lists too.
         private readonly IPendingReleaseRepository _pendingReleases;
         private readonly ISearchForNewAlbum _albumSearch;
+        private readonly IProvideAlbumInfo _albumInfo;
         private readonly ITrackRepository _trackRepository;
         private readonly Logger _logger;
 
@@ -141,6 +150,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                                IQueueService queue,
                                IPendingReleaseRepository pendingReleases,
                                ISearchForNewAlbum albumSearch,
+                               IProvideAlbumInfo albumInfo,
                                ITrackRepository trackRepository,
                                Logger logger)
         {
@@ -157,6 +167,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             _queue = queue;
             _pendingReleases = pendingReleases;
             _albumSearch = albumSearch;
+            _albumInfo = albumInfo;
             _trackRepository = trackRepository;
             _logger = logger;
             _timer = new Timer(_ => RunLater(), null, Timeout.Infinite, Timeout.Infinite);
@@ -361,6 +372,14 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                         data.Adding.Remove(id);
                     }
 
+                    foreach (var asked in new[] { data.AutoAdded, data.AutoSearched })
+                    {
+                        foreach (var id in asked.Keys.Where(k => !ids.Contains(k)).ToList())
+                        {
+                            asked.Remove(id);
+                        }
+                    }
+
                     return (true, true);
                 });
 
@@ -393,6 +412,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 var pass = new JellyfinPass();
                 UpdateJellyfin(listId, settings, pass, false);
                 TagJellyfin(pass, false);
+                BringInSongs();
             }
             finally
             {
@@ -648,11 +668,11 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         // lock held.
         private bool Resolve(PlaylistData data)
         {
-            var changed = false;
+            var changed = ForgetDeletedPicks(data);
             foreach (var t in data.Playlists.SelectMany(p => p.Tracks))
             {
                 t.Link = t.SpotifyId != null ? data.Links.GetValueOrDefault(t.SpotifyId) : null;
-                var album = Mbid(data, t.AlbumSpotifyId) ?? (t.SpotifyId != null ? data.FoundAlbums.GetValueOrDefault(t.SpotifyId) : null);
+                var album = (t.Link?.Picked == true ? t.Link.AlbumMbid : null) ?? Mbid(data, t.AlbumSpotifyId) ?? (t.SpotifyId != null ? data.FoundAlbums.GetValueOrDefault(t.SpotifyId) : null);
                 var noAlbum = album == null && t.SpotifyId != null && data.NoAlbum.TryGetValue(t.SpotifyId, out var at) &&
                               DateTime.UtcNow - at < PlaylistData.RetryNoAlbum;
                 changed |= t.NoAlbum != noAlbum;
@@ -664,6 +684,43 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             }
 
             return NewResolver().Resolve(data.Playlists.SelectMany(p => p.Tracks)) || changed;
+        }
+
+        // A picked album deleted from Lidarr isn't wanted: without this the next automatic search
+        // would add it again.
+        private bool ForgetDeletedPicks(PlaylistData data)
+        {
+            var changed = false;
+            foreach (var (id, link) in data.Links.Where(l => l.Value.Picked).ToList())
+            {
+                if (_albumService.FindById(link.AlbumMbid) != null)
+                {
+                    changed |= !link.InLidarr;
+                    link.InLidarr = true;
+                }
+                else if (link.InLidarr)
+                {
+                    Forget(data, id);
+                    _logger.Info("Playlists: \"{0}\" was deleted from Lidarr, no longer picked for its song", link.AlbumTitle);
+                    changed = true;
+                }
+            }
+
+            return changed;
+        }
+
+        // Drops a song's link, and the album a pick had set as the song's.
+        private static void Forget(PlaylistData data, string id)
+        {
+            if (data.Links.Remove(id, out var link) && link.Picked)
+            {
+                if (data.FoundAlbums.GetValueOrDefault(id) == link.AlbumMbid)
+                {
+                    data.FoundAlbums.Remove(id);
+                }
+
+                data.SearchAfterAdd.Remove(id);
+            }
         }
 
         public List<PlaylistLinkFile> LinkFiles(string spotifyId, string words)
@@ -754,6 +811,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             // A search still running for the song ends.
             PlaylistSearchService.Remove(_store, new List<string> { id });
 
+            var wasPicked = _store.Read(d => d.Links.GetValueOrDefault(id)?.Picked == true);
             _work.Wait();
             try
             {
@@ -764,7 +822,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     before.AddRange(d.Playlists.SelectMany(p => p.Tracks).Where(t => t.SpotifyId == id).Select(SongPlace.Of));
                     if (link == null)
                     {
-                        d.Links.Remove(id);
+                        Forget(d, id);
                     }
                     else
                     {
@@ -778,7 +836,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 });
 
                 // Albums and artists Add brought in for the song before, still without files.
-                if (link != null)
+                if (link != null || wasPicked)
                 {
                     RemoveUnneeded(before, after);
                 }
@@ -788,6 +846,72 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 _work.Release();
             }
 
+            Later(TimeSpan.FromSeconds(1));
+        }
+
+        public List<PlaylistAlbumChoice> FindAlbums(string spotifyId, string words)
+        {
+            var song = ForMatching(spotifyId);
+            return song == null
+                ? new List<PlaylistAlbumChoice>()
+                : PlaylistAlbumSearch.Find(_albumSearch, _albumInfo, song, words?.Trim() ?? string.Empty);
+        }
+
+        private PlaylistEntry ForMatching(string spotifyId) =>
+            _store.Read(d => d.Playlists.SelectMany(p => p.Tracks).Where(t => t.SpotifyId == spotifyId).Select(t => t.ForMatching()).FirstOrDefault());
+
+        public void Pick(PlaylistPickRequest request)
+        {
+            var id = request.SpotifyId;
+            var song = ForMatching(id) ?? throw new InvalidOperationException("The song is in no playlist");
+            var data = _albumInfo.GetAlbumInfo(request.AlbumMbid);
+            var track = data.Item2.AlbumReleases.Value.SelectMany(r => r.Tracks.Value).FirstOrDefault(t => t.ForeignRecordingId == request.RecordingId)
+                        ?? throw new InvalidOperationException("The album has no such track any more");
+            var link = new ManualLink
+            {
+                Picked = true,
+                AlbumMbid = data.Item2.ForeignAlbumId,
+                AlbumTitle = data.Item2.Title,
+                ArtistMbid = data.Item1,
+                ArtistName = data.Item3?.FirstOrDefault(m => m.ForeignArtistId == data.Item1)?.Name,
+                RecordingId = track.ForeignRecordingId,
+                TrackTitle = track.Title,
+                DurationMs = track.Duration
+            };
+
+            PlaylistSearchService.Remove(_store, new List<string> { id });
+            var playlists = new List<string>();
+            var add = false;
+            _work.Wait();
+            try
+            {
+                _store.Update(d =>
+                {
+                    d.Links[id] = link;
+                    d.FoundAlbums[id] = link.AlbumMbid;
+                    d.NoAlbum.Remove(id);
+                    d.Adding.Remove(id);
+                    d.SearchAfterAdd[id] = DateTime.UtcNow;
+
+                    // The picked album counts over Spotify's own match.
+                    Resolve(d);
+                    var mine = d.Playlists.Where(p => p.Tracks.Any(t => t.SpotifyId == id)).ToList();
+                    playlists.AddRange(mine.Select(p => p.SpotifyId));
+                    add = mine.SelectMany(p => p.Tracks).Any(t => t.SpotifyId == id && PlaylistAddService.CanAdd(t));
+                    return (true, true);
+                });
+            }
+            finally
+            {
+                _work.Release();
+            }
+
+            if (add)
+            {
+                _commandQueue.Push(new AddPlaylistSongsCommand { PlaylistId = playlists[0], TrackIds = new List<string> { id } });
+            }
+
+            _logger.Info("Playlists: \"{0}\" picked as \"{1}\" on \"{2}\"", song.Title, link.TrackTitle, link.AlbumTitle);
             Later(TimeSpan.FromSeconds(1));
         }
 
@@ -907,10 +1031,115 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 }
 
                 TagJellyfin(pass, onlyChanges);
+                BringInSongs();
             }
             finally
             {
                 _work.Release();
+            }
+        }
+
+        public void Monitor(string spotifyId, bool monitored)
+        {
+            _work.Wait();
+            try
+            {
+                _store.Update(d =>
+                {
+                    var playlist = d.Playlists.FirstOrDefault(p => p.SpotifyId == spotifyId)
+                                   ?? throw new InvalidOperationException("No such playlist");
+                    playlist.Monitored = monitored;
+                    if (monitored)
+                    {
+                        // Turned on: everything is tried now, whenever it was last.
+                        foreach (var id in playlist.Tracks.Select(t => t.SpotifyId).Where(id => id != null))
+                        {
+                            d.AutoAdded.Remove(id);
+                            d.AutoSearched.Remove(id);
+                        }
+                    }
+
+                    return (true, true);
+                });
+                if (monitored)
+                {
+                    BringInSongs();
+                }
+            }
+            finally
+            {
+                _work.Release();
+            }
+        }
+
+        // Songs asked for before they were in Lidarr are searched once they are. Monitored playlists: Add for their songs that aren't in Lidarr and Search for the missing
+        // ones, as the buttons would, each song at most once per MonitorRetry (a song Add can't bring
+        // in, or no source has, isn't asked for at every library change). Called after every look at
+        // the library, so songs are searched as soon as their album has arrived. _work held.
+        private void BringInSongs()
+        {
+            var commands = _store.Update(d =>
+            {
+                var now = DateTime.UtcNow;
+                bool Due(Dictionary<string, DateTime> asked, PlaylistEntry t) =>
+                    t.SpotifyId != null && (!asked.TryGetValue(t.SpotifyId, out var at) || now - at >= PlaylistData.MonitorRetry);
+
+                var result = new List<Command>();
+                var entries = d.Playlists.SelectMany(p => p.Tracks).Where(t => t.SpotifyId != null).ToLookup(t => t.SpotifyId);
+                var arrived = new List<string>();
+                var changed = false;
+                foreach (var (id, at) in d.SearchAfterAdd.ToList())
+                {
+                    var song = entries[id].FirstOrDefault();
+                    var ready = song != null && PlaylistSearchService.CanSearch(song);
+                    if (ready)
+                    {
+                        arrived.Add(id);
+                        d.AutoSearched[id] = now;
+                    }
+
+                    if (ready || song == null || song.Status == EntryStatus.OnDisk || now - at > PlaylistData.MonitorRetry)
+                    {
+                        d.SearchAfterAdd.Remove(id);
+                        changed = true;
+                    }
+                }
+
+                if (arrived.Count > 0)
+                {
+                    result.Add(new SearchPlaylistSongsCommand { PlaylistId = string.Empty, TrackIds = arrived });
+                }
+
+                foreach (var p in d.Playlists.Where(p => p.Monitored))
+                {
+                    var add = p.Tracks.Where(t => PlaylistAddService.CanAdd(t) && Due(d.AutoAdded, t)).Select(t => t.SpotifyId).Distinct().ToList();
+                    var search = p.Tracks.Where(t => PlaylistSearchService.CanSearch(t) && Due(d.AutoSearched, t)).Select(t => t.SpotifyId).Distinct().ToList();
+                    if (add.Count > 0)
+                    {
+                        add.ForEach(id => d.AutoAdded[id] = now);
+                        result.Add(new AddPlaylistSongsCommand { PlaylistId = p.SpotifyId, TrackIds = add });
+                    }
+
+                    if (search.Count > 0)
+                    {
+                        search.ForEach(id => d.AutoSearched[id] = now);
+                        result.Add(new SearchPlaylistSongsCommand { PlaylistId = p.SpotifyId, TrackIds = search });
+                    }
+                }
+
+                return (result, changed || result.Count > 0);
+            });
+
+            foreach (var command in commands)
+            {
+                if (command is AddPlaylistSongsCommand add)
+                {
+                    _commandQueue.Push(add);
+                }
+                else
+                {
+                    _commandQueue.Push((SearchPlaylistSongsCommand)command);
+                }
             }
         }
 
@@ -1367,6 +1596,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     ImageUrl = p.ImageUrl,
                     SyncedAt = p.SyncedAt,
                     SyncError = p.SyncError,
+                    Monitored = p.Monitored,
                     Counts = Counts(p.Tracks),
                     Jellyfin = JellyfinInfo(p)
                 }).ToList()
@@ -1401,6 +1631,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     ImageUrl = p.ImageUrl,
                     SyncedAt = p.SyncedAt,
                     SyncError = p.SyncError,
+                    Monitored = p.Monitored,
                     Counts = Counts(p.Tracks),
                     Jellyfin = JellyfinInfo(p),
                     Tracks = p.Tracks.Select((t, i) => TrackInfo(d, t, i + 1, now)).ToList()
@@ -1520,8 +1751,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 Mapped = t.AlbumMbid != null || t.ArtistMbid != null,
                 Adding = adding,
                 CanAdd = PlaylistAddService.CanAdd(t) && !adding,
-                NoAlbumMatch = t.Status == EntryStatus.NotInLibrary && !t.Local && t.AlbumId == 0 && t.AlbumMbid == null && t.NoAlbum && !adding,
+                NoAlbumMatch = (t.Status == EntryStatus.NotInLibrary || t.Status == EntryStatus.Unmapped) && !t.Local && t.AlbumId == 0 && t.AlbumMbid == null && t.NoAlbum && !adding,
                 CanSearch = PlaylistSearchService.CanSearch(t),
+                Picked = t.Link?.Picked == true,
                 Linked = t.Link == null ? null : t.Link.ArtistName + " – " + t.Link.AlbumTitle + ": " + t.Link.TrackTitle,
                 Search = search
             };
@@ -1623,6 +1855,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public string ImageUrl { get; set; }
         public DateTime? SyncedAt { get; set; }
         public string SyncError { get; set; }
+        public bool Monitored { get; set; }
         public Dictionary<string, int> Counts { get; set; }
         public PlaylistJellyfinInfo Jellyfin { get; set; }
     }
@@ -1656,6 +1889,12 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public DateTime? SyncedAt { get; set; }
         public string Error { get; set; }
         public int NotFound { get; set; }
+    }
+
+    public class PlaylistMonitorRequest
+    {
+        public string SpotifyId { get; set; }
+        public bool Monitored { get; set; }
     }
 
     public class PlaylistLinkRequest
@@ -1707,6 +1946,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         // Add can bring it into Lidarr (its album or artist is known to Lidarr's metadata); Adding: asked,
         // waiting for Lidarr's refresh.
         public bool CanAdd { get; set; }
+
+        // The link was picked with Find album….
+        public bool Picked { get; set; }
 
         // Nothing to add: Add found no album of the artist with this song.
         public bool NoAlbumMatch { get; set; }

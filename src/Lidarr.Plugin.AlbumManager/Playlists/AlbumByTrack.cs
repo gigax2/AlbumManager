@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using Lidarr.Plugin.AlbumManager.Rules;
 using NLog;
 using NzbDrone.Core.MetadataSource;
 using NzbDrone.Core.Music;
@@ -6,62 +7,171 @@ using NzbDrone.Core.Music;
 namespace Lidarr.Plugin.AlbumManager.Playlists
 {
     // For a song whose Spotify album Lidarr's metadata doesn't know: an album of its artist (a
-    // classical song's composer) that has the song. The most likely ones by title are asked for their
-    // tracks, so only an album with the song is ever added.
-    internal static class AlbumByTrack
+    // classical song's composer) that has the song, or for a soundtrack the album of that name by
+    // whoever MusicBrainz files it under. The most likely ones are asked for their tracks, so only an
+    // album with the song is ever added. One instance per Add: songs of one album ask only once.
+    internal sealed class AlbumByTrack
     {
         private const int MaxAlbumsRead = 8;
 
         private static readonly Regex Bracketed = new Regex(@"[\(\[][^\)\]]*[\)\]]", RegexOptions.Compiled);
 
-        // Null: none of those read has the song. A failing metadata server throws.
-        public static Album Find(ISearchForNewAlbum search, IProvideAlbumInfo info, PlaylistEntry song, Logger logger)
+        private static readonly Regex Soundtrack = new Regex(@"\b(soundtrack|sound track|ost|score)\b",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        // What soundtrack titles add to the work's name, each source in its own words.
+        private static readonly HashSet<string> Filler = new HashSet<string>
         {
-            if (string.IsNullOrEmpty(song.ArtistMbid))
+            "original", "game", "video", "videogame", "motion", "picture", "television", "tv", "series", "soundtrack",
+            "sound", "track", "score", "ost", "music", "from", "the"
+        };
+
+        private static readonly Dictionary<string, string> Numerals = new Dictionary<string, string>
+        {
+            ["ii"] = "2", ["iii"] = "3", ["iv"] = "4", ["v"] = "5", ["vi"] = "6", ["vii"] = "7", ["viii"] = "8", ["ix"] = "9"
+        };
+
+        private readonly ISearchForNewAlbum _search;
+        private readonly IProvideAlbumInfo _info;
+        private readonly Logger _logger;
+        private readonly Dictionary<(string, string), List<Album>> _searches = new Dictionary<(string, string), List<Album>>();
+        private readonly Dictionary<string, Result> _albums = new Dictionary<string, Result>();
+
+        public AlbumByTrack(ISearchForNewAlbum search, IProvideAlbumInfo info, Logger logger)
+        {
+            _search = search;
+            _info = info;
+            _logger = logger;
+        }
+
+        public sealed class Result
+        {
+            public Album Album;
+            public string ArtistMbid;
+            public string ArtistName;
+        }
+
+        // The song may have an album to look for: its artist is known, or it is from a soundtrack.
+        public static bool CanLook(PlaylistEntry song) => !string.IsNullOrEmpty(song.ArtistMbid) || IsSoundtrack(song);
+
+        // By the album's title, or an album artist such as "EA Games Soundtrack".
+        internal static bool IsSoundtrack(PlaylistEntry song) => Soundtrack.IsMatch(song.Album + " | " + song.AlbumArtist);
+
+        // Null: none of those read has the song. A failing metadata server throws.
+        public Result Find(PlaylistEntry song)
+        {
+            var candidates = new List<string>();
+            if (!string.IsNullOrEmpty(song.ArtistMbid))
+            {
+                foreach (var query in Queries(song))
+                {
+                    // The first few of each search, so a later search gets its turn.
+                    candidates.AddRange(Search(query, song.AlbumArtist)
+                        .Where(a => a.ArtistMetadata?.Value?.ForeignArtistId == song.ArtistMbid && !candidates.Contains(a.ForeignAlbumId))
+                        .Select(a => a.ForeignAlbumId)
+                        .Distinct()
+                        .Take(4)
+                        .ToList());
+                }
+            }
+
+            var found = FirstWith(song, candidates.Take(MaxAlbumsRead));
+            if (found != null || !IsSoundtrack(song))
+            {
+                return found;
+            }
+
+            // By any artist: soundtracks are credited to a composer here, a studio there.
+            var name = Name(song.Album);
+            if (name.Length == 0)
             {
                 return null;
             }
 
-            var candidates = new List<string>();
-            foreach (var query in Queries(song))
+            // A numbered work is searched both ways: the search doesn't read "3" as "III". The metadata
+            // server fails on some wordings, so a failed search leaves the others.
+            var roman = string.Join(" ", name.Split(' ').Select(w => Numerals.FirstOrDefault(n => n.Value == w).Key ?? w));
+            Exception failure = null;
+            foreach (var query in new[] { name + " original soundtrack", roman + " original soundtrack", roman }.Distinct())
             {
-                // The first few of each search, so a later search gets its turn.
-                candidates.AddRange(search.SearchForNewAlbum(query, song.AlbumArtist)
-                    .Where(a => a.ArtistMetadata?.Value?.ForeignArtistId == song.ArtistMbid && !candidates.Contains(a.ForeignAlbumId))
-                    .Select(a => a.ForeignAlbumId)
-                    .Distinct()
-                    .Take(4)
-                    .ToList());
+                List<string> named;
+                try
+                {
+                    named = Search(query, string.Empty).Where(a => Name(a.Title) == name && !candidates.Contains(a.ForeignAlbumId))
+                        .Select(a => a.ForeignAlbumId).Distinct().Take(3).ToList();
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                    continue;
+                }
+
+                found = FirstWith(song, named);
+                if (found != null)
+                {
+                    return found;
+                }
             }
 
-            logger.Debug("Playlists: reading the tracks of {0} albums for \"{1}\"", Math.Min(candidates.Count, MaxAlbumsRead), song.Title);
-            foreach (var id in candidates.Take(MaxAlbumsRead))
+            // Not "no album" while a search went unanswered.
+            return failure == null ? null : throw failure;
+        }
+
+        private Result FirstWith(PlaylistEntry song, IEnumerable<string> ids)
+        {
+            foreach (var id in ids)
             {
-                var album = info.GetAlbumInfo(id).Item2;
-                if (album.AlbumReleases?.Value?.Any(r => r.Tracks?.Value?.Any(t => PlaylistResolver.SameSong(song, t)) == true) == true)
+                if (!_albums.TryGetValue(id, out var read))
                 {
-                    return album;
+                    _logger.Debug("Playlists: reading the tracks of album {0} for \"{1}\"", id, song.Title);
+                    var info = _info.GetAlbumInfo(id);
+                    _albums[id] = read = new Result
+                    {
+                        Album = info.Item2,
+                        ArtistMbid = info.Item1,
+                        ArtistName = info.Item3?.FirstOrDefault(m => m.ForeignArtistId == info.Item1)?.Name
+                    };
+                }
+
+                if (read.Album.AlbumReleases?.Value?.Any(r => r.Tracks?.Value?.Any(t => PlaylistResolver.SameSong(song, t)) == true) == true)
+                {
+                    return read;
                 }
             }
 
             return null;
         }
 
+        private List<Album> Search(string title, string artist)
+        {
+            if (!_searches.TryGetValue((title, artist), out var result))
+            {
+                _searches[(title, artist)] = result = _search.SearchForNewAlbum(title, artist);
+            }
+
+            return result;
+        }
+
+        // The work a soundtrack is of: "Dark Souls 3 (Original Game Soundtrack)" and "DARK SOULS III
+        // Original Soundtrack" are both "dark souls 3".
+        internal static string Name(string album) => string.Join(" ", TrackMatch.Words(album)
+            .Where(w => !Filler.Contains(w))
+            .Select(w => Numerals.GetValueOrDefault(w, w)));
+
         // The Spotify album, the song, and for a classical piece its name and the work it is part of.
-        private static IEnumerable<string> Queries(PlaylistEntry song)
+        internal static IEnumerable<string> Queries(PlaylistEntry song)
         {
             var queries = new List<string>();
             if (Classical.Is(song.Title, song.Album, song.Artists))
             {
                 var composer = song.Artists[0];
-                var keys = Classical.Keys(song.Title, composer);
                 var colon = song.Title.LastIndexOf(':');
                 if (colon > 0)
                 {
                     queries.Add(string.Join(" ", Classical.Keys(song.Title.Substring(0, colon), composer)));
                 }
 
-                queries.Add(string.Join(" ", keys));
+                queries.Add(string.Join(" ", Classical.Keys(song.Title, composer)));
             }
             else
             {

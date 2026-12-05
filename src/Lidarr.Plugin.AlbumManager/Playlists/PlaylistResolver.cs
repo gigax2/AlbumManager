@@ -323,11 +323,12 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 return null;
             }
 
-            var tracks = SongsOf(artist.Id).Where(s => s.AlbumId == album.Id && s.Track.TrackFileId > 0).Select(s => s.Track).ToList();
-            var track = LinkedTrack(entry.Link, tracks);
+            var tracks = SongsOf(artist.Id).Where(s => s.AlbumId == album.Id).Select(s => s.Track).ToList();
+            var track = LinkedTrack(entry.Link, tracks.Where(t => t.TrackFileId > 0).ToList()) ??
+                        (entry.Link.Picked ? LinkedTrack(entry.Link, tracks) : null);
             return track == null ? null : new Match
             {
-                Status = EntryStatus.OnDisk,
+                Status = track.TrackFileId > 0 ? EntryStatus.OnDisk : EntryStatus.Missing,
                 ArtistId = artist.Id,
                 AlbumId = album.Id,
                 TrackId = track.Id,
@@ -406,7 +407,10 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             var sameVersion = a.PerformanceAlbum && b.PerformanceAlbum
                 ? a.Versions.Except(PerformanceWords).ToHashSet().SetEquals(b.Versions.Except(PerformanceWords))
                 : a.Versions.SetEquals(b.Versions);
-            var sameTitle = (SameWords(y, b.Core) || byline && SameWords(b.Byline.Value.Words, b.Byline.Value.Core)) && sameVersion;
+            // 'Battlefield 4 "Warsaw" Theme' on the album "Battlefield 4" is its "Warsaw Theme", at the
+            // same length.
+            var prefixed = a.WithoutAlbum != null && a.Duration > 0 && b.Duration > 0 && a.WithoutAlbum.SequenceEqual(y);
+            var sameTitle = (prefixed || SameWords(y, b.Core) || byline && SameWords(b.Byline.Value.Words, b.Byline.Value.Core)) && sameVersion;
             return sameTitle && (a.Duration <= 0 || b.Duration <= 0 || Math.Abs(a.Duration - b.Duration) <= MaxLengthDifferenceMs);
         }
 
@@ -456,6 +460,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             public Track Track;
             public string Title;
 
+            // A playlist song's: its title's words after the album's name in front, if two or more are left.
+            public List<string> WithoutAlbum;
+
             // A classical playlist song's (Classical.Is).
             public string Composer;
             public int AlbumId;
@@ -474,6 +481,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             public static Song Of(PlaylistEntry entry) => new Song
             {
                 Title = entry.Title,
+                WithoutAlbum = After(TrackMatch.Words(entry.Album), TrackMatch.Words(entry.Title.Replace("\"", " "))),
                 Composer = Classical.Is(entry.Title, entry.Album, entry.Artists) ? entry.Artists[0] : null,
                 Words = TrackMatch.Words(entry.Title),
                 Core = CoreWords(entry.Title),
@@ -494,6 +502,11 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 PerformanceAlbum = IsPerformanceAlbum(entry.Album),
                 Byline = BylineOf(track.Title)
             };
+
+            private static List<string> After(List<string> album, List<string> title) =>
+                album.Count > 0 && title.Count >= album.Count + 2 && title.Take(album.Count).SequenceEqual(album)
+                    ? title.Skip(album.Count).ToList()
+                    : null;
 
             public Song OfAnyLength()
             {

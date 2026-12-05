@@ -41,6 +41,21 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
         public static readonly TimeSpan RetryNoAlbum = TimeSpan.FromDays(7);
 
+        // Raised when the album lookup learns something new: what an older one didn't find is asked again.
+        public const int CurrentLookupVersion = 1;
+        public int LookupVersion { get; set; }
+
+        // Spotify track id -> when a monitored playlist last asked for the song's Add, and for its
+        // Search; each is asked again after MonitorRetry while the song still needs it.
+        public Dictionary<string, DateTime> AutoAdded { get; set; } = new Dictionary<string, DateTime>();
+        public Dictionary<string, DateTime> AutoSearched { get; set; } = new Dictionary<string, DateTime>();
+
+        public static readonly TimeSpan MonitorRetry = TimeSpan.FromDays(1);
+
+        // Spotify track id -> when the song was asked to be downloaded before it was in Lidarr
+        // (automatic or manual search): searched as soon as its album has arrived.
+        public Dictionary<string, DateTime> SearchAfterAdd { get; set; } = new Dictionary<string, DateTime>();
+
         public Dictionary<string, SongSearch> Searches { get; set; } = new Dictionary<string, SongSearch>();
     }
 
@@ -51,6 +66,14 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public string AlbumMbid { get; set; }
         public string AlbumTitle { get; set; }
         public string ArtistName { get; set; }
+
+        // Picked from Lidarr's metadata (Find album…) rather than among the downloaded songs: the track
+        // is the song also while it has no file, and Add brings the album in under this artist.
+        public bool Picked { get; set; }
+        public string ArtistMbid { get; set; }
+
+        // The picked album has been in Lidarr: gone from there again, it was deleted and the pick with it.
+        public bool InLidarr { get; set; }
 
         // The picked track: its recording, title and length.
         public string RecordingId { get; set; }
@@ -110,6 +133,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public string Description { get; set; }
         public string ImageUrl { get; set; }
         public string SnapshotId { get; set; }
+
+        // As Lidarr's monitored artists and albums: its songs are brought in by themselves.
+        public bool Monitored { get; set; }
 
         // How the tracks were read: an older copy is read again although unchanged on Spotify.
         public int ReadVersion { get; set; }

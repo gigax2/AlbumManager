@@ -159,6 +159,11 @@ by that artist, "feat. …" left off) or
 **Unavailable** (local files, songs Spotify no longer offers). **Sort** and **Filter** (by status, or
 everything not downloaded) on a playlist's page. The page follows imports, deletions and renames.
 
+The bookmark in front of a playlist's name is its **monitored** flag (off at first). A monitored
+playlist brings its songs in by itself, new ones too: after each sync and library change, **Add** runs
+for those not in Lidarr and **Search** for the missing ones, each song at most once a day. Albums and
+artists stay unmonitored in Lidarr.
+
 **Add** (per song) and **Add Missing** (the whole playlist) bring the songs that aren't in Lidarr in:
 - the song's album, unmonitored, as a manual addition (a refresh never removes it, even a single your
   metadata profile leaves out);
@@ -166,7 +171,8 @@ everything not downloaded) on a playlist's page. The page follows imports, delet
   metadata profile, so their other albums don't come in (change the artist's profile for the whole
   discography);
 - albums Lidarr's Spotify lookup doesn't know are looked up by title and artist; failing that, the
-  artist's most likely albums are read and one that has the song is added;
+  artist's most likely albums are read and one that has the song is added; for a soundtrack, also
+  the album of that name by whoever MusicBrainz credits (also for **No match** songs);
 - once Lidarr has refreshed the artist, an added album whose selected release lacks the song is moved to
   a release that has it (its Auto Release turns off unless that is the rules' pick).
 
@@ -180,7 +186,7 @@ number or by the words of the piece's name, in any performance of a similar leng
 The songs then show as **Missing**. When the album has the song only in another version (another
 length), the page says so. Add runs as a Lidarr task (System → Tasks); nothing is searched.
 
-**Search** (per song) and **Search Missing** download the **Missing** songs:
+**Automatic search** (per song) and **Search Missing** download the **Missing** songs:
 - first the single file from slskd, through Tubifarry's slskd download client (its address and API
   key): the file name must have the title, the path the artist, the same version (remix, live…) and
   about the same length, in a quality the artist's profile allows; up to three sources are tried, and
@@ -205,12 +211,13 @@ that suddenly reads without songs deletes nothing. Albums and artists Add brough
 Lidarr too once no playlist song needs them, unless they are monitored or have files. **Delete Removed
 Songs** in the list's settings turns both off.
 
-**Link…** (on a song that isn't matched) ties it to a song you already have downloaded, when the
-automatic matching missed it: search your files by title, artist or album and pick the track. Nothing
-is added or downloaded. The link is kept across syncs while that file is there (else the song is
-matched as usual); **Unlink** takes it away.
-
-Saving the list with other playlists picked syncs it right away.
+Each song that isn't downloaded has two buttons:
+- **Automatic search** (magnifier): downloads the song, adding its album to Lidarr first if needed.
+- **Manual search** (person): lists your downloaded songs that might be it (picking one links it, kept
+  across syncs while the file is there; **Unlink** takes it away). When there are none, or on request,
+  it lists albums with the track that matches, searched by the song's artist, album and title (or by
+  your own words); picking one adds the album and downloads the song. A picked album you delete from
+  Lidarr is no longer picked.
 
 The playlists are saved locally. Spotify is asked for changes only every **Check Spotify Every** hours
 (a list setting, 24 by default), and a playlist's songs are read again only when Spotify says it

@@ -413,6 +413,83 @@ namespace Lidarr.Plugin.AlbumManager
                     };
                     break;
 
+                // The playlist's monitored toggle.
+                case "playlist-monitor" when post:
+                    Playlists.PlaylistMonitorRequest monitorRequest;
+                    try
+                    {
+                        monitorRequest = await JsonSerializer.DeserializeAsync<Playlists.PlaylistMonitorRequest>(context.Request.Body, Json);
+                    }
+                    catch (JsonException)
+                    {
+                        monitorRequest = null;
+                    }
+
+                    if (monitorRequest?.SpotifyId == null)
+                    {
+                        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                        return;
+                    }
+
+                    _services.GetRequiredService<Playlists.IPlaylistService>().Monitor(monitorRequest.SpotifyId, monitorRequest.Monitored);
+                    payload = new { ok = true };
+                    break;
+
+                // Find album… on the playlists page: albums with their tracks.
+                case "playlist-albums" when !post:
+                    try
+                    {
+                        payload = new
+                        {
+                            albums = _services.GetRequiredService<Playlists.IPlaylistService>()
+                                .FindAlbums(context.Request.Query["id"].ToString(), context.Request.Query["q"].ToString())
+                        };
+                    }
+                    catch (Exception ex)
+                    {
+                        NLog.LogManager.GetCurrentClassLogger().Warn(ex, "Playlists: searching albums failed");
+                        context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+                        context.Response.ContentType = "application/json; charset=utf-8";
+                        await context.Response.WriteAsync(JsonSerializer.Serialize(new { error = ex.Message }, Json));
+                        return;
+                    }
+
+                    break;
+
+                // Find album…: this track is the song.
+                case "playlist-pick" when post:
+                    Playlists.PlaylistPickRequest pickRequest;
+                    try
+                    {
+                        pickRequest = await JsonSerializer.DeserializeAsync<Playlists.PlaylistPickRequest>(context.Request.Body, Json);
+                    }
+                    catch (JsonException)
+                    {
+                        pickRequest = null;
+                    }
+
+                    if (pickRequest?.SpotifyId == null || pickRequest.AlbumMbid == null || pickRequest.RecordingId == null)
+                    {
+                        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                        return;
+                    }
+
+                    try
+                    {
+                        _services.GetRequiredService<Playlists.IPlaylistService>().Pick(pickRequest);
+                        payload = new { ok = true };
+                    }
+                    catch (Exception ex)
+                    {
+                        NLog.LogManager.GetCurrentClassLogger().Warn(ex, "Playlists: picking a track failed");
+                        context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+                        context.Response.ContentType = "application/json; charset=utf-8";
+                        await context.Response.WriteAsync(JsonSerializer.Serialize(new { error = ex.Message }, Json));
+                        return;
+                    }
+
+                    break;
+
                 // Link… on the playlists page.
                 case "playlist-link" when post:
                     Playlists.PlaylistLinkRequest linkRequest;
