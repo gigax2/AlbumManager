@@ -6,6 +6,9 @@ using System.Text.Json.Nodes;
 
 namespace Lidarr.Plugin.AlbumManager.Playlists
 {
+    // ArtistIds: the song's artists and album artists.
+    internal sealed record AudioItem(string Id, string AlbumId, List<string> ArtistIds, bool Tagged);
+
     // The few Jellyfin API calls the playlist sync needs (Jellyfin 10.9 or newer), with an API key.
     internal sealed class JellyfinClient
     {
@@ -40,25 +43,89 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             return (string)user["Id"];
         }
 
-        // Every audio item's path -> its id.
-        public async Task<Dictionary<string, string>> AudioByPathAsync(string userId)
+        // Every audio item by its path, and whether it carries the tag.
+        public async Task<Dictionary<string, AudioItem>> AudioByPathAsync(string userId, string tag)
         {
-            var result = new Dictionary<string, string>(StringComparer.Ordinal);
+            var result = new Dictionary<string, AudioItem>(StringComparer.Ordinal);
+            foreach (var item in await ItemsAsync(userId, "Audio"))
+            {
+                var path = (string)item["Path"];
+                if (!string.IsNullOrEmpty(path))
+                {
+                    var artists = new[] { "ArtistItems", "AlbumArtists" }
+                        .SelectMany(field => item[field]?.AsArray() ?? new JsonArray())
+                        .Select(a => (string)a?["Id"])
+                        .Where(id => id != null)
+                        .Distinct()
+                        .ToList();
+                    result[NormalizePath(path)] = new AudioItem((string)item["Id"], (string)item["AlbumId"], artists, HasTag(item, tag));
+                }
+            }
+
+            return result;
+        }
+
+        // Album id -> whether it carries the tag.
+        public async Task<Dictionary<string, bool>> AlbumTagsAsync(string userId, string tag) =>
+            (await ItemsAsync(userId, "MusicAlbum")).ToDictionary(i => (string)i["Id"], i => HasTag(i, tag));
+
+        // Artist id -> whether it carries the tag, of every artist and album artist.
+        public async Task<Dictionary<string, bool>> ArtistTagsAsync(string userId, string tag)
+        {
+            var result = new Dictionary<string, bool>();
+            foreach (var path in new[] { "/Artists", "/Artists/AlbumArtists" })
+            {
+                foreach (var artist in await PagesAsync($"{path}?userId={userId}&Fields=Tags"))
+                {
+                    result[(string)artist["Id"]] = HasTag(artist, tag);
+                }
+            }
+
+            return result;
+        }
+
+        // Adds or removes one tag of an item, locked while there so a metadata refresh keeps it. The
+        // item is read and written back as a whole (Jellyfin has no call for tags alone).
+        public async Task SetTagAsync(string itemId, string userId, string tag, bool on)
+        {
+            if (await SendAsync(HttpMethod.Get, $"/Items/{itemId}?userId={userId}", allowNotFound: true) is not JsonObject item)
+            {
+                return;
+            }
+
+            JsonArray With(string field, string value)
+            {
+                var values = (item[field]?.AsArray() ?? new JsonArray()).Select(v => (string)v)
+                    .Where(v => !string.Equals(v, value, StringComparison.OrdinalIgnoreCase)).ToList();
+                if (on)
+                {
+                    values.Add(value);
+                }
+
+                return new JsonArray(values.Select(v => (JsonNode)v).ToArray());
+            }
+
+            item["Tags"] = With("Tags", tag);
+            item["LockedFields"] = With("LockedFields", "Tags");
+            await SendAsync(HttpMethod.Post, $"/Items/{itemId}", item);
+        }
+
+        private static bool HasTag(JsonNode item, string tag) =>
+            item["Tags"]?.AsArray().Any(t => string.Equals((string)t, tag, StringComparison.OrdinalIgnoreCase)) == true;
+
+        private Task<List<JsonNode>> ItemsAsync(string userId, string type) =>
+            PagesAsync($"/Items?userId={userId}&Recursive=true&IncludeItemTypes={type}&Fields=Path,Tags");
+
+        private async Task<List<JsonNode>> PagesAsync(string query)
+        {
+            var result = new List<JsonNode>();
             const int pageSize = 5000;
             for (var start = 0; ; start += pageSize)
             {
                 var page = await SendAsync(HttpMethod.Get,
-                    $"/Items?userId={userId}&Recursive=true&IncludeItemTypes=Audio&Fields=Path&EnableImages=false&EnableUserData=false&StartIndex={start}&Limit={pageSize}");
+                    $"{query}&EnableImages=false&EnableUserData=false&StartIndex={start}&Limit={pageSize}");
                 var items = page?["Items"]?.AsArray() ?? new JsonArray();
-                foreach (var item in items)
-                {
-                    var path = (string)item?["Path"];
-                    if (!string.IsNullOrEmpty(path))
-                    {
-                        result[NormalizePath(path)] = (string)item["Id"];
-                    }
-                }
-
+                result.AddRange(items.Where(i => i != null));
                 if (items.Count < pageSize)
                 {
                     return result;

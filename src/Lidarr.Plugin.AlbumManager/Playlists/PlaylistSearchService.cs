@@ -37,7 +37,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
     }
 
     // Each song on its own from slskd (the address and key of Lidarr's slskd download client): search
-    // "artist title", take the best file of the same song (title, about the same length, no remix or live
+    // "artist title" (then wider, see Candidates), take the best file of the same song (title, about the same length, no remix or live
     // version the title doesn't name, a quality the artist's profile allows), download it and import it
     // into exactly that track (Manual Import). A failed download tries the next file. Songs slskd doesn't
     // have, or without an slskd client: Lidarr's search for the whole album (all indexers). When such an
@@ -45,7 +45,15 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
     // no playlist wants are deleted again (to Lidarr's recycle bin if set).
     // A download's file is kept with the song's state, so a run cut off by a restart is picked up again
     // at the next start (the file slskd may have finished meanwhile is imported, not fetched again).
-    public class PlaylistSearchService : IExecute<SearchPlaylistSongsCommand>,
+    public interface IPlaylistSearchService
+    {
+        // Activity → Queue → Remove Selected: the songs (Spotify ids) leave the list; a download of
+        // one that's under way is cancelled.
+        void Remove(List<string> spotifyIds);
+    }
+
+    public class PlaylistSearchService : IPlaylistSearchService,
+                                         IExecute<SearchPlaylistSongsCommand>,
                                          IHandle<AlbumImportedEvent>,
                                          IHandle<ApplicationStartedEvent>
     {
@@ -123,11 +131,13 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     SpotifyId = t.SpotifyId,
                     Title = t.Title,
                     Artists = t.Artists,
+                    Album = t.Album,
                     AlbumArtist = t.AlbumArtist,
                     DurationMs = t.DurationMs,
                     ArtistId = t.ArtistId,
                     AlbumId = t.AlbumId,
-                    TrackId = t.TrackId
+                    TrackId = t.TrackId,
+                    Link = t.Link
                 }).ToList());
             if (songs.Count == 0)
             {
@@ -166,6 +176,27 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             }
         }
 
+        public void Remove(List<string> spotifyIds) => Remove(_store, spotifyIds);
+
+        // Static for PlaylistService: it can't take this service (a DI cycle through the quality
+        // profiles, which build the import lists).
+        public static void Remove(IPlaylistStore store, List<string> spotifyIds)
+        {
+            var ids = (spotifyIds ?? new List<string>()).Where(i => i != null).ToHashSet();
+            lock (Gate)
+            {
+                // Marked first: the run saves no state for a removed song any more.
+                foreach (var job in _run?.Jobs.Where(j => ids.Contains(j.Song.SpotifyId)).ToList() ?? new List<Job>())
+                {
+                    job.Removed = true;
+                    _run.Jobs.Remove(job);
+                    _run.Tracks.Remove(job.Song.TrackId);
+                }
+
+                store.Update(d => (true, ids.Count(id => d.Searches.Remove(id)) > 0));
+            }
+        }
+
         // Queues the songs the run isn't already working on. Songs whose download was under way (a run cut
         // off by a restart): that file is followed first. The others wait for their search. Gate held.
         private int Add(SearchRun run, List<PlaylistEntry> songs)
@@ -197,6 +228,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     }
 
                     run.Tracks.Add(song.TrackId);
+                    run.Jobs.Add(job);
                     run.Queue.Enqueue(job);
                     run.Total++;
                     added++;
@@ -264,6 +296,11 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
                 // The downloads so far are followed (and imported) between the searches, not only after the last.
                 Poll(slskd, downloads, pending, retryAlbums);
+                if (job?.Removed == true)
+                {
+                    continue;
+                }
+
                 if (job != null)
                 {
                     _logger.ProgressInfo($"Playlists: searching {++done} of {run.Total}: {job.Song.Title}");
@@ -271,7 +308,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     continue;
                 }
 
-                SearchAlbums(toSearch, searched);
+                SearchAlbums(run, toSearch, searched);
                 if (pending.Any(p => p.Current != null && !p.Imported))
                 {
                     Thread.Sleep(5000);
@@ -279,7 +316,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 }
 
                 retryAlbums.ExceptWith(searched);
-                SearchAlbums(retryAlbums, searched);
+                SearchAlbums(run, retryAlbums, searched);
                 lock (Gate)
                 {
                     // Songs handed over meanwhile; else the run ends here, so the next command starts one.
@@ -297,8 +334,14 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         }
 
         // Lidarr's search for these albums; they move to `searched`.
-        private void SearchAlbums(HashSet<int> albums, HashSet<int> searched)
+        private void SearchAlbums(SearchRun run, HashSet<int> albums, HashSet<int> searched)
         {
+            // Not the albums whose songs were all removed from the queue meanwhile.
+            lock (Gate)
+            {
+                albums.IntersectWith(run.Jobs.Select(j => j.Song.AlbumId));
+            }
+
             if (albums.Count == 0)
             {
                 return;
@@ -321,19 +364,19 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             }
             catch (Exception)
             {
-                SetState(song.SpotifyId, SearchState.Failed, "The track is no longer in Lidarr");
+                SetState(job, SearchState.Failed, "The track is no longer in Lidarr");
                 return;
             }
 
             if (track.TrackFileId > 0)
             {
-                SetState(song.SpotifyId, SearchState.Imported, "Imported");
+                SetState(job, SearchState.Imported, "Imported");
                 return;
             }
 
             if (!PlaylistResolver.SameSong(song, track))
             {
-                SetState(song.SpotifyId, SearchState.Failed, $"Lidarr's track \"{track.Title}\" isn't this song");
+                SetState(job, SearchState.Failed, $"Lidarr's track \"{track.Title}\" isn't this song");
                 return;
             }
 
@@ -344,7 +387,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 _logger.Info("Playlists: following the download of \"{0}\" from {1} again", song.Title, file.Username);
                 pending.Add(new Download
                 {
-                    Song = song, Track = track, Candidates = new List<Candidate> { file }, Next = 1, Current = file,
+                    Job = job, Song = song, Track = track, Candidates = new List<Candidate> { file }, Next = 1, Current = file,
                     ProgressAt = DateTime.UtcNow, Percent = -1, SearchLater = true
                 });
                 return;
@@ -353,7 +396,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             List<Candidate> candidates = null;
             if (slskd != null)
             {
-                SetState(song.SpotifyId, SearchState.Searching, "Searching slskd");
+                SetState(job, SearchState.Searching, "Searching slskd");
                 try
                 {
                     candidates = Candidates(slskd, song, track);
@@ -367,12 +410,12 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             if (candidates == null || candidates.Count == 0)
             {
                 toSearch.Add(song.AlbumId);
-                SetState(song.SpotifyId, SearchState.AlbumSearch,
+                SetState(job, SearchState.AlbumSearch,
                     slskd == null ? "No slskd download client: searching the whole album" : "Not on slskd: searching the whole album");
                 return;
             }
 
-            var download = new Download { Song = song, Track = track, Candidates = candidates };
+            var download = new Download { Job = job, Song = song, Track = track, Candidates = candidates };
             if (Start(slskd, download))
             {
                 pending.Add(download);
@@ -418,56 +461,98 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 return new List<Candidate>();
             }
 
-            var query = string.Join(" ", artistWords.Concat(title));
-            var versions = PlaylistResolver.VersionsOf(song.Title);
-
-            var result = new List<Candidate>();
-            foreach (var response in slskd.Search(query, SearchSeconds))
+            // Soulseek answers some searches with nothing although the files are there ("jim yosef
+            // eclipse" finds none, "jim yosef" finds them): without a usable file, wider searches.
+            // A compilation's folders often don't name the song's artist, so its name is searched too.
+            var album = TrackMatch.AllWords(song.Album);
+            var compilation = string.Equals(song.AlbumArtist, "Various Artists", StringComparison.OrdinalIgnoreCase) && album.Count >= 3;
+            var queries = new List<List<string>>
             {
-                foreach (var file in response.Files ?? new List<SlskdFile>())
+                artistWords.Concat(title).ToList(),
+                artistWords,
+                compilation ? album : null,
+                title
+            };
+
+            var versions = PlaylistResolver.VersionsOf(song.Title);
+            var result = new List<Candidate>();
+            foreach (var query in queries.Where(x => x != null && x.Count > 0).Select(x => string.Join(" ", x)).Distinct())
+            {
+                int files = 0, named = 0, wrongLength = 0, wrongQuality = 0;
+                foreach (var response in slskd.Search(query, SearchSeconds))
                 {
-                    if (file.IsLocked || !AudioExtensions.Contains(Path.GetExtension(file.Filename) ?? string.Empty))
+                    foreach (var file in response.Files ?? new List<SlskdFile>())
                     {
-                        continue;
-                    }
+                        if (file.IsLocked || !AudioExtensions.Contains(Path.GetExtension(file.Filename) ?? string.Empty))
+                        {
+                            continue;
+                        }
 
-                    var name = Path.GetFileNameWithoutExtension(file.Filename.Replace('\\', '/').Split('/').Last());
-                    var pathWords = TrackMatch.AllWords(file.Filename).ToHashSet();
-                    if (!FileTitle.Names(name, title, artistWords, TrackMatch.AllWords(song.Title)) || !artistWords.All(pathWords.Contains) ||
-                        !PlaylistResolver.VersionsOf(name).SetEquals(versions))
-                    {
-                        continue;
-                    }
+                        files++;
+                        var parts = file.Filename.Replace('\\', '/').Split('/');
+                        var name = Path.GetFileNameWithoutExtension(parts.Last());
+                        if (!FileTitle.Names(name, title, artistWords, TrackMatch.AllWords(song.Title)) ||
+                            !PlaylistResolver.VersionsOf(name).SetEquals(versions))
+                        {
+                            continue;
+                        }
 
-                    if (file.Length > 0 && seconds > 0 && Math.Abs(file.Length.Value - seconds) > MaxLengthDifferenceSeconds)
-                    {
-                        continue;
-                    }
+                        // The artist somewhere in the path; or, with a known length, the compilation's folder.
+                        var pathWords = TrackMatch.AllWords(file.Filename).ToHashSet();
+                        var folders = TrackMatch.AllWords(string.Join("/", parts.SkipLast(1))).ToHashSet();
+                        if (!artistWords.All(pathWords.Contains) && !(compilation && file.Length > 0 && seconds > 0 && album.All(folders.Contains)))
+                        {
+                            continue;
+                        }
 
-                    var quality = QualityParser.ParseQuality(file.Filename, null, file.BitRate ?? 0, file.BitDepth ?? 0);
-                    var rank = allowed.IndexOf(quality.Quality.Id);
-                    if (rank < 0)
-                    {
-                        continue;
-                    }
+                        // "The Hollies - Words and Music by Bob Dylan" names Dylan, but is the Hollies.
+                        if (!artistWords.All(TrackMatch.AllWords(name).Contains) && OthersPlaying(parts.SkipLast(1), artistWords))
+                        {
+                            continue;
+                        }
 
-                    result.Add(new Candidate
-                    {
-                        Username = response.Username,
-                        Filename = file.Filename,
-                        Size = file.Size,
-                        Rank = rank,
-                        HasLength = file.Length > 0,
-                        FreeSlot = response.HasFreeUploadSlot,
-                        Queue = response.QueueLength,
-                        Speed = response.UploadSpeed
-                    });
+                        named++;
+                        if (file.Length > 0 && seconds > 0 && Math.Abs(file.Length.Value - seconds) > MaxLengthDifferenceSeconds)
+                        {
+                            wrongLength++;
+                            continue;
+                        }
+
+                        var quality = QualityParser.ParseQuality(file.Filename, null, file.BitRate ?? 0, file.BitDepth ?? 0);
+                        var rank = allowed.IndexOf(quality.Quality.Id);
+                        if (rank < 0)
+                        {
+                            wrongQuality++;
+                            continue;
+                        }
+
+                        result.Add(new Candidate
+                        {
+                            Username = response.Username,
+                            Filename = file.Filename,
+                            Size = file.Size,
+                            Rank = rank,
+                            Own = ByArtist(parts, artistWords),
+                            HasLength = file.Length > 0,
+                            FreeSlot = response.HasFreeUploadSlot,
+                            Queue = response.QueueLength,
+                            Speed = response.UploadSpeed
+                        });
+                    }
+                }
+
+                _logger.Info("Playlists: slskd search \"{0}\" for \"{1}\": {2} audio files, {3} of the song, {4} usable ({5} of another length, {6} of a quality the profile doesn't allow)",
+                    query, song.Title, files, named, result.Count, wrongLength, wrongQuality);
+                if (result.Count > 0)
+                {
+                    break;
                 }
             }
 
-            // The best quality the profile allows (its last items are its best), known length, then the
-            // users who can send it now.
-            return result.OrderByDescending(c => c.Rank)
+            // Files filed under the artist first, then the best quality the profile allows (its last items
+            // are its best), known length, then the users who can send it now.
+            return result.OrderByDescending(c => c.Own)
+                .ThenByDescending(c => c.Rank)
                 .ThenByDescending(c => c.HasLength)
                 .ThenByDescending(c => c.FreeSlot)
                 .ThenBy(c => c.Queue)
@@ -475,6 +560,29 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 .GroupBy(c => c.Username).Select(g => g.First()) // other users for the retries
                 .Take(CandidatesPerSong)
                 .ToList();
+        }
+
+        // A folder that says someone else plays the artist's songs (a tribute, a songbook, covers).
+        private static bool OthersPlaying(IEnumerable<string> folders, List<string> artist)
+        {
+            var name = System.Text.RegularExpressions.Regex.Escape(string.Join(" ", artist.SkipWhile(w => w == "the")));
+            if (name.Length == 0)
+            {
+                return false;
+            }
+
+            var others = $@"\b(tribute( to)?|music (by|of)|songs? (by|of)|plays|performs|sings|covers( of)?|salute to|songbook of) (the )?{name}\b|\b{name} (tribute|covers|songbook)\b";
+            return folders.Any(f => System.Text.RegularExpressions.Regex.IsMatch(string.Join(" ", TrackMatch.AllWords(f)), others));
+        }
+
+        // Filed under the artist: the file name, or a folder (or a dash-separated part of one) that
+        // starts with the artist's name.
+        private static bool ByArtist(string[] path, List<string> artist)
+        {
+            var name = artist.SkipWhile(w => w == "the").ToList();
+            return path.Reverse().SelectMany(p => System.Text.RegularExpressions.Regex.Split(p, @"\s[-–—]\s"))
+                .Select(p => TrackMatch.Words(p).SkipWhile(w => w == "the" || w.All(char.IsDigit)).Take(name.Count))
+                .Any(words => words.SequenceEqual(name));
         }
 
         // Quality ids the profile allows, worst first.
@@ -518,7 +626,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 {
                     // A download taken up after a restart failed: now the search it skipped.
                     download.SearchLater = false;
-                    SetState(download.Song.SpotifyId, SearchState.Searching, "Searching slskd");
+                    SetState(download.Job, SearchState.Searching, "Searching slskd");
                     try
                     {
                         download.Candidates.AddRange(Candidates(slskd, download.Song, download.Track)
@@ -550,7 +658,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             }
 
             download.Current = null;
-            SetState(download.Song.SpotifyId, SearchState.AlbumSearch, lastFailure != null
+            SetState(download.Job, SearchState.AlbumSearch, lastFailure != null
                 ? $"{lastFailure}; no other file on slskd: searching the whole album"
                 : "No slskd user could send it: searching the whole album");
             return false;
@@ -561,6 +669,25 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         {
             foreach (var d in pending.Where(p => p.Current != null && !p.Imported).ToList())
             {
+                if (d.Job.Removed)
+                {
+                    // An import already asked of Lidarr goes through; a download is cancelled.
+                    if (d.ImportCommandId == 0)
+                    {
+                        try
+                        {
+                            slskd.Cancel(d.Current.Username, d.Current.Filename);
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.Warn(ex, "Playlists: cancelling the download of \"{0}\" in slskd failed", d.Song.Title);
+                        }
+                    }
+
+                    d.Current = null;
+                    continue;
+                }
+
                 if (d.ImportCommandId > 0)
                 {
                     CheckImport(slskd, d, retryAlbums);
@@ -646,13 +773,13 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             if (!File.Exists(local))
             {
                 _logger.Warn("Playlists: downloaded \"{0}\", but {1} isn't there (a remote path mapping for slskd's {2}?)", d.Song.Title, local, downloads);
-                SetState(d.Song.SpotifyId, SearchState.Failed, $"Downloaded, but Lidarr can't see {local}: check the remote path mapping for slskd");
+                SetState(d.Job, SearchState.Failed, $"Downloaded, but Lidarr can't see {local}: check the remote path mapping for slskd");
                 return (ImportStart.Stop, null);
             }
 
             if (!PlaylistResolver.SameSong(d.Song, d.Track))
             {
-                SetState(d.Song.SpotifyId, SearchState.Failed, $"Lidarr's track \"{d.Track.Title}\" isn't this song; not imported");
+                SetState(d.Job, SearchState.Failed, $"Lidarr's track \"{d.Track.Title}\" isn't this song; not imported");
                 return (ImportStart.Stop, null);
             }
 
@@ -726,10 +853,18 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 // Gone from Lidarr: not imported.
             }
 
+            // The release rules may switch the album's release right after an import, moving the file to
+            // that release's track of the song.
+            if (track == null || track.TrackFileId <= 0)
+            {
+                track = _trackService.GetTracksByAlbum(d.Song.AlbumId)
+                    .FirstOrDefault(t => t.TrackFileId > 0 && PlaylistResolver.SameSong(d.Song, t));
+            }
+
             if (track != null && track.TrackFileId > 0)
             {
                 d.Imported = true;
-                SetState(d.Song.SpotifyId, SearchState.Imported, $"Imported (from {d.Current.Username})");
+                SetState(d.Job, SearchState.Imported, $"Imported (from {d.Current.Username})");
                 return;
             }
 
@@ -745,34 +880,28 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         }
 
         // The state of a song being downloaded, with its file (taken up again after a restart).
-        private void SetState(Download d, string state, string text)
-        {
-            if (d.Song.SpotifyId == null)
-            {
-                return;
-            }
+        private void SetState(Download d, string state, string text) => SetState(d.Job, state, text, d.Current);
 
-            var c = d.Current;
-            _store.Update(data =>
-            {
-                data.Searches[d.Song.SpotifyId] = new SongSearch
-                {
-                    State = state, Text = text, At = DateTime.UtcNow, User = c?.Username, File = c?.Filename, Size = c?.Size ?? 0
-                };
-                return (true, true);
-            });
-        }
-
-        private void SetState(string spotifyId, string state, string text)
+        // Nothing is saved for a song removed from the queue.
+        private void SetState(Job job, string state, string text, Candidate file = null)
         {
-            if (spotifyId == null)
+            var id = job.Song.SpotifyId;
+            if (id == null)
             {
                 return;
             }
 
             _store.Update(d =>
             {
-                d.Searches[spotifyId] = new SongSearch { State = state, Text = text, At = DateTime.UtcNow };
+                if (job.Removed)
+                {
+                    return (false, false);
+                }
+
+                d.Searches[id] = new SongSearch
+                {
+                    State = state, Text = text, At = DateTime.UtcNow, User = file?.Username, File = file?.Filename, Size = file?.Size ?? 0
+                };
                 return (true, true);
             });
         }
@@ -795,7 +924,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 var songs = _store.Read(d => d.AddedAlbums.Contains(album.ForeignAlbumId, StringComparer.OrdinalIgnoreCase)
                     ? d.Playlists.SelectMany(p => p.Tracks)
                         .Where(t => t.AlbumId == album.Id || string.Equals(t.AlbumMbid, album.ForeignAlbumId, StringComparison.OrdinalIgnoreCase))
-                        .Select(t => new PlaylistEntry { Title = t.Title, DurationMs = t.DurationMs, TrackId = t.TrackId })
+                        .Select(t => t.ForMatching())
                         .ToList()
                     : null);
                 if (songs == null || songs.Count == 0)
@@ -847,6 +976,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             // Track ids handed to the run, and how many songs.
             public readonly HashSet<int> Tracks = new HashSet<int>();
             public int Total;
+
+            // The songs handed to the run, without the removed ones.
+            public readonly List<Job> Jobs = new List<Job>();
         }
 
         private sealed class Job
@@ -855,6 +987,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
             // The file already asked of slskd, if any.
             public Candidate Resume;
+
+            // Removed from Activity → Queue.
+            public volatile bool Removed;
         }
 
         private sealed class Candidate
@@ -863,6 +998,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             public string Filename;
             public long Size;
             public int Rank;
+            public bool Own;
             public bool HasLength;
             public bool FreeSlot;
             public int Queue;
@@ -871,6 +1007,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
         private sealed class Download
         {
+            public Job Job;
             public PlaylistEntry Song;
             public Track Track;
             public List<Candidate> Candidates;

@@ -95,6 +95,16 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             return user?.Directories?.SelectMany(d => d.Files ?? new List<SlskdTransfer>()).LastOrDefault(f => f.Filename == filename);
         }
 
+        // Cancels the user's download of this file and takes it off slskd's list.
+        public void Cancel(string username, string filename)
+        {
+            var id = Transfer(username, filename)?.Id;
+            if (id != null)
+            {
+                Send(HttpMethod.Delete, $"/api/v0/transfers/downloads/{Uri.EscapeDataString(username)}/{Uri.EscapeDataString(id)}?remove=true");
+            }
+        }
+
         private string Send(HttpMethod method, string path, object body = null)
         {
             using var request = new HttpRequestMessage(method, _baseUrl + path);
@@ -149,6 +159,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
     internal sealed class SlskdTransfer
     {
+        public string Id { get; set; }
         public string Filename { get; set; }
 
         // "Requested", "Queued, Remotely", "InProgress", "Completed, Succeeded", "Completed, Errored"…

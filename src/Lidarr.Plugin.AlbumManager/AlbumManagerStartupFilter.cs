@@ -382,6 +382,71 @@ namespace Lidarr.Plugin.AlbumManager
                     payload = _services.GetRequiredService<Playlists.IPlaylistService>().Songs(context.Request.Query["kind"].ToString());
                     break;
 
+                // Activity → Queue → Remove Selected, for playlist songs.
+                case "playlist-searches-remove" when post:
+                    PlaylistRemoveRequest removeRequest;
+                    try
+                    {
+                        removeRequest = await JsonSerializer.DeserializeAsync<PlaylistRemoveRequest>(context.Request.Body, Json);
+                    }
+                    catch (JsonException)
+                    {
+                        removeRequest = null;
+                    }
+
+                    if (removeRequest?.TrackIds == null)
+                    {
+                        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                        return;
+                    }
+
+                    _services.GetRequiredService<Playlists.IPlaylistSearchService>().Remove(removeRequest.TrackIds);
+                    payload = new { ok = true };
+                    break;
+
+                // Link… on the playlists page: the downloaded tracks to choose from.
+                case "playlist-link-files" when !post:
+                    payload = new
+                    {
+                        files = _services.GetRequiredService<Playlists.IPlaylistService>()
+                            .LinkFiles(context.Request.Query["id"].ToString(), context.Request.Query["q"].ToString())
+                    };
+                    break;
+
+                // Link… on the playlists page.
+                case "playlist-link" when post:
+                    Playlists.PlaylistLinkRequest linkRequest;
+                    try
+                    {
+                        linkRequest = await JsonSerializer.DeserializeAsync<Playlists.PlaylistLinkRequest>(context.Request.Body, Json);
+                    }
+                    catch (JsonException)
+                    {
+                        linkRequest = null;
+                    }
+
+                    if (linkRequest?.SpotifyId == null)
+                    {
+                        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                        return;
+                    }
+
+                    try
+                    {
+                        _services.GetRequiredService<Playlists.IPlaylistService>().Link(linkRequest);
+                        payload = new { ok = true };
+                    }
+                    catch (Exception ex)
+                    {
+                        NLog.LogManager.GetCurrentClassLogger().Warn(ex, "Playlists: linking a song failed");
+                        context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+                        context.Response.ContentType = "application/json; charset=utf-8";
+                        await context.Response.WriteAsync(JsonSerializer.Serialize(new { error = ex.Message }, Json));
+                        return;
+                    }
+
+                    break;
+
                 // Sync: Lidarr's Import List Sync for our lists (all, or { listId }).
                 case "playlists-sync" when post:
                     PlaylistSyncRequest syncRequest;
@@ -491,6 +556,11 @@ namespace Lidarr.Plugin.AlbumManager
                 // Never block the search itself.
                 NLog.LogManager.GetCurrentClassLogger().Error(ex, "Release rules: could not apply them before an interactive search");
             }
+        }
+
+        private sealed class PlaylistRemoveRequest
+        {
+            public List<string> TrackIds { get; set; }
         }
 
         private sealed class PlaylistSyncRequest

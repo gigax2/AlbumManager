@@ -24,6 +24,12 @@ Open it from **Library → View** or from **Albums** below Library in the sideba
   or delete. **Apply Rules** never deletes files; **Force Rules** also switches albums whose files don't
   fit the rules' pick, after asking (the files are removed and the album searched again).
 
+## Search box filter
+
+On the Library, typing into Lidarr's search box at the top filters the list below: the artist list by
+artist name, the Albums view by artist and title. **Enter** searches for new music with those words,
+**Escape** clears. On other pages the box works as usual.
+
 ## Hide icons
 
 Right of Lidarr's search box on the artist page, the Albums view and Wanted: hide albums that are
@@ -152,7 +158,8 @@ Spotify's own playlists (Discover Weekly, Top 50…) can't be read by other apps
 
 Each playlist with its songs: **Downloaded** (a file in the library has the song, also on another
 edition or a compilation), **Missing** (the album is in Lidarr, the track has no file), **Not in
-Lidarr**, **No match** (Lidarr's metadata doesn't know the Spotify album or artist) or
+Lidarr**, **No match** (Lidarr's metadata knows neither the Spotify album or artist, nor an album of that title
+by that artist, "feat. …" left off) or
 **Unavailable** (local files, songs Spotify no longer offers). **Sort** and **Filter** (by status, or
 everything not downloaded) on a playlist's page. The page follows imports, deletions and renames.
 
@@ -171,7 +178,10 @@ length), the page says so. Add runs as a Lidarr task (System → Tasks); nothing
 - first the single file from slskd, through Tubifarry's slskd download client (its address and API
   key): the file name must have the title, the path the artist, the same version (remix, live…) and
   about the same length, in a quality the artist's profile allows; up to three sources are tried, and
-  the file is imported onto the song's track;
+  the file is imported onto the song's track. When a search for artist and title brings no usable
+  file (Soulseek returns nothing for some), it searches the artist alone, then (compilations) the
+  album, then the title alone. Files from a compilation's folder may leave the artist out when their
+  length is known and fits. The log says what each search found;
 - otherwise Lidarr searches the whole album with its indexers; when a playlist-only album comes in
   whole, its tracks no playlist has are deleted again.
 
@@ -189,6 +199,16 @@ that suddenly reads without songs deletes nothing. Albums and artists Add brough
 Lidarr too once no playlist song needs them, unless they are monitored or have files. **Delete Removed
 Songs** in the list's settings turns both off.
 
+**Link…** (on a song that isn't matched) ties it to a song you already have downloaded, when the
+automatic matching missed it: search your files by title, artist or album and pick the track. Nothing
+is added or downloaded. The link is kept across syncs while that file is there (else the song is
+matched as usual); **Unlink** takes it away.
+
+The playlists are saved locally. Spotify is asked for changes only every **Check Spotify Every** hours
+(a list setting, 24 by default), and a playlist's songs are read again only when Spotify says it
+changed; **Sync** on the page asks right away. Between checks, and when Spotify refuses, the syncs
+work from the saved copy.
+
 ### Jellyfin
 
 With an **Emby / Jellyfin** connection (Settings → Connect, with an API key), every playlist is kept as
@@ -197,6 +217,11 @@ when the playlist is no longer synced. Jellyfin only, not Emby. In the list's se
 **Jellyfin User** owns the playlists (empty: the first administrator); **Jellyfin Path Mappings** when
 Jellyfin sees the music under another path than Lidarr. Turn on the connection's *Update Library* so new
 files reach Jellyfin right away.
+
+Songs that are in Lidarr only for playlists (on disk, in a playlist, and neither their album nor
+their artist monitored) get the Jellyfin tag `playlist-only`, as do the albums, artists and album
+artists whose songs are all such songs. Filter for it in Jellyfin's music library (Filter → Tags). Monitoring the album or artist removes the tag, at
+the latest at the next sync. The tag belongs to the plugin: it is removed from everything else.
 
 The playlists are kept in `albummanager/playlists.json` in Lidarr's app data folder (not part of
 Lidarr's backup).

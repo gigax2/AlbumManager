@@ -42,7 +42,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
                     var songs = byId[album.Id].Concat(byMbid[album.ForeignAlbumId ?? string.Empty])
                         .GroupBy(t => t.SpotifyId ?? t.Title)
-                        .Select(g => new PlaylistEntry { Title = g.First().Title, DurationMs = g.First().DurationMs })
+                        .Select(g => g.First().ForMatching())
                         .ToList();
                     if (songs.Count > 0)
                     {

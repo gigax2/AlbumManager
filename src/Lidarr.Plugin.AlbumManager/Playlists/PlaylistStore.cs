@@ -93,11 +93,16 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             _data.AddedArtists ??= new List<string>();
             _data.Adding ??= new Dictionary<string, DateTime>();
             _data.Searches ??= new Dictionary<string, SongSearch>();
+            _data.Links ??= new Dictionary<string, ManualLink>();
             foreach (var p in _data.Playlists)
             {
                 p.Tracks ??= new List<PlaylistEntry>();
                 p.Jellyfin ??= new JellyfinState();
                 p.Jellyfin.ItemIds ??= new List<string>();
+                foreach (var t in p.Tracks)
+                {
+                    t.Link = t.SpotifyId != null ? _data.Links.GetValueOrDefault(t.SpotifyId) : null;
+                }
             }
 
             return _data;

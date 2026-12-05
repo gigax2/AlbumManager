@@ -142,6 +142,12 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 return new Match { Status = EntryStatus.Unavailable };
             }
 
+            // A manual link counts while its file is there; else the song is matched as usual.
+            if (entry.Link != null && FindLinked(entry) is Match linked)
+            {
+                return linked;
+            }
+
             _albumsByMbid.TryGetValue(entry.AlbumMbid ?? string.Empty, out var spotifyAlbum);
             var artists = ArtistsOf(entry, spotifyAlbum);
             if (artists.Count == 0)
@@ -152,7 +158,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 };
             }
 
-            var song = Song.Of(entry.Title, entry.DurationMs);
+            var song = Song.Of(entry);
             var candidates = artists.SelectMany(a => SongsOf(a.Id).Select(s => (Artist: a, Song: s)))
                 .Where(c => SameSong(song, c.Song))
                 .ToList();
@@ -193,7 +199,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
             // Spotify's album is in Lidarr with a song of the same title but another length.
             var otherVersion = spotifyAlbum == null ? null : artists.SelectMany(a => SongsOf(a.Id))
-                .Where(s => s.AlbumId == spotifyAlbum.Id && SameSong(new Song { Words = song.Words, Versions = song.Versions }, s))
+                .Where(s => s.AlbumId == spotifyAlbum.Id && SameSong(song.OfAnyLength(), s))
                 .FirstOrDefault();
 
             return new Match
@@ -239,6 +245,39 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             return result;
         }
 
+        // A song linked by hand: its track on the linked album, whatever the names and lengths say. Null
+        // when that track has no file (any more).
+        private Match FindLinked(PlaylistEntry entry)
+        {
+            if (!_albumsByMbid.TryGetValue(entry.Link.AlbumMbid ?? string.Empty, out var album) ||
+                !_artistsByMetadata.TryGetValue(album.ArtistMetadataId, out var artist))
+            {
+                return null;
+            }
+
+            var tracks = SongsOf(artist.Id).Where(s => s.AlbumId == album.Id && s.Track.TrackFileId > 0).Select(s => s.Track).ToList();
+            var track = LinkedTrack(entry.Link, tracks);
+            return track == null ? null : new Match
+            {
+                Status = EntryStatus.OnDisk,
+                ArtistId = artist.Id,
+                AlbumId = album.Id,
+                TrackId = track.Id,
+                TrackFileId = track.TrackFileId,
+                OtherAlbum = !string.Equals(entry.AlbumMbid, album.ForeignAlbumId, StringComparison.OrdinalIgnoreCase)
+            };
+        }
+
+        // The linked track among these (of the linked album): the picked recording, else the same title
+        // and length (another release's recording of it).
+        private static Track LinkedTrack(ManualLink link, IReadOnlyCollection<Track> tracks)
+        {
+            var title = TrackMatch.AllWords(link.TrackTitle);
+            return tracks.FirstOrDefault(t => link.RecordingId != null && t.ForeignRecordingId == link.RecordingId) ??
+                   tracks.FirstOrDefault(t => TrackMatch.AllWords(t.Title).SequenceEqual(title) &&
+                                              (t.Duration <= 0 || link.DurationMs <= 0 || Math.Abs(t.Duration - link.DurationMs) <= MaxLengthDifferenceMs));
+        }
+
         // The artist's tracks on the selected release of each album.
         private List<Song> SongsOf(int artistId)
         {
@@ -256,7 +295,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     Words = TrackMatch.Words(t.Title),
                     Core = CoreWords(t.Title),
                     Versions = VersionsOf(t.Title),
-                    Duration = t.Duration
+                    Duration = t.Duration,
+                    Byline = BylineOf(t.Title),
+                    PerformanceAlbum = _albumsById.TryGetValue(_albumOfRelease[t.AlbumReleaseId], out var album) && IsPerformanceAlbum(album.Title)
                 })
                 .Where(s => _albumsById.ContainsKey(s.AlbumId))
                 .ToList();
@@ -272,6 +313,11 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             "bootleg", "mashup", "vip", "nightcore", "slowed", "sped", "reverb", "8d", "unplugged", "orchestral"
         };
 
+        // Words a song on an "Unplugged" or "Live at …" album may carry or leave out: the album says it.
+        private static readonly string[] PerformanceWords = { "live", "acoustic", "unplugged" };
+
+        private static bool IsPerformanceAlbum(string title) => VersionsOf(title).Overlaps(PerformanceWords);
+
         // The same title (one may carry an addition the other lacks: "Song - 2011 Remaster", "Song feat. X",
         // brackets; not just more words: "Love" isn't "Love Me Again"), the same version words ("Song
         // (X Remix)" isn't "Song"), and about the same length when both are known.
@@ -284,13 +330,21 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 return false;
             }
 
-            var sameTitle = (x.SequenceEqual(y) || x.SequenceEqual(b.Core) || a.Core.SequenceEqual(y)) && a.Versions.SetEquals(b.Versions);
+            bool SameWords(List<string> words, List<string> core) => x.SequenceEqual(words) || x.SequenceEqual(core) || a.Core.SequenceEqual(words);
+
+            // "Pachelbel: Canon in D" is the song's "Canon in D" when Pachelbel is one of its artists.
+            var byline = b.Byline != null && a.Artists != null && b.Byline.Value.Name.All(a.Artists.Contains);
+            var sameVersion = a.PerformanceAlbum && b.PerformanceAlbum
+                ? a.Versions.Except(PerformanceWords).ToHashSet().SetEquals(b.Versions.Except(PerformanceWords))
+                : a.Versions.SetEquals(b.Versions);
+            var sameTitle = (SameWords(y, b.Core) || byline && SameWords(b.Byline.Value.Words, b.Byline.Value.Core)) && sameVersion;
             return sameTitle && (a.Duration <= 0 || b.Duration <= 0 || Math.Abs(a.Duration - b.Duration) <= MaxLengthDifferenceMs);
         }
 
         // A playlist song against one of Lidarr's tracks, the same way (PlaylistAddService's release choice).
         internal static bool SameSong(PlaylistEntry entry, Track track) =>
-            SameSong(Song.Of(entry.Title, entry.DurationMs), Song.Of(track.Title, track.Duration));
+            entry.Link != null && LinkedTrack(entry.Link, new[] { track }) != null ||
+            SameSong(Song.Of(entry), Song.Of(entry, track));
 
         // The version words of a title, brackets included ("Song (Slushii Remix)": remix).
         internal static HashSet<string> VersionsOf(string title) =>
@@ -306,6 +360,20 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         private static int LengthDifference(Song a, Song b) =>
             a.Duration > 0 && b.Duration > 0 ? Math.Abs(a.Duration - b.Duration) : MaxLengthDifferenceMs;
 
+        // A title that starts with a name and a colon: the name, and the title after it.
+        private static (List<string> Name, List<string> Words, List<string> Core)? BylineOf(string title)
+        {
+            var colon = title?.IndexOf(": ", StringComparison.Ordinal) ?? -1;
+            if (colon <= 0)
+            {
+                return null;
+            }
+
+            var name = TrackMatch.Words(title.Substring(0, colon));
+            var rest = title.Substring(colon + 2);
+            return name.Count == 0 ? null : (name, TrackMatch.Words(rest), CoreWords(rest));
+        }
+
         internal static string NameKey(string name) => string.Join(" ", TrackMatch.Words(name));
 
         private sealed class Song
@@ -316,9 +384,41 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             public List<string> Core;
             public HashSet<string> Versions;
             public int Duration;
+            public bool PerformanceAlbum;
 
-            public static Song Of(string title, int duration) =>
-                new Song { Words = TrackMatch.Words(title), Core = CoreWords(title), Versions = VersionsOf(title), Duration = duration };
+            // A playlist song's: the words of its artists' names.
+            public HashSet<string> Artists;
+
+            // A library track's (BylineOf).
+            public (List<string> Name, List<string> Words, List<string> Core)? Byline;
+
+            public static Song Of(PlaylistEntry entry) => new Song
+            {
+                Words = TrackMatch.Words(entry.Title),
+                Core = CoreWords(entry.Title),
+                Versions = VersionsOf(entry.Title),
+                Duration = entry.DurationMs,
+                PerformanceAlbum = IsPerformanceAlbum(entry.Album),
+                Artists = (entry.Artists ?? new List<string>()).Append(entry.AlbumArtist).SelectMany(n => TrackMatch.Words(n)).ToHashSet()
+            };
+
+            // A track of one of the releases of the song's own album, as far as the album's title goes.
+            public static Song Of(PlaylistEntry entry, Track track) => new Song
+            {
+                Words = TrackMatch.Words(track.Title),
+                Core = CoreWords(track.Title),
+                Versions = VersionsOf(track.Title),
+                Duration = track.Duration,
+                PerformanceAlbum = IsPerformanceAlbum(entry.Album),
+                Byline = BylineOf(track.Title)
+            };
+
+            public Song OfAnyLength()
+            {
+                var copy = (Song)MemberwiseClone();
+                copy.Duration = 0;
+                return copy;
+            }
         }
 
         private sealed class Match

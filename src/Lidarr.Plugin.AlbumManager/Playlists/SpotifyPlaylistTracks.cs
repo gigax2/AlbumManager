@@ -67,8 +67,28 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
             // A failed sign-in or app token fails only the playlists read with it: the others are still
             // stored, and these keep their tracks with the error shown.
-            void Read(List<string> ids, Func<SpotifyWebAPI> api, Func<string> renew)
+            // Spotify is only asked about a playlist now and then (or when Sync asks): in between, the
+            // saved copy serves, and the sync only looks at the library again.
+            var asked = _playlists.TakeAsked(Definition.Id);
+            var every = TimeSpan.FromHours(Math.Max(0, Settings.CheckHours));
+            var snapshots = new Dictionary<string, string>();
+
+            void Read(List<string> all, Func<SpotifyWebAPI> api, Func<string> renew)
             {
+                var ids = new List<string>();
+                foreach (var id in all)
+                {
+                    if (_playlists.Due(id, every, asked, out var snapshot))
+                    {
+                        ids.Add(id);
+                        snapshots[id] = snapshot;
+                    }
+                    else
+                    {
+                        fetched.Add(new FetchedPlaylist { SpotifyId = id, Cached = true });
+                    }
+                }
+
                 if (ids.Count == 0)
                 {
                     return;
@@ -88,7 +108,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
                 using (client)
                 {
-                    ids.ForEach(id => fetched.Add(FetchPlaylist(client, id, renew)));
+                    ids.ForEach(id => fetched.Add(FetchPlaylist(client, id, snapshots[id], renew)));
                 }
             }
 
@@ -110,7 +130,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             return new List<SpotifyImportListItemInfo>();
         }
 
-        private FetchedPlaylist FetchPlaylist(SpotifyWebAPI api, string id, Func<string> renew)
+        private FetchedPlaylist FetchPlaylist(SpotifyWebAPI api, string id, string snapshot, Func<string> renew)
         {
             var result = new FetchedPlaylist { SpotifyId = id };
             try
@@ -121,6 +141,13 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 result.SnapshotId = info.SnapshotId;
                 result.Owner = info.Owner?.DisplayName;
                 result.ImageUrl = info.Images?.OrderByDescending(i => i.Width).FirstOrDefault()?.Url;
+
+                if (snapshot != null && info.SnapshotId == snapshot)
+                {
+                    // Not changed since it was saved: no need to read its songs.
+                    result.Unchanged = true;
+                    return result;
+                }
 
                 var page = Execute(api, a => a.GetPlaylistTracks(id, fields: TrackFields), renew);
                 while (page?.Items != null)
@@ -405,6 +432,11 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public string Owner { get; set; }
         public string ImageUrl { get; set; }
         public List<PlaylistEntry> Tracks { get; set; } = new List<PlaylistEntry>();
+
+        // The saved songs stay: Spotify wasn't asked (Cached), or says the playlist hasn't changed.
+        public bool Cached { get; set; }
+        public bool Unchanged { get; set; }
+        public bool Saved => Cached || Unchanged;
 
         // Set when the playlist couldn't be read: its stored tracks are kept as they were.
         public string Error { get; set; }

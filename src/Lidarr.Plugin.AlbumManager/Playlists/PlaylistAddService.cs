@@ -240,9 +240,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             _logger.ProgressInfo(text);
         }
 
-        // Songs whose Spotify album Lidarr's Spotify lookup doesn't know: the album by title and artist in
-        // Lidarr's metadata (as its import lists do for albums given by name). Only an album of the same
-        // title by the song's artist counts. Sets AlbumMbid; returns Spotify album id -> MusicBrainz id.
+        // Songs whose Spotify album has no MusicBrainz id yet: looked up by name (AlbumByName). Sets
+        // AlbumMbid; returns Spotify album id -> MusicBrainz id.
         private Dictionary<string, string> FindAlbums(List<PlaylistEntry> songs)
         {
             var found = new Dictionary<string, string>();
@@ -252,12 +251,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 var song = group.First();
                 try
                 {
-                    var title = PlaylistResolver.NameKey(song.Album);
-                    var artist = PlaylistResolver.NameKey(song.AlbumArtist);
-                    var album = _albumSearch.SearchForNewAlbum(song.Album, song.AlbumArtist).FirstOrDefault(a =>
-                        PlaylistResolver.NameKey(a.Title) == title &&
-                        (song.ArtistMbid != null && a.ArtistMetadata?.Value?.ForeignArtistId == song.ArtistMbid ||
-                         PlaylistResolver.NameKey(a.ArtistMetadata?.Value?.Name) == artist));
+                    var album = AlbumByName.Find(_albumSearch, song);
                     if (album == null)
                     {
                         continue;
@@ -313,12 +307,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         {
             try
             {
-                var refreshed = (message.Added ?? Enumerable.Empty<Album>()).Concat(message.Updated ?? Enumerable.Empty<Album>()).ToList();
-                if (refreshed.Count == 0)
-                {
-                    return;
-                }
-
+                // All the artist's albums: one added just before the refresh isn't among the changed ones.
+                var refreshed = _albumService.GetAlbumsByArtistMetadataId(message.Artist.ArtistMetadataId);
                 var ids = refreshed.Select(a => a.ForeignAlbumId).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 var songsByAlbum = _store.Read(d =>
                 {
@@ -328,7 +318,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                         : d.Playlists.SelectMany(p => p.Tracks)
                             .Where(t => t.AlbumMbid != null && ours.Contains(t.AlbumMbid))
                             .GroupBy(t => t.AlbumMbid, StringComparer.OrdinalIgnoreCase)
-                            .ToDictionary(g => g.Key, g => g.Select(t => new PlaylistEntry { Title = t.Title, DurationMs = t.DurationMs }).ToList(),
+                            .ToDictionary(g => g.Key, g => g.Select(t => t.ForMatching()).ToList(),
                                           StringComparer.OrdinalIgnoreCase);
                 });
 

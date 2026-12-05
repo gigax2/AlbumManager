@@ -56,6 +56,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             PlaylistLinks = Array.Empty<string>();
             JellyfinPathMappings = Array.Empty<KeyValuePair<string, string>>();
             DeleteRemovedSongs = true;
+            CheckHours = 24;
         }
 
         public override string Scope => "playlist-read-private";
@@ -88,6 +89,10 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         [FieldDefinition(7, Label = "Delete Removed Songs", Type = FieldType.Checkbox,
             HelpText = "When a song leaves the playlists, delete its file if Add brought it in (not when its album is monitored, another playlist has the song, or the file was in your library before), and remove the albums and artists Add brought in that no playlist needs any more (unless monitored or with files).")]
         public bool DeleteRemovedSongs { get; set; }
+
+        [FieldDefinition(8, Label = "Check Spotify Every", Type = FieldType.Number, Unit = "hours",
+            HelpText = "The playlists are saved locally; Spotify is asked for changes only this often (0: at every Import List Sync). Sync on the Playlists page asks right away.")]
+        public int CheckHours { get; set; }
 
         // The playlist id in a link (open.spotify.com/playlist/<id>?si=…, spotify:playlist:<id>, or the id).
         public static string PlaylistId(string link)

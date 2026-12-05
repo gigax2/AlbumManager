@@ -28,7 +28,25 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public static readonly TimeSpan AddingFor = TimeSpan.FromMinutes(10);
 
         // Spotify track id -> the last Search for the song (PlaylistSearchService), shown on the page.
+        // Spotify track id -> the song's manual link. Kept when the song leaves the playlists, for its
+        // return.
+        public Dictionary<string, ManualLink> Links { get; set; } = new Dictionary<string, ManualLink>();
+
         public Dictionary<string, SongSearch> Searches { get; set; } = new Dictionary<string, SongSearch>();
+    }
+
+    // A song linked by hand (Link… on the playlists page) to a downloaded track the automatic matching
+    // didn't find. It counts while that track has a file.
+    public class ManualLink
+    {
+        public string AlbumMbid { get; set; }
+        public string AlbumTitle { get; set; }
+        public string ArtistName { get; set; }
+
+        // The picked track: its recording, title and length.
+        public string RecordingId { get; set; }
+        public string TrackTitle { get; set; }
+        public int DurationMs { get; set; }
     }
 
     public class SongSearch
@@ -66,6 +84,10 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
     {
         public string Mbid { get; set; }
         public DateTime At { get; set; }
+
+        // An album the lookup didn't know ("0") has been searched by name too.
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+        public bool NameSearched { get; set; }
     }
 
     public class StoredPlaylist
@@ -80,6 +102,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public string ImageUrl { get; set; }
         public string SnapshotId { get; set; }
         public DateTime? SyncedAt { get; set; }
+
+        // When Spotify was last asked, successfully or not.
+        public DateTime? CheckedAt { get; set; }
         public string SyncError { get; set; }
         public List<PlaylistEntry> Tracks { get; set; } = new List<PlaylistEntry>();
 
@@ -120,6 +145,23 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
     public class PlaylistEntry
     {
+        // The song's manual link (a copy of PlaylistData.Links, set before every look at the library).
+        [System.Text.Json.Serialization.JsonIgnore]
+        public ManualLink Link { get; set; }
+
+        // What PlaylistResolver.SameSong reads, to use outside the store lock.
+        public PlaylistEntry ForMatching() => new PlaylistEntry
+        {
+            SpotifyId = SpotifyId,
+            Title = Title,
+            Artists = Artists,
+            Album = Album,
+            AlbumArtist = AlbumArtist,
+            DurationMs = DurationMs,
+            TrackId = TrackId,
+            Link = Link
+        };
+
         // From Spotify.
         public string SpotifyId { get; set; }
         public string Title { get; set; }
