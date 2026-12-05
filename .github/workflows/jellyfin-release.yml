@@ -1,0 +1,51 @@
+# The Jellyfin plugin in jellyfin/. Trigger: push a tag like jellyfin-v1.0.4.0 (made from main).
+# The asset name must not contain "net8.0.zip": Lidarr's plugin installer picks releases by that.
+name: Release Jellyfin plugin
+
+on:
+  push:
+    tags: ['jellyfin-v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build and package
+        run: |
+          VERSION="${GITHUB_REF_NAME#jellyfin-v}"
+          dotnet build jellyfin/src -c Release -o jellyfin/dist -p:Version="$VERSION" -p:DebugType=none
+          (cd jellyfin/dist && zip "../../HideTagged-jellyfin-$VERSION.zip" Jellyfin.Plugin.HideTagged.dll)
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2.0.8
+        with:
+          files: HideTagged-jellyfin-*.zip
+          name: Hide Tagged (Jellyfin) ${{ env.VERSION }}
+          make_latest: false
+          body: |
+            **Jellyfin** plugin (not for Lidarr): hides albums and artists with certain tags from the Albums, Album Artists and Artists pages. For Jellyfin 12.4.
+
+            Install: add `https://raw.githubusercontent.com/${{ github.repository }}/main/jellyfin/manifest.json` as a plugin repository in Jellyfin. See [jellyfin/README.md](https://github.com/${{ github.repository }}/blob/main/jellyfin/README.md).
+
+      - name: Add the version to the plugin repository manifest
+        run: |
+          ZIP="$PWD/HideTagged-jellyfin-$VERSION.zip"
+          cp "$ZIP" "$RUNNER_TEMP/"
+          git fetch origin main
+          git checkout -f -B main origin/main
+          python3 jellyfin/add-version.py "$VERSION" "$RUNNER_TEMP/$(basename "$ZIP")" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$(basename "$ZIP")"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Jellyfin plugin $VERSION in the manifest" jellyfin/manifest.json
+          git push origin main

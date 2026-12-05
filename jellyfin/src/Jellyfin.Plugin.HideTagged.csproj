@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Jellyfin 12.4 runs on .NET 10. With a .NET 10 SDK this could simply target net10.0 and use
+    PackageReference. This project also builds with the .NET 8 SDK: it targets net8.0 in name only and
+    compiles against the downloaded .NET 10 reference assemblies and Jellyfin packages.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <DisableImplicitFrameworkReferences>true</DisableImplicitFrameworkReferences>
+    <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
+    <Nullable>enable</Nullable>
+    <AssemblyName>Jellyfin.Plugin.HideTagged</AssemblyName>
+    <RootNamespace>Jellyfin.Plugin.HideTagged</RootNamespace>
+    <Version>1.0.4.0</Version>
+    <NetVersion>10.0.14</NetVersion>
+    <JellyfinVersion>12.4.0</JellyfinVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageDownload Include="Microsoft.NETCore.App.Ref" Version="[$(NetVersion)]" />
+    <PackageDownload Include="Microsoft.AspNetCore.App.Ref" Version="[$(NetVersion)]" />
+    <PackageDownload Include="Jellyfin.Controller" Version="[$(JellyfinVersion)]" />
+    <PackageDownload Include="Jellyfin.Model" Version="[$(JellyfinVersion)]" />
+    <PackageDownload Include="Jellyfin.Common" Version="[$(JellyfinVersion)]" />
+    <PackageDownload Include="Jellyfin.Data" Version="[$(JellyfinVersion)]" />
+    <PackageDownload Include="Jellyfin.Database.Implementations" Version="[$(JellyfinVersion)]" />
+    <EmbeddedResource Include="Configuration/configPage.html" />
+  </ItemGroup>
+
+  <Target Name="DownloadedReferences" BeforeTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <Reference Include="$(NuGetPackageRoot)microsoft.netcore.app.ref/$(NetVersion)/ref/net10.0/*.dll" Private="false" />
+      <Reference Include="$(NuGetPackageRoot)microsoft.aspnetcore.app.ref/$(NetVersion)/ref/net10.0/*.dll" Private="false" />
+      <Reference Include="$(NuGetPackageRoot)jellyfin.controller/$(JellyfinVersion)/lib/net10.0/*.dll" Private="false" />
+      <Reference Include="$(NuGetPackageRoot)jellyfin.model/$(JellyfinVersion)/lib/net10.0/*.dll" Private="false" />
+      <Reference Include="$(NuGetPackageRoot)jellyfin.common/$(JellyfinVersion)/lib/net10.0/*.dll" Private="false" />
+      <Reference Include="$(NuGetPackageRoot)jellyfin.data/$(JellyfinVersion)/lib/net10.0/*.dll" Private="false" />
+      <Reference Include="$(NuGetPackageRoot)jellyfin.database.implementations/$(JellyfinVersion)/lib/net10.0/*.dll" Private="false" />
+    </ItemGroup>
+  </Target>
+
+</Project>

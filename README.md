@@ -3,6 +3,9 @@
 A Lidarr plugin that adds an album view to the Library, and release rules that choose which
 release (edition) of each album Lidarr uses.
 
+This repository also holds [Hide Tagged](jellyfin/README.md), a small Jellyfin plugin that hides
+albums and artists with certain tags from Jellyfin's library pages.
+
 ## Install
 
 Requires a Lidarr build with plugin support, **3.1.6.5079 or newer**.
