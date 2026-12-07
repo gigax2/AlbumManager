@@ -201,6 +201,14 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             await SendAsync(HttpMethod.Delete, $"/Items/{itemId}", allowNotFound: true);
         }
 
+        // The folders of every library, as Jellyfin sees them.
+        public async Task<List<string>> LibraryFoldersAsync() =>
+            (await SendAsync(HttpMethod.Get, "/Library/VirtualFolders")).AsArray()
+                .SelectMany(library => library?["Locations"]?.AsArray() ?? new JsonArray())
+                .Select(location => NormalizePath((string)location ?? string.Empty).TrimEnd('/', '\\'))
+                .Where(location => location.Length > 0)
+                .ToList();
+
         // Asks Jellyfin to look at new files now instead of at its next scan.
         public async Task MediaUpdatedAsync(IEnumerable<string> paths)
         {

@@ -15,6 +15,10 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         // dropped from here once Jellyfin confirms (it may be down, or the connection gone for a while).
         public List<string> JellyfinDeletes { get; set; } = new List<string>();
 
+        // Playlist (Spotify id) -> what its Delete button was told about the files, for the sync that
+        // drops it.
+        public Dictionary<string, PlaylistDeleteChoice> DeleteChoices { get; set; } = new Dictionary<string, PlaylistDeleteChoice>();
+
         // Albums and artists added to Lidarr for playlist songs (MusicBrainz ids). While such an album
         // isn't monitored it is "playlist-only" (the Hide filter), as are the file-less albums of such
         // an artist. Only the plugin's own additions: an artist or album already in Lidarr isn't listed.
@@ -136,6 +140,15 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public bool NameSearched { get; set; }
     }
 
+    public class PlaylistDeleteChoice
+    {
+        public bool DeleteFiles { get; set; }
+        public DateTime At { get; set; }
+
+        // Only for the sync that follows at once: a removal that didn't go through leaves no trace.
+        public bool Fresh => DateTime.UtcNow - At < TimeSpan.FromMinutes(30);
+    }
+
     public class StoredPlaylist
     {
         public string SpotifyId { get; set; }
@@ -150,6 +163,13 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
         // As Lidarr's monitored artists and albums: its songs are brought in by themselves.
         public bool Monitored { get; set; }
+
+        // Playlists page → Edit: for the artists its songs newly add, in place of the import list's
+        // quality profile and root folder (0 / null: the list's), and tags besides the list's. Tags by
+        // name: Lidarr deletes tags nothing of its own uses.
+        public int QualityProfileId { get; set; }
+        public string RootFolderPath { get; set; }
+        public List<string> Tags { get; set; } = new List<string>();
 
         // Spotify's "This Is <artist>" of a followed artist, synced by the plugin (not picked in the list).
         public bool ThisIs { get; set; }

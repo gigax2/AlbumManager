@@ -88,7 +88,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         private readonly IMediaFileService _mediaFileService;
         private readonly IDeleteMediaFiles _deleteMediaFiles;
         private readonly IQualityProfileService _qualityProfiles;
-        private readonly IManualImportService _manualImport;
+        private readonly IAudioTagService _audioTags;
         private readonly IManageCommandQueue _commandQueue;
         private readonly Logger _logger;
 
@@ -102,7 +102,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                                      IMediaFileService mediaFileService,
                                      IDeleteMediaFiles deleteMediaFiles,
                                      IQualityProfileService qualityProfiles,
-                                     IManualImportService manualImport,
+                                     IAudioTagService audioTags,
                                      IManageCommandQueue commandQueue,
                                      Logger logger)
         {
@@ -116,7 +116,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             _mediaFileService = mediaFileService;
             _deleteMediaFiles = deleteMediaFiles;
             _qualityProfiles = qualityProfiles;
-            _manualImport = manualImport;
+            _audioTags = audioTags;
             _commandQueue = commandQueue;
             _logger = logger;
         }
@@ -290,6 +290,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             var searched = new HashSet<int>();
             var retryAlbums = new HashSet<int>();
             var done = 0;
+            var saidWaiting = 0;
             while (true)
             {
                 Job job;
@@ -308,13 +309,22 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 if (job != null)
                 {
                     _logger.ProgressInfo($"Playlists: searching {++done} of {run.Total}: {job.Song.Title}");
+                    saidWaiting = 0;
                     SearchSong(slskd, job, pending, toSearch);
                     continue;
                 }
 
                 SearchAlbums(run, toSearch, searched);
-                if (pending.Any(p => p.Current != null && !p.Imported))
+                var waiting = pending.Count(p => p.Current != null && !p.Imported);
+                if (waiting > 0)
                 {
+                    // Else the last song searched would stay as the command's progress, maybe for hours.
+                    if (waiting != saidWaiting)
+                    {
+                        saidWaiting = waiting;
+                        _logger.ProgressInfo($"Playlists: waiting for {waiting} download{(waiting == 1 ? "" : "s")} from slskd");
+                    }
+
                     Thread.Sleep(5000);
                     continue;
                 }
@@ -705,14 +715,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     // An import already asked of Lidarr goes through; a download is cancelled.
                     if (d.ImportCommandId == 0)
                     {
-                        try
-                        {
-                            slskd.Cancel(d.Current.Username, d.Current.Filename);
-                        }
-                        catch (Exception ex)
-                        {
-                            _logger.Warn(ex, "Playlists: cancelling the download of \"{0}\" in slskd failed", d.Song.Title);
-                        }
+                        Cancel(slskd, d);
                     }
 
                     d.Current = null;
@@ -764,13 +767,15 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 {
                     d.Percent = (int)transfer.PercentComplete;
                     d.ProgressAt = DateTime.UtcNow;
-                    // Every save writes the whole store: in steps of 5%, not at every percent.
+                    // In steps of 5%, not at every percent. Kept in memory only: every save writes the whole
+                    // store, and the download itself (user, file) is saved already.
                     var shown = transfer.State == "InProgress" ? $"InProgress {d.Percent / 5}" : transfer.State;
                     if (shown != d.Shown)
                     {
                         d.Shown = shown;
-                        SetState(d, SearchState.Downloading,
-                            transfer.State == "InProgress" ? $"Downloading ({d.Percent}%)" : $"{transfer.State} at {d.Current.Username}");
+                        SetState(d.Job, SearchState.Downloading,
+                            transfer.State == "InProgress" ? $"Downloading ({d.Percent}%)" : $"{transfer.State} at {d.Current.Username}",
+                            d.Current, false);
                     }
                 }
 
@@ -778,11 +783,29 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 {
                     _logger.Info("Playlists: download of \"{0}\" from {1} {2}; trying the next file", d.Song.Title, d.Current.Username,
                         failed ? transfer.State : "made no progress");
+                    if (!failed)
+                    {
+                        // Else slskd would still fetch it later, next to the file taken instead.
+                        Cancel(slskd, d);
+                    }
+
                     if (!Start(slskd, d, failed ? $"The download from {d.Current.Username} failed" : $"The download from {d.Current.Username} made no progress"))
                     {
                         retryAlbums.Add(d.Song.AlbumId);
                     }
                 }
+            }
+        }
+
+        private void Cancel(SlskdClient slskd, Download d)
+        {
+            try
+            {
+                slskd.Cancel(d.Current.Username, d.Current.Filename);
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn(ex, "Playlists: cancelling the download of \"{0}\" in slskd failed", d.Song.Title);
             }
         }
 
@@ -843,8 +866,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             {
                 SetState(d, SearchState.Importing, "Importing");
                 var album = _albumService.GetAlbum(d.Song.AlbumId);
-                var quality = _manualImport.GetMediaFiles(local, null, null, FilterFilesType.None, false).FirstOrDefault()?.Quality
-                              ?? QualityParser.ParseQuality(local, null, 0);
+                // From the tags alone: Manual Import's own look at the file would identify (and fingerprint)
+                // it, which takes seconds and holds up the searches.
+                var quality = _audioTags.ReadTags(local)?.Quality ?? QualityParser.ParseQuality(local, null, 0);
                 var command = _commandQueue.Push(new ManualImportCommand
                 {
                     ImportMode = ImportMode.Move,
@@ -961,7 +985,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         private void SetState(Download d, string state, string text) => SetState(d.Job, state, text, d.Current);
 
         // Nothing is saved for a song removed from the queue.
-        private void SetState(Job job, string state, string text, Candidate file = null)
+        private void SetState(Job job, string state, string text, Candidate file = null, bool save = true)
         {
             var id = job.Song.SpotifyId;
             if (id == null)
@@ -980,7 +1004,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 {
                     State = state, Text = text, At = DateTime.UtcNow, User = file?.Username, File = file?.Filename, Size = file?.Size ?? 0
                 };
-                return (true, true);
+                return (true, save);
             });
         }
 

@@ -5332,8 +5332,9 @@
     playlists: '<svg viewBox="0 0 512 512" width="1em" height="1em"><path fill="currentColor" d="M32 64h320v56H32zm0 112h320v56H32zm0 112h192v56H32zm416-232v260a76 76 0 1 1-56-73V56z"/></svg>',
     // Font Awesome icons as Lidarr's bundle has them (borrowIcon only finds them on the Library page).
     sync: '<svg viewBox="0 0 512 512" width="1em" height="1em"><path fill="currentColor" d="M105.1 202.6c7.7-21.8 20.2-42.3 37.8-59.8c62.5-62.5 163.8-62.5 226.3 0L386.3 160 352 160c-17.7 0-32 14.3-32 32s14.3 32 32 32l111.5 0c0 0 0 0 0 0l.4 0c17.7 0 32-14.3 32-32l0-112c0-17.7-14.3-32-32-32s-32 14.3-32 32l0 35.2L414.4 97.6c-87.5-87.5-229.3-87.5-316.8 0C73.2 122 55.6 150.7 44.8 181.4c-5.9 16.7 2.9 34.9 19.5 40.8s34.9-2.9 40.8-19.5zM39 289.3c-5 1.5-9.8 4.2-13.7 8.2c-4 4-6.7 8.8-8.1 14c-.3 1.2-.6 2.5-.8 3.8c-.3 1.7-.4 3.4-.4 5.1L16 432c0 17.7 14.3 32 32 32s32-14.3 32-32l0-35.1 17.6 17.5c0 0 0 0 0 0c87.5 87.4 229.3 87.4 316.7 0c24.4-24.4 42.1-53.1 52.9-83.8c5.9-16.7-2.9-34.9-19.5-40.8s-34.9 2.9-40.8 19.5c-7.7 21.8-20.2 42.3-37.8 59.8c-62.5 62.5-163.8 62.5-226.3 0l-.1-.1L125.6 352l34.4 0c17.7 0 32-14.3 32-32s-14.3-32-32-32L48.4 288c-1.6 0-3.2 .1-4.8 .3s-3.1 .5-4.6 1z"/></svg>',
+    refresh: '<svg viewBox="0 0 512 512" width="1em" height="1em"><path fill="currentColor" d="M463.5 224l8.5 0c13.3 0 24-10.7 24-24l0-128c0-9.7-5.8-18.5-14.8-22.2s-19.3-1.7-26.2 5.2L413.4 96.6c-87.6-86.5-228.7-86.2-315.8 1c-87.5 87.5-87.5 229.3 0 316.8s229.3 87.5 316.8 0c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0c-62.5 62.5-163.8 62.5-226.3 0s-62.5-163.8 0-226.3c62.2-62.2 162.7-62.5 225.3-1L327 183c-6.9 6.9-8.9 17.2-5.2 26.2s12.5 14.8 22.2 14.8l119.5 0z"/></svg>',
     jellyfin: '<svg viewBox="0 0 576 512" width="1em" height="1em"><path fill="currentColor" d="M0 64C0 28.7 28.7 0 64 0L224 0l0 128c0 17.7 14.3 32 32 32l128 0 0 128-168 0c-13.3 0-24 10.7-24 24s10.7 24 24 24l168 0 0 112c0 35.3-28.7 64-64 64L64 512c-35.3 0-64-28.7-64-64L0 64zM384 336l0-48 110.1 0-39-39c-9.4-9.4-9.4-24.6 0-33.9s24.6-9.4 33.9 0l80 80c9.4 9.4 9.4 24.6 0 33.9l-80 80c-9.4 9.4-24.6 9.4-33.9 0s-9.4-24.6 0-33.9l39-39L384 336zm0-208l-128 0L256 0 384 128z"/></svg>',
-    settings: '<svg viewBox="0 0 512 512" width="1em" height="1em"><path fill="currentColor" d="M495.9 166.6c3.2 8.7 .5 18.4-6.4 24.6l-43.3 39.4c1.1 8.3 1.7 16.8 1.7 25.4s-.6 17.1-1.7 25.4l43.3 39.4c6.9 6.2 9.6 15.9 6.4 24.6c-4.4 11.9-9.7 23.3-15.8 34.3l-4.7 8.1c-6.6 11-14 21.4-22.1 31.2c-5.9 7.2-15.7 9.6-24.5 6.8l-55.7-17.7c-13.4 10.3-28.2 18.9-44 25.4l-12.5 57.1c-2 9.1-9 16.3-18.2 17.8c-13.8 2.3-28 3.5-42.5 3.5s-28.7-1.2-42.5-3.5c-9.2-1.5-16.2-8.7-18.2-17.8l-12.5-57.1c-15.8-6.5-30.6-15.1-44-25.4L83.1 425.9c-8.8 2.8-18.6 .3-24.5-6.8c-8.1-9.8-15.5-20.2-22.1-31.2l-4.7-8.1c-6.1-11-11.4-22.4-15.8-34.3c-3.2-8.7-.5-18.4 6.4-24.6l43.3-39.4C64.6 273.1 64 264.6 64 256s.6-17.1 1.7-25.4L22.4 191.2c-6.9-6.2-9.6-15.9-6.4-24.6c4.4-11.9 9.7-23.3 15.8-34.3l4.7-8.1c6.6-11 14-21.4 22.1-31.2c5.9-7.2 15.7-9.6 24.5-6.8l55.7 17.7c13.4-10.3 28.2-18.9 44-25.4l12.5-57.1c2-9.1 9-16.3 18.2-17.8C227.3 1.2 241.5 0 256 0s28.7 1.2 42.5 3.5c9.2 1.5 16.2 8.7 18.2 17.8l12.5 57.1c15.8 6.5 30.6 15.1 44 25.4l55.7-17.7c8.8-2.8 18.6-.3 24.5 6.8c8.1 9.8 15.5 20.2 22.1 31.2l4.7 8.1c6.1 11 11.4 22.4 15.8 34.3zM256 336a80 80 0 1 0 0-160 80 80 0 1 0 0 160z"/></svg>',
+    edit: '<svg viewBox="0 0 512 512" width="1em" height="1em"><path fill="currentColor" d="M352 320c88.4 0 160-71.6 160-160c0-15.3-2.2-30.1-6.2-44.2c-3.1-10.8-16.4-13.2-24.3-5.3l-76.8 76.8c-3 3-7.1 4.7-11.3 4.7L336 192c-8.8 0-16-7.2-16-16l0-57.4c0-4.2 1.7-8.3 4.7-11.3l76.8-76.8c7.9-7.9 5.4-21.2-5.3-24.3C382.1 2.2 367.3 0 352 0C263.6 0 192 71.6 192 160c0 19.1 3.4 37.5 9.5 54.5L19.9 396.1C7.2 408.8 0 426.1 0 444.1C0 481.6 30.4 512 67.9 512c18 0 35.3-7.2 48-19.9L297.5 310.5c17 6.2 35.4 9.5 54.5 9.5zM80 408a24 24 0 1 1 0 48 24 24 0 1 1 0-48z"/></svg>',
     back: '<svg viewBox="0 0 512 512" width="1em" height="1em"><path fill="currentColor" d="M512 256A256 256 0 1 0 0 256a256 256 0 1 0 512 0zM215 127c9.4-9.4 24.6-9.4 33.9 0s9.4 24.6 0 33.9l-71 71L392 232c13.3 0 24 10.7 24 24s-10.7 24-24 24l-214.1 0 71 71c9.4 9.4 9.4 24.6 0 33.9s-24.6 9.4-33.9 0L103 273c-9.4-9.4-9.4-24.6 0-33.9L215 127z"/></svg>',
     search: '<svg viewBox="0 0 512 512" width="1em" height="1em"><path fill="currentColor" d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352a144 144 0 1 0 0-288 144 144 0 1 0 0 288z"/></svg>',
     sort: '<svg viewBox="0 0 320 512" width="1em" height="1em"><path fill="currentColor" d="M137.4 41.4c12.5-12.5 32.8-12.5 45.3 0l128 128c9.2 9.2 11.9 22.9 6.9 34.9s-16.6 19.8-29.6 19.8L32 224c-12.9 0-24.6-7.8-29.6-19.8s-2.2-25.7 6.9-34.9l128-128zm0 429.3l-128-128c-9.2-9.2-11.9-22.9-6.9-34.9s16.6-19.8 29.6-19.8l256 0c12.9 0 24.6 7.8 29.6 19.8s2.2 25.7-6.9 34.9l-128 128c-12.5 12.5-32.8 12.5-45.3 0z"/></svg>',
@@ -5560,6 +5561,11 @@
       '#av-plq .av-dl{color:#fff;max-width:280px}',
       '#av-plq .av-dl > span:last-child{overflow:hidden;text-overflow:ellipsis}',
       '#av-plq .av-plq-more{margin-top:6px;font-size:13px}',
+      '.av-plf{display:flex;gap:20px;margin-bottom:16px}.av-plf-label{flex:0 0 110px;text-align:right;font-weight:bold;line-height:35px}',
+      '.av-plf-field{flex:1;min-width:0}.av-plf-field select,.av-plf-field input[type=text]{box-sizing:border-box;width:100%;height:35px;padding:0 10px;' +
+        'border:1px solid var(--inputBorderColor,#dde6e9);border-radius:4px;background:var(--inputBackgroundColor,#333);color:inherit}',
+      '.av-plf-field input[type=checkbox]{width:20px;height:20px;margin:7px 0}.av-plf-help{margin-top:4px;font-size:13px;opacity:.7}',
+      '@media (max-width:768px){.av-plf{flex-direction:column;gap:4px}.av-plf-label{flex:none;text-align:left;line-height:normal}}',
       '@media (max-width:768px){#av-pl-body{padding:10px}#av-pl-root .av-pl-btn > div{display:none}' +
         '.av-pl-head{flex-direction:column;align-items:flex-start}.av-pl-cover.av-pl-big{width:120px;height:120px}.av-pl-big-title{font-size:24px}}'
     ];
@@ -5670,11 +5676,14 @@
       '<div class="av-pl-tb">' +
         (detail ? plButton('av-pl-back', 'back', 'Playlists', 'Back to all playlists') + '<div class="av-pl-sep"></div>' : '') +
         plButton('av-pl-sync', 'sync', 'Sync', detail ? 'Read this playlist from Spotify again' : 'Read the playlists from Spotify again') +
+        plButton('av-pl-refresh', 'refresh', 'Refresh', 'Scan the music folders for new and deleted files, then update the songs here and in Jellyfin') +
         (detail ? plButton('av-pl-search', 'search', 'Search Missing', 'Download every song that is missing or not in Lidarr: each on its own from slskd, else the whole album through your indexers (keeping only the playlist songs of a playlist-only album). Albums not in Lidarr yet are added first, unmonitored.') : '') +
         plButton('av-pl-jellyfin', 'jellyfin', 'Update Jellyfin', 'Look at the library again and update the Jellyfin playlists now') +
+        // Nothing is downloaded for a "This Is" playlist, so it has nothing to set.
+        (detail && pl.detail && !pl.detail.thisIs ? '<div class="av-pl-sep"></div>' + plButton('av-pl-edit', 'edit', 'Edit', 'Monitored, quality profile, root folder and tags of this playlist, or delete it') : '') +
       '</div>' +
-      '<div class="av-pl-tb">' + plButton('av-pl-settings', 'settings', 'Import Lists', 'Settings → Import Lists: the Spotify sign-in and which playlists are synced') +
-        (detail ? '<div class="av-pl-sep"></div>' + plButton('av-pl-sort', 'sort', 'Sort') + plButton('av-pl-filter', 'filter', 'Filter') : '') +
+      '<div class="av-pl-tb">' +
+        (detail ? plButton('av-pl-sort', 'sort', 'Sort') + plButton('av-pl-filter', 'filter', 'Filter') : '') +
       '</div>';
     var searchBtn = root.querySelector('#av-pl-search');
     if (searchBtn && !(pl.detail && plmSearchable(pl.detail.tracks).length)) searchBtn.classList.add('av-pl-disabled');
@@ -5758,10 +5767,11 @@
     var j = p.jellyfin || {};
     if (!listHasJellyfin) return '';
     if (j.error) return '<div class="av-pl-jf av-pl-jf-err" title="' + esc(j.error) + '">Jellyfin: ' + esc(j.error) + '</div>';
-    if (!j.playlistId) return '<div class="av-pl-jf">Jellyfin: made once a song is on disk</div>';
+    var unseen = j.notFound ? '<span title="Files on disk that Jellyfin doesn\'t list yet: not scanned yet, or a wrong path mapping in the list\'s settings.">' +
+      plural(j.notFound, 'file') + ' not in Jellyfin yet</span>' : '';
+    if (!j.playlistId) return '<div class="av-pl-jf">Jellyfin: ' + (unseen || 'made once a song is on disk') + '</div>';
     return '<div class="av-pl-jf">Jellyfin: ' + plural(j.tracks, 'track') + ', updated ' + esc(plAgo(j.syncedAt)) +
-      (j.notFound ? ' · <span title="Files on disk that Jellyfin doesn\'t list yet: not scanned yet, or a wrong path mapping in the list\'s settings.">' +
-        plural(j.notFound, 'file') + ' not in Jellyfin yet</span>' : '') + '</div>';
+      (unseen ? ' · ' + unseen : '') + '</div>';
   }
 
   function plCover(p, big) {
@@ -5852,6 +5862,121 @@
       .catch(function (e) { button.disabled = false; toast('Changing the playlist failed: ' + (e.message || e), 'error'); });
   }
 
+  // The playlist's Edit window, like Lidarr's Edit of an artist.
+  function plEdit() {
+    var p = pl.detail;
+    if (!p || document.querySelector('.av-modal-bg')) return;
+    var get = function (path) { return api('GET', path).then(function (r) { return r.json(); }); };
+    Promise.all([get('/qualityprofile'), get('/rootfolder'), get('/tag'), get('/importlist')]).then(function (res) {
+      var profiles = res[0], folders = res[1], tags = res[2];
+      var list = res[3].filter(function (l) { return l.id === p.listId; })[0] || {};
+      var named = function (items, id) { return (items.filter(function (i) { return i.id === id; })[0] || {}).name; };
+      var listTags = (list.tags || []).map(function (id) { return (tags.filter(function (t) { return t.id === id; })[0] || {}).label; }).filter(Boolean);
+      var option = function (value, label, chosen) {
+        return '<option value="' + esc(String(value)) + '"' + (chosen ? ' selected' : '') + '>' + esc(label) + '</option>';
+      };
+      var row = function (label, field, help) {
+        return '<div class="av-plf"><div class="av-plf-label">' + label + '</div><div class="av-plf-field">' + field +
+          (help ? '<div class="av-plf-help">' + help + '</div>' : '') + '</div></div>';
+      };
+      var dlg = openDialog({
+        title: 'Edit - ' + p.name,
+        body: row('Monitored', '<input type="checkbox" name="monitored"' + (p.monitored ? ' checked' : '') + '>',
+            'Add and search the songs of this playlist by itself, new ones too') +
+          row('Quality Profile', '<select name="profile">' + option(0, 'As the list (' + (named(profiles, list.qualityProfileId) || 'not set') + ')', !p.qualityProfileId) +
+            profiles.map(function (q) { return option(q.id, q.name, q.id === p.qualityProfileId); }).join('') + '</select>') +
+          row('Root Folder', '<select name="folder">' + option('', 'As the list (' + (list.rootFolderPath || 'not set') + ')', !p.rootFolderPath) +
+            folders.map(function (f) { return option(f.path, f.path, f.path === p.rootFolderPath); }).join('') + '</select>') +
+          row('Tags', '<input type="text" name="tags" value="' + esc((p.tags || []).join(', ')) + '" autocomplete="off">',
+            'Separated by commas' + (listTags.length ? '; besides the list\'s: ' + esc(listTags.join(', ')) : '')) +
+          '<div class="av-plf-help">Quality profile, root folder and tags apply to artists this playlist adds from now on. ' +
+            'Artists already in Lidarr keep theirs.</div>',
+        foot: actionButton('delete', 'Delete', 'danger') + actionButton('cancel', 'Cancel', 'default') + actionButton('save', 'Save', 'success'),
+        onAction: function (action, d) {
+          // The confirmation takes this window's place.
+          if (action === 'delete') { d.close(); plDelete(); return; }
+          if (action !== 'save') return;
+          var field = function (name) { return d.el.querySelector('[name="' + name + '"]'); };
+          d.busy = true;
+          pluginApi('playlist-edit', {
+            spotifyId: p.spotifyId,
+            monitored: field('monitored').checked,
+            qualityProfileId: Number(field('profile').value),
+            rootFolderPath: field('folder').value,
+            tags: field('tags').value.split(',')
+          }).then(okOrThrow).then(function () {
+            d.close();
+            toast('Playlist saved');
+            pl.loadedAt = 0;
+            plLoad();
+          }).catch(function (e) {
+            d.busy = false;
+            toast('Saving the playlist failed: ' + (e.message || e), 'error');
+          });
+        }
+      });
+      // On the left, as in Lidarr's windows.
+      dlg.el.querySelector('.av-modal-foot [data-action="delete"]').style.marginRight = 'auto';
+    }).catch(function (e) { toast('Unable to open Edit: ' + (e.message || e), 'error'); });
+  }
+
+  // Delete: the playlist leaves its import list; the sync that follows drops it here and in Jellyfin.
+  function plDelete() {
+    var p = pl.detail;
+    if (!p || document.querySelector('.av-modal-bg')) return;
+    var json = function (r) { return r.json(); };
+    api('GET', '/importlist/' + p.listId).then(json).then(function (list) {
+      var picked = (list.fields.filter(function (f) { return f.name === 'playlistIds'; })[0] || {}).value || [];
+      var blocked = picked.indexOf(p.spotifyId) >= 0 && picked.length === 1
+        ? 'It is the only playlist of the import list "' + list.name + '". Delete or change that list under Settings → Import Lists.'
+        : !list.enableAutomaticAdd ? 'Turn on Enable Automatic Add for the import list "' + list.name + '" first (Settings → Import Lists).' : '';
+      openDialog({
+        title: 'Delete - ' + p.name,
+        body: blocked ? '<p>' + esc(blocked) + '</p>'
+          : '<p>The playlist is no longer synced and is removed here and from Jellyfin. It stays on Spotify.</p>' +
+            '<label><input type="checkbox" name="files">Delete its downloaded songs</label>' +
+            '<div class="av-plf-help">Only files a playlist search brought in. Songs another playlist has, monitored albums, ' +
+            'saved albums, followed artists and files you had before stay.</div>',
+        foot: actionButton('cancel', 'Cancel', 'default') + actionButton('delete', 'Delete', 'danger', !!blocked),
+        onAction: function (action, d) {
+          if (action !== 'delete') return;
+          var files = d.el.querySelector('[name="files"]').checked;
+          d.busy = true;
+          d.el.querySelectorAll('[data-action]').forEach(function (b) { b.disabled = true; });
+          pluginApi('playlist-delete', { spotifyId: p.spotifyId, deleteFiles: files }).then(okOrThrow)
+            // Read again: the list as it is now, not as it was when the window opened.
+            .then(function () { return api('GET', '/importlist/' + p.listId); }).then(json).then(function (now) {
+              now.fields.forEach(function (f) {
+                if (f.name === 'playlistIds') f.value = (f.value || []).filter(function (id) { return id !== p.spotifyId; });
+              });
+              return api('PUT', '/importlist/' + p.listId + '?forceSave=true', now);
+            })
+            .then(function () { return plAwaitGone(p.spotifyId, 40); })
+            .then(function (gone) {
+              d.close();
+              toast(gone ? 'Playlist deleted' : 'Playlist removed from its list; it leaves this page after the sync');
+              navigate('/playlists');
+              pl.loadedAt = 0;
+              plLoad();
+            })
+            .catch(function (e) {
+              d.busy = false;
+              d.close();
+              toast('Deleting the playlist failed: ' + (e.message || e), 'error');
+            });
+        }
+      });
+    }).catch(function (e) { toast('Unable to delete: ' + (e.message || e), 'error'); });
+  }
+
+  function plAwaitGone(id, tries) {
+    return pluginApi('playlists').then(okOrThrow).then(function (r) { return r.json(); }).then(function (o) {
+      if (!o.playlists.some(function (p) { return p.spotifyId === id; })) return true;
+      if (!tries) return false;
+      return new Promise(function (res) { setTimeout(res, 1500); }).then(function () { return plAwaitGone(id, tries - 1); });
+    });
+  }
+
   function plDuration(ms) {
     if (!ms) return '';
     var s = Math.round(ms / 1000);
@@ -5908,6 +6033,9 @@
       }
       if (t.linked) {
         lib += ' <span class="av-pl-meta" title="' + esc('Linked by hand to ' + t.linked) + '">' + (t.picked ? 'picked' : t.status === 'onDisk' ? 'linked' : 'linked file is gone') + '</span>';
+      }
+      if (t.albumLacks && !t.adding) {
+        lib += ' <span class="av-pl-meta" title="' + esc('This album in Lidarr doesn\'t have the song. Searching it looks for another album that does.') + '">(lacks this song)</span>';
       }
       var actions = plSongButtons(t);
       if (t.adding) {
@@ -6072,7 +6200,8 @@
     var ids = function (list) { return list.map(function (t) { return t.spotifyId; }); };
     var calls = Object.keys(byList).map(function (id) {
       return api('POST', '/command', { name: 'AddPlaylistSongs', playlistId: id, trackIds: ids(byList[id]), search: true })
-        .then(function () { byList[id].forEach(function (t) { t.adding = true; }); });
+        .then(function (r) { byList[id].forEach(function (t) { t.adding = true; }); return r.json(); })
+        .then(function (cmd) { plTellLeftOut(cmd.id); });
     });
     if (ready.length) {
       calls.push(api('POST', '/command', { name: 'SearchPlaylistSongs', playlistId: playlistId || '', trackIds: ids(ready) })
@@ -6083,6 +6212,18 @@
     }
     var count = ready.length + Object.keys(byList).reduce(function (n, id) { return n + byList[id].length; }, 0);
     return Promise.all(calls).then(function () { return { count: count, adding: calls.length - (ready.length ? 1 : 0) > 0 }; });
+  }
+
+  // Songs Add found no album for, or couldn't add, are only named in its command's message.
+  function plTellLeftOut(commandId) {
+    waitForCommand(commandId, 600)
+      .then(function (cmd) {
+        if (cmd.status !== 'completed' || !/no album with the song|didn't answer|failed/.test(cmd.message || '')) return;
+        toast(cmd.message.replace(/^Playlists: a/, 'A') + '. A song\'s manual search (person icon) lets you pick its album.', 'warn');
+        pl.loadedAt = 0;
+        if (isPlPage()) plLoad();
+      })
+      .catch(function (e) { toast('Adding the albums failed: ' + (e.message || e), 'error'); });
   }
 
   var PL_ACTIVE_SEARCH = { queued: 1, searching: 1, downloading: 1, importing: 1 };
@@ -6338,6 +6479,38 @@
       .catch(function (e) { toast('Search failed: ' + (e.message || e), 'error'); });
   }
 
+  // Lidarr only notices files added or removed by hand when it scans: its own scan of the root folders
+  // (files of artists it doesn't have stay unmapped), then the songs are looked up again.
+  function plRefresh() {
+    function update() {
+      return pluginApi('playlists-refresh', {}).then(okOrThrow).then(function (r) { return r.json(); })
+        .then(function (j) { return new Promise(function (res) { setTimeout(function () { res(j.unscannedFolders); }, 4000); }); });
+    }
+    plSetBusy('refresh', true);
+    toast('Scanning the music folders…');
+    api('POST', '/command', { name: 'RescanFolders', filter: 'known', addNewArtists: false })
+      .then(function (r) { return r.json(); })
+      .then(function (cmd) { return waitForCommand(cmd.id, 600); })
+      .then(function (cmd) {
+        // Gave up waiting: the songs follow the scan's changes by themselves.
+        if (cmd.status !== 'completed') { toast('Still scanning, see System → Tasks', 'warn'); return; }
+        return update().then(function (empty) {
+          if (!empty.length) { toast('Playlists refreshed', 'ok'); return; }
+          // Lidarr's scan removes nothing from a folder without any music: the user decides.
+          if (!window.confirm('No music files found in ' + empty.join(', ') + '.\n\n' +
+              'If you deleted them, press OK: Lidarr forgets all the files it has there, and monitored playlists may download their songs again.\n\n' +
+              'If the drive may just not be mounted, press Cancel.')) {
+            toast('Nothing was marked as deleted', 'warn');
+            return;
+          }
+          return pluginApi('playlists-forget-files', {}).then(okOrThrow).then(update)
+            .then(function () { toast('Playlists refreshed', 'ok'); });
+        });
+      })
+      .catch(function (e) { toast('Refresh failed: ' + (e.message || e), 'error'); })
+      .then(function () { plSetBusy('refresh', false); pl.loadedAt = 0; if (isPlPage()) plLoad(); });
+  }
+
   function plJellyfin() {
     plSetBusy('jellyfin', true);
     pluginApi('playlists-refresh', {}).then(okOrThrow)
@@ -6351,8 +6524,9 @@
     if (btn) {
       if (btn.id === 'av-pl-back') navigate('/playlists');
       else if (btn.id === 'av-pl-sync') plSync();
+      else if (btn.id === 'av-pl-refresh') plRefresh();
       else if (btn.id === 'av-pl-jellyfin') plJellyfin();
-      else if (btn.id === 'av-pl-settings') navigate('/settings/importlists');
+      else if (btn.id === 'av-pl-edit') plEdit();
       else if (btn.id === 'av-pl-playlists') navigate('/playlists');
       else if (btn.id === 'av-pl-search') plSearch(null);
       else if (btn.id === 'av-pl-sort') toggleMenu(btn, plSortMenu);
@@ -6964,7 +7138,19 @@
     var star = '[class*="StarRating-starRating"]';
     var rules = ['tbody tr:has(a[href*="/album/"]) > td:has(' + star + '){display:none !important}',
       // The Library filtered by the header's search box: no dropdown over it.
-      'html.av-searching [class*="ArtistSearchInput-artistContainer"]{display:none !important}'];
+      'html.av-searching [class*="ArtistSearchInput-artistContainer"]{display:none !important}',
+      // A Spotify list's playlist picker: the header and 10 playlists (rows of 38.4px), then it scrolls.
+      '[class*="PlaylistInput-playlistInputWrapper"] [class*="Table-tableContainer"]{max-height:423px;overflow-y:auto !important}',
+      '[class*="PlaylistInput-playlistInputWrapper"] thead th{position:sticky;top:0;z-index:1;background-color:var(--modalBackgroundColor,#2a2a2a)}'];
+    // The playlist list's dialog (the one with Jellyfin User): Monitor (the setting after Enable
+    // Automatic Add), Monitor existing albums, Search for New Items and Monitor New Albums (the one
+    // after Root Folder, first of the settings that end with Tags) do nothing there.
+    var dialog = '[class*="ModalContent"]:has(input[name="jellyfinUser"]) ';
+    var group = '[class*="FormGroup-group"]';
+    [group + ':has(input[name="enableAutomaticAdd"]) + ' + group,
+      group + ':has(input[name="shouldMonitorExisting"])',
+      group + ':has(input[name="shouldSearch"])',
+      'fieldset:has(input[name="tags"]) > legend + ' + group + ' + ' + group].forEach(function (s) { rules.push(dialog + s + '{display:none !important}'); });
     for (var n = 1; n <= 20; n++) {
       rules.push('table:has(> tbody > tr:has(a[href*="/album/"]) > td:nth-child(' + n + ') ' + star + ') > thead > tr > th:nth-child(' + n + '){display:none !important}');
     }

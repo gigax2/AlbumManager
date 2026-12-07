@@ -1,8 +1,10 @@
+using System.Text.RegularExpressions;
 using Lidarr.Plugin.AlbumManager.Rules;
 using NLog;
 using NzbDrone.Common.Instrumentation.Extensions;
 using NzbDrone.Core.Download.Pending;
 using NzbDrone.Core.IndexerSearch;
+using NzbDrone.Core.Lifecycle;
 using NzbDrone.Core.ImportLists;
 using NzbDrone.Core.MediaFiles;
 using NzbDrone.Core.MediaFiles.Events;
@@ -14,6 +16,7 @@ using NzbDrone.Core.Music.Events;
 using NzbDrone.Core.Notifications;
 using NzbDrone.Core.Notifications.Emby;
 using NzbDrone.Core.Queue;
+using NzbDrone.Core.RootFolders;
 using NzbDrone.Core.ThingiProvider;
 using NzbDrone.Core.ThingiProvider.Events;
 
@@ -57,6 +60,13 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         // The playlist's monitored flag; turned on, its songs are added and searched right away.
         void Monitor(string spotifyId, bool monitored);
 
+        // Delete, before the page takes the playlist out of its import list: whether the sync that
+        // drops it deletes the files of its songs, whatever the list's Delete Removed Songs says.
+        void ChooseDelete(PlaylistDeleteRequest request);
+
+        // Edit: the playlist's monitored flag, quality profile, root folder and tags.
+        void Edit(PlaylistEditRequest request);
+
         // Find album…: albums with their tracks for the words; and taking one of those tracks for the
         // song (its album is added if Lidarr lacks it).
         List<PlaylistAlbumChoice> FindAlbums(string spotifyId, string words);
@@ -69,8 +79,15 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         // Queues Lidarr's Import List Sync for every enabled playlist list (or one); returns the command ids.
         List<int> SyncLists(int? listId);
 
-        // Looks at the library and updates Jellyfin now (Playlists page → Update Jellyfin).
+        // Looks at the library and updates Jellyfin now (Playlists page → Update Jellyfin, and Refresh
+        // after its scan).
         void Refresh();
+
+        // Root folders a scan leaves alone: Lidarr has files there, but none is found on disk.
+        List<string> UnscannedFolders();
+
+        // The user says those are really empty: Lidarr forgets the files it has there.
+        void ForgetFiles();
     }
 
     public class PlaylistService : IPlaylistService,
@@ -87,6 +104,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                                    IHandle<AlbumEditedEvent>,
                                    IHandle<AlbumUpdatedEvent>,
                                    IHandle<AlbumInfoRefreshedEvent>,
+                                   IHandle<ApplicationStartedEvent>,
                                    IHandle<ProviderAddedEvent<IImportList>>,
                                    IHandle<ProviderUpdatedEvent<IImportList>>,
                                    IHandle<ProviderDeletedEvent<IImportList>>
@@ -99,6 +117,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
         // Library changes come in bursts (an import, a scan): one look after they settle.
         private static readonly TimeSpan Settle = TimeSpan.FromSeconds(15);
+
+        // A steady stream of changes (a long download run) is looked at after this at the latest.
+        private static readonly TimeSpan SettleAtMost = TimeSpan.FromMinutes(1);
 
         // Files Jellyfin hasn't listed yet: asked again after this, a few times.
         private static readonly TimeSpan JellyfinRetry = TimeSpan.FromMinutes(2);
@@ -125,11 +146,18 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         private readonly ISearchForNewAlbum _albumSearch;
         private readonly IProvideAlbumInfo _albumInfo;
         private readonly ITrackRepository _trackRepository;
+        private readonly IRootFolderService _rootFolders;
+        private readonly IMediaFileTableCleanupService _fileCleanup;
         private readonly Logger _logger;
 
         // One library pass or Jellyfin update at a time.
         private readonly SemaphoreSlim _work = new SemaphoreSlim(1, 1);
+        // Two timers: a Jellyfin retry must not put off the look a library change asked for.
         private readonly Timer _timer;
+        private readonly Timer _retryTimer;
+
+        // Environment.TickCount64 of the first change not looked at yet (0: none).
+        private long _changedSince;
         // Per list: how often Jellyfin was asked about files it didn't list, and which files they were
         // (other files start the count again).
         private readonly Dictionary<int, (int Count, string Files)> _jellyfinRetries = new Dictionary<int, (int, string)>();
@@ -167,6 +195,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                                ISearchForNewAlbum albumSearch,
                                IProvideAlbumInfo albumInfo,
                                ITrackRepository trackRepository,
+                               IRootFolderService rootFolders,
+                               IMediaFileTableCleanupService fileCleanup,
                                Logger logger)
         {
             _store = store;
@@ -184,8 +214,11 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             _albumSearch = albumSearch;
             _albumInfo = albumInfo;
             _trackRepository = trackRepository;
+            _rootFolders = rootFolders;
+            _fileCleanup = fileCleanup;
             _logger = logger;
             _timer = new Timer(_ => RunLater(), null, Timeout.Infinite, Timeout.Infinite);
+            _retryTimer = new Timer(_ => RunLater(), null, Timeout.Infinite, Timeout.Infinite);
         }
 
         // ------------------------------------------------------------ sync
@@ -270,6 +303,11 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     removed.UnionWith(list.Where(t => t.Status == EntryStatus.OnDisk && t.TrackFileId > 0).Select(t => t.TrackFileId));
                     before.AddRange(list.Select(SongPlace.Of));
                 }
+
+                // The same for playlists deleted with "delete the songs", whatever the list's setting.
+                var asked = new HashSet<int>();
+                var askedPlaces = new List<SongPlace>();
+                var dropped = new List<string>();
 
                 _store.Update(data =>
                 {
@@ -376,7 +414,24 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     foreach (var gone in data.Playlists.Where(p => p.ListId == listId && !wanted.Contains(p.SpotifyId)).ToList())
                     {
                         data.Playlists.Remove(gone);
-                        Leaving(gone.Tracks);
+                        dropped.AddRange(gone.Tracks.Select(t => t.SpotifyId).Where(id => id != null));
+                        var choice = data.DeleteChoices.TryGetValue(gone.SpotifyId, out var c) && c.Fresh ? c : null;
+                        data.DeleteChoices.Remove(gone.SpotifyId);
+                        if (choice == null)
+                        {
+                            Leaving(gone.Tracks);
+                        }
+                        else if (choice.DeleteFiles)
+                        {
+                            asked.UnionWith(gone.Tracks.Where(t => t.Status == EntryStatus.OnDisk && t.TrackFileId > 0).Select(t => t.TrackFileId));
+                            askedPlaces.AddRange(gone.Tracks.Select(SongPlace.Of));
+                        }
+                        else
+                        {
+                            // Its files stay; albums and artists without any may still go.
+                            before.AddRange(gone.Tracks.Select(SongPlace.Of));
+                        }
+
                         if (!string.IsNullOrEmpty(gone.Jellyfin.PlaylistId))
                         {
                             data.JellyfinDeletes.Add(gone.Jellyfin.PlaylistId);
@@ -403,29 +458,39 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                         data.Adding.Remove(id);
                     }
 
-                    foreach (var asked in new[] { data.AutoAdded, data.AutoSearched })
+                    foreach (var times in new[] { data.AutoAdded, data.AutoSearched })
                     {
-                        foreach (var id in asked.Keys.Where(k => !ids.Contains(k)).ToList())
+                        foreach (var id in times.Keys.Where(k => !ids.Contains(k)).ToList())
                         {
-                            asked.Remove(id);
+                            times.Remove(id);
                         }
                     }
 
                     return (true, true);
                 });
 
-                removed.ExceptWith(used);
+                // Searches and downloads of songs no playlist has any more are given up.
+                if (dropped.Count > 0)
+                {
+                    var still = _store.Read(d => d.Playlists.SelectMany(p => p.Tracks).Select(t => t.SpotifyId).ToHashSet());
+                    PlaylistSearchService.Remove(_store, dropped.Where(id => !still.Contains(id)).ToList());
+                }
+
                 if (settings?.DeleteRemovedSongs != false)
                 {
-                    if (removed.Count > 0)
-                    {
-                        DeleteRemoved(removed, usedTracks);
-                    }
+                    asked.UnionWith(removed);
+                    askedPlaces.AddRange(before);
+                }
 
-                    if (before.Count > 0 && after != null)
-                    {
-                        RemoveUnneeded(before, after);
-                    }
+                asked.ExceptWith(used);
+                if (asked.Count > 0)
+                {
+                    DeleteRemoved(asked, usedTracks);
+                }
+
+                if (askedPlaces.Count > 0 && after != null)
+                {
+                    RemoveUnneeded(askedPlaces, after);
                 }
 
                 foreach (var p in fetched)
@@ -709,8 +774,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             foreach (var t in data.Playlists.SelectMany(p => p.Tracks))
             {
                 t.Link = t.SpotifyId != null ? data.Links.GetValueOrDefault(t.SpotifyId) : null;
-                var album = (t.Link?.Picked == true ? t.Link.AlbumMbid : null) ?? Mbid(data, t.AlbumSpotifyId) ?? (t.SpotifyId != null ? data.FoundAlbums.GetValueOrDefault(t.SpotifyId) : null);
-                var noAlbum = album == null && t.SpotifyId != null && data.NoAlbum.TryGetValue(t.SpotifyId, out var at) &&
+                // An album read and found to have the song counts before the one Spotify's lookup named.
+                var album = (t.Link?.Picked == true ? t.Link.AlbumMbid : null) ?? (t.SpotifyId != null ? data.FoundAlbums.GetValueOrDefault(t.SpotifyId) : null) ?? Mbid(data, t.AlbumSpotifyId);
+                var noAlbum = t.SpotifyId != null && data.NoAlbum.TryGetValue(t.SpotifyId, out var at) &&
                               DateTime.UtcNow - at < PlaylistData.RetryNoAlbum;
                 changed |= t.NoAlbum != noAlbum;
                 t.NoAlbum = noAlbum;
@@ -989,6 +1055,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public void Handle(AlbumUpdatedEvent message) => Later();
         public void Handle(AlbumInfoRefreshedEvent message) => Later();
 
+        // A restart drops a look that was still waiting.
+        public void Handle(ApplicationStartedEvent message) => Later();
+
         public void Handle(ProviderAddedEvent<IImportList> message) => ListSaved(message.Definition);
         public void Handle(ProviderUpdatedEvent<IImportList> message) => ListSaved(message.Definition);
 
@@ -1024,11 +1093,22 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         // store's lock (a sync may hold it for a while). Refresh finds out whether there is anything to do.
         private void Later(TimeSpan? delay = null)
         {
-            _timer.Change(delay ?? Settle, Timeout.InfiniteTimeSpan);
+            lock (_timer)
+            {
+                var now = Environment.TickCount64;
+                _changedSince = _changedSince == 0 ? now : _changedSince;
+                var latest = Math.Max(0, _changedSince + (long)SettleAtMost.TotalMilliseconds - now);
+                _timer.Change(Math.Min((long)(delay ?? Settle).TotalMilliseconds, latest), Timeout.Infinite);
+            }
         }
 
         private void RunLater()
         {
+            lock (_timer)
+            {
+                _changedSince = 0;
+            }
+
             try
             {
                 Refresh(true);
@@ -1036,6 +1116,28 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             catch (Exception ex)
             {
                 _logger.Error(ex, "Playlists: updating after library changes failed");
+            }
+        }
+
+        public List<string> UnscannedFolders()
+        {
+            var audio = MediaFileExtensions.Extensions;
+            var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true };
+            return _rootFolders.All().Select(r => r.Path)
+                .Where(path => _mediaFileService.GetFilesWithBasePath(path).Count > 0 &&
+                               !(Directory.Exists(path) &&
+                                 Directory.EnumerateFiles(path, "*", options).Any(f => audio.Contains(Path.GetExtension(f)))))
+                .ToList();
+        }
+
+        // Looked up again here, so a folder that has files by now keeps its records. A folder that
+        // isn't there at all is never cleared.
+        public void ForgetFiles()
+        {
+            foreach (var path in UnscannedFolders().Where(Directory.Exists))
+            {
+                _logger.Info("Playlists: {0} has no music files, removing Lidarr's records of the files there", path);
+                _fileCleanup.Clean(path, new List<string>());
             }
         }
 
@@ -1073,6 +1175,46 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             finally
             {
                 _work.Release();
+            }
+        }
+
+        public void ChooseDelete(PlaylistDeleteRequest request)
+        {
+            _store.Update(d =>
+            {
+                if (d.Playlists.All(p => p.SpotifyId != request.SpotifyId))
+                {
+                    throw new InvalidOperationException("No such playlist");
+                }
+
+                d.DeleteChoices[request.SpotifyId] = new PlaylistDeleteChoice { DeleteFiles = request.DeleteFiles, At = DateTime.UtcNow };
+                return (true, true);
+            });
+        }
+
+        public void Edit(PlaylistEditRequest request)
+        {
+            var turned = _store.Update(d =>
+            {
+                var playlist = d.Playlists.FirstOrDefault(p => p.SpotifyId == request.SpotifyId)
+                               ?? throw new InvalidOperationException("No such playlist");
+                playlist.QualityProfileId = Math.Max(0, request.QualityProfileId);
+                playlist.RootFolderPath = string.IsNullOrWhiteSpace(request.RootFolderPath) ? null : request.RootFolderPath;
+
+                // As Lidarr's own tag input takes them.
+                playlist.Tags = (request.Tags ?? new List<string>())
+                    .Select(t => Regex.Replace((t ?? string.Empty).Trim().ToLowerInvariant(), @"\s+", "-"))
+                    .Select(t => Regex.Replace(t, "[^a-z0-9-]", string.Empty))
+                    .Where(t => t.Length > 0)
+                    .Distinct()
+                    .ToList();
+                return (playlist.Monitored != request.Monitored, true);
+            });
+
+            // Last, so a search it starts already adds with the new settings.
+            if (turned)
+            {
+                Monitor(request.SpotifyId, request.Monitored);
             }
         }
 
@@ -1296,6 +1438,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 try
                 {
                     var ids = new List<string>();
+                    string outside = null;
                     foreach (var path in job.Paths)
                     {
                         var jellyfinPath = JellyfinClient.NormalizePath(MapPath(path, mappings));
@@ -1307,7 +1450,15 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                         {
                             job.NotFound++;
                             unseen.Add(jellyfinPath);
+                            outside ??= OutsideLibraries(client, pass, jellyfinPath) ? jellyfinPath : null;
                         }
+                    }
+
+                    // No scan would ever find those: the path mapping is what's wrong.
+                    if (outside != null)
+                    {
+                        job.Error = $"no library has {outside.Substring(0, outside.LastIndexOfAny(new[] { '/', '\\' }) + 1)} " +
+                                    $"(its libraries: {string.Join(", ", pass.Libraries)}). Set Jellyfin Path Mappings in the playlist list's settings.";
                     }
 
                     // Jellyfin keeps a file once in a playlist (two songs may share one).
@@ -1417,7 +1568,28 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             }
 
             _logger.Debug("Playlists: Jellyfin doesn't list {0} files yet, e.g. {1}; checking again in {2}", unseen.Count, unseen.First(), JellyfinRetry);
-            Later(JellyfinRetry);
+            _retryTimer.Change(JellyfinRetry, Timeout.InfiniteTimeSpan);
+        }
+
+        // Whether no Jellyfin library holds the path. False when Jellyfin doesn't say (asked once per pass).
+        private bool OutsideLibraries(JellyfinClient client, JellyfinPass pass, string path)
+        {
+            if (pass.Libraries == null)
+            {
+                try
+                {
+                    pass.Libraries = client.LibraryFoldersAsync().GetAwaiter().GetResult();
+                }
+                catch (Exception ex)
+                {
+                    _logger.Debug(ex, "Playlists: Jellyfin's libraries");
+                    pass.Libraries = new List<string>();
+                }
+            }
+
+            return pass.Libraries.Count > 0 &&
+                   !pass.Libraries.Any(l => path.StartsWith(l + "/", StringComparison.OrdinalIgnoreCase) ||
+                                            path.StartsWith(l + "\\", StringComparison.OrdinalIgnoreCase));
         }
 
         // The user and the audio files, asked once per pass: a Jellyfin that is down is waited for once,
@@ -1582,7 +1754,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 }
 
                 client.MediaUpdatedAsync(others.Take(500)).GetAwaiter().GetResult();
-                Later(JellyfinRetry);
+                _retryTimer.Change(JellyfinRetry, Timeout.InfiniteTimeSpan);
             }
             catch (Exception ex)
             {
@@ -1722,6 +1894,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         private sealed class JellyfinPass
         {
             public bool Deleted;
+            public List<string> Libraries;
             public readonly Dictionary<string, (string Id, Dictionary<string, AudioItem> ByPath, string Error)> Users =
                 new Dictionary<string, (string, Dictionary<string, AudioItem>, string)>();
         }
@@ -1817,6 +1990,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     SyncError = p.SyncError,
                     Monitored = p.Monitored,
                     ThisIs = p.ThisIs,
+                    QualityProfileId = p.QualityProfileId,
+                    RootFolderPath = p.RootFolderPath,
+                    Tags = p.Tags,
                     Counts = Counts(p.Tracks),
                     Jellyfin = JellyfinInfo(p),
                     Tracks = p.Tracks.Select((t, i) => TrackInfo(d, t, i + 1, now)).ToList()
@@ -1936,7 +2112,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 Mapped = t.AlbumMbid != null || t.ArtistMbid != null,
                 Adding = adding,
                 CanAdd = PlaylistAddService.CanAdd(t) && !adding,
-                NoAlbumMatch = (t.Status == EntryStatus.NotInLibrary || t.Status == EntryStatus.Unmapped) && !t.Local && t.AlbumId == 0 && t.AlbumMbid == null && t.NoAlbum && !adding,
+                NoAlbumMatch = (t.Status == EntryStatus.NotInLibrary || t.Status == EntryStatus.Unmapped) && !t.Local && t.NoAlbum && !adding &&
+                               (t.AlbumId == 0 ? t.AlbumMbid == null : PlaylistAddService.AlbumLacks(t)),
+                AlbumLacks = PlaylistAddService.AlbumLacks(t),
                 CanSearch = PlaylistSearchService.CanSearch(t),
                 Picked = t.Link?.Picked == true,
                 Linked = t.Link == null ? null : t.Link.ArtistName + " – " + t.Link.AlbumTitle + ": " + t.Link.TrackTitle,
@@ -2048,6 +2226,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
     public class PlaylistDetail : PlaylistSummary
     {
+        public int QualityProfileId { get; set; }
+        public string RootFolderPath { get; set; }
+        public List<string> Tags { get; set; }
         public List<PlaylistTrackInfo> Tracks { get; set; }
     }
 
@@ -2081,6 +2262,21 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
     {
         public string SpotifyId { get; set; }
         public bool Monitored { get; set; }
+    }
+
+    public class PlaylistDeleteRequest
+    {
+        public string SpotifyId { get; set; }
+        public bool DeleteFiles { get; set; }
+    }
+
+    public class PlaylistEditRequest
+    {
+        public string SpotifyId { get; set; }
+        public bool Monitored { get; set; }
+        public int QualityProfileId { get; set; }
+        public string RootFolderPath { get; set; }
+        public List<string> Tags { get; set; }
     }
 
     public class PlaylistLinkRequest
@@ -2138,6 +2334,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
         // Nothing to add: Add found no album of the artist with this song.
         public bool NoAlbumMatch { get; set; }
+        public bool AlbumLacks { get; set; }
         public bool Adding { get; set; }
 
         // Search can download it (Missing); Search: the last search's state.

@@ -141,9 +141,9 @@ downloads single songs, and keeps Jellyfin playlists of the songs you have.
 
 **Settings → Import Lists → + → Spotify Playlists (AlbumManager)**, with *Enable Automatic Add* on
 (that lets Lidarr sync it; a sync never adds artists or albums by itself). Its **Root Folder**, **Quality
-Profile**, **Metadata Profile** and **Tags** are used for what a search adds; *Monitor* and *Search*
-are not (nothing is monitored or searched). Turn off any of Lidarr's own Spotify Playlists lists for the
-same playlists.
+Profile**, **Metadata Profile** and **Tags** are used for what a search adds. Lidarr's *Monitor*,
+*Search* and *Monitor New Albums* settings are hidden for this list (it monitors and searches nothing). Turn off any of Lidarr's
+own Spotify Playlists lists for the same playlists.
 
 Click **Authenticate with Spotify** (Lidarr's own Spotify app, through its relay spotify.lidarr.audio),
 then pick the playlists, also ones you follow.
@@ -164,6 +164,15 @@ playlist brings its songs in by itself, new ones too: after each sync and librar
 songs that are missing or not in Lidarr, each at most once a day. Albums and
 artists stay unmonitored in Lidarr.
 
+**Edit** on a playlist's page has its monitored flag and, for the artists it newly adds, its own
+**Quality Profile** and **Root Folder** (in place of the list's) and **Tags** (besides the list's).
+Artists already in Lidarr keep theirs. The settings all playlists share stay under Settings → Import
+Lists.
+
+**Delete**, in the same window, takes the playlist out of its import list and removes it from the page and from Jellyfin (it
+stays on Spotify). Its files are kept unless you tick *Delete its downloaded songs*, which follows the
+rules for removed songs below. A list's only playlist can't be deleted this way.
+
 **Automatic search** (per song) and **Search Missing** (the whole playlist) first add what isn't in
 Lidarr yet:
 - the song's album, unmonitored, as a manual addition (a refresh never removes it, even a single your
@@ -175,10 +184,12 @@ Lidarr yet:
   artist's most likely albums are read and one that has the song is added; for a soundtrack, also
   the album of that name by whoever MusicBrainz credits (also for **No match** songs);
 - once Lidarr has refreshed the artist, an added album whose selected release lacks the song is moved to
-  a release that has it (its Auto Release turns off unless that is the rules' pick).
+  a release that has it (its Auto Release turns off unless that is the rules' pick);
+- an album none of whose releases has the song shows as **(lacks this song)**; the next search looks for
+  another album that has it.
 
-When no album with the song is found, it says **no album match** (the automatic search is offered
-again after a week).
+When no album with the song is found, it says **no album match** and the page warns of the songs a
+search left out (the automatic search is offered again after a week).
 
 **Classical songs** (a composer and performers, a title or album that reads like a classical work) are
 filed under the composer, not under whoever recorded them. The composer's tracks match by catalogue
@@ -200,7 +211,8 @@ Then the songs are downloaded:
   the file is imported onto the song's track. When a search for artist and title brings no usable
   file (Soulseek returns nothing for some), it searches the artist alone, then (compilations) the
   album, then the title alone. Files from a compilation's folder may leave the artist out when their
-  length is known and fits. The log says what each search found;
+  length is known and fits. The log says what each search found. A download without progress for
+  10 minutes is cancelled in slskd and the next source tried;
 - otherwise Lidarr searches the whole album with its indexers; when a playlist-only album comes in
   whole, its tracks no playlist has are deleted again.
 
@@ -232,14 +244,21 @@ The playlists are saved locally. Spotify is asked for changes only every **Check
 changed; **Sync** on the page asks right away. Between checks, and when Spotify refuses, the syncs
 work from the saved copy.
 
+Added or deleted files by hand? **Refresh** on the page has Lidarr scan its root folders, then updates
+the songs and the Jellyfin playlists. Files of artists Lidarr doesn't have stay unmapped. A deleted
+song of a monitored playlist is missing again, so it can be searched and downloaded again. A root folder
+with no music files at all is left alone by Lidarr's scan (it may not be mounted); the page then asks
+whether to forget the files there.
+
 ### Jellyfin
 
 With an **Emby / Jellyfin** connection (Settings → Connect, with an API key), every playlist is kept as
 a Jellyfin playlist of the songs on disk, in Spotify's order: created, renamed, reordered, and deleted
 when the playlist is no longer synced. Jellyfin only, not Emby. In the list's settings:
 **Jellyfin User** owns the playlists (empty: the first administrator); **Jellyfin Path Mappings** when
-Jellyfin sees the music under another path than Lidarr. Turn on the connection's *Update Library* so new
-files reach Jellyfin right away.
+Jellyfin sees the music under another path than Lidarr (a playlist's page says so when none of
+Jellyfin's libraries has the folder). The plugin tells Jellyfin about songs it doesn't list yet; the
+connection's *Update Library* also does for the rest of the library, but fails with Jellyfin 12.
 
 ### Saved albums, followed artists and Jellyfin tags
 

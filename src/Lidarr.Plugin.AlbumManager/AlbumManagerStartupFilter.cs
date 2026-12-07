@@ -435,6 +435,50 @@ namespace Lidarr.Plugin.AlbumManager
                     payload = new { ok = true };
                     break;
 
+                // Playlists page → a playlist → Delete: what to do with its files.
+                case "playlist-delete" when post:
+                    Playlists.PlaylistDeleteRequest deleteRequest;
+                    try
+                    {
+                        deleteRequest = await JsonSerializer.DeserializeAsync<Playlists.PlaylistDeleteRequest>(context.Request.Body, Json);
+                    }
+                    catch (JsonException)
+                    {
+                        deleteRequest = null;
+                    }
+
+                    if (deleteRequest?.SpotifyId == null)
+                    {
+                        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                        return;
+                    }
+
+                    _services.GetRequiredService<Playlists.IPlaylistService>().ChooseDelete(deleteRequest);
+                    payload = new { ok = true };
+                    break;
+
+                // Playlists page → a playlist → Edit.
+                case "playlist-edit" when post:
+                    Playlists.PlaylistEditRequest editRequest;
+                    try
+                    {
+                        editRequest = await JsonSerializer.DeserializeAsync<Playlists.PlaylistEditRequest>(context.Request.Body, Json);
+                    }
+                    catch (JsonException)
+                    {
+                        editRequest = null;
+                    }
+
+                    if (editRequest?.SpotifyId == null)
+                    {
+                        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                        return;
+                    }
+
+                    _services.GetRequiredService<Playlists.IPlaylistService>().Edit(editRequest);
+                    payload = new { ok = true };
+                    break;
+
                 // Find album… on the playlists page: albums with their tracks.
                 case "playlist-albums" when !post:
                     try
@@ -539,6 +583,12 @@ namespace Lidarr.Plugin.AlbumManager
                     payload = new { commandIds = _services.GetRequiredService<Playlists.IPlaylistService>().SyncLists(syncRequest?.ListId) };
                     break;
 
+                // Refresh → confirmed: the empty root folders really are empty.
+                case "playlists-forget-files" when post:
+                    _services.GetRequiredService<Playlists.IPlaylistService>().ForgetFiles();
+                    payload = new { ok = true };
+                    break;
+
                 // Look at the library and update Jellyfin now; runs in the background.
                 case "playlists-refresh" when post:
                     var playlists = _services.GetRequiredService<Playlists.IPlaylistService>();
@@ -553,7 +603,7 @@ namespace Lidarr.Plugin.AlbumManager
                             NLog.LogManager.GetCurrentClassLogger().Error(ex, "Playlists: refresh failed");
                         }
                     });
-                    payload = new { ok = true };
+                    payload = new { ok = true, unscannedFolders = playlists.UnscannedFolders() };
                     break;
                 default:
                     context.Response.StatusCode = StatusCodes.Status404NotFound;

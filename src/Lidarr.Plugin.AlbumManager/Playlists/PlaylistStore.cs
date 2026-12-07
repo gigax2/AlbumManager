@@ -17,10 +17,10 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
     // doesn't include it. Written to a temp file first, so a crash never leaves half a file.
     public class PlaylistStore : IPlaylistStore
     {
+        // Not indented: it's megabytes with many playlists, and saved at every change.
         private static readonly JsonSerializerOptions Json = new JsonSerializerOptions
         {
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-            WriteIndented = true
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase
         };
 
         private readonly string _path;
@@ -94,6 +94,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             _data.SpotifyLists ??= new Dictionary<int, SpotifyLibraryList>();
             _data.ThisIs ??= new Dictionary<string, ThisIsPlaylist>();
             _data.Adding ??= new Dictionary<string, DateTime>();
+            _data.DeleteChoices ??= new Dictionary<string, PlaylistDeleteChoice>();
             _data.Searches ??= new Dictionary<string, SongSearch>();
             _data.Links ??= new Dictionary<string, ManualLink>();
             if (_data.LookupVersion < PlaylistData.CurrentLookupVersion)

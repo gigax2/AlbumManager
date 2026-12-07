@@ -9,6 +9,8 @@ using NzbDrone.Core.Music;
 using NzbDrone.Core.Music.Commands;
 using NzbDrone.Core.Music.Events;
 using NzbDrone.Core.Profiles.Metadata;
+using NzbDrone.Core.RootFolders;
+using NzbDrone.Core.Profiles.Qualities;
 using NzbDrone.Core.Tags;
 
 namespace Lidarr.Plugin.AlbumManager.Playlists
@@ -52,6 +54,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         private readonly ISearchForNewAlbum _albumSearch;
         private readonly IProvideAlbumInfo _albumInfo;
         private readonly IMetadataProfileService _metadataProfiles;
+        private readonly IRootFolderService _rootFolders;
+        private readonly IQualityProfileService _qualityProfiles;
         private readonly IManageCommandQueue _commandQueue;
         private readonly Logger _logger;
 
@@ -68,6 +72,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                                   ISearchForNewAlbum albumSearch,
                                   IProvideAlbumInfo albumInfo,
                                   IMetadataProfileService metadataProfiles,
+                                  IRootFolderService rootFolders,
+                                  IQualityProfileService qualityProfiles,
                                   IManageCommandQueue commandQueue,
                                   Logger logger)
         {
@@ -84,15 +90,23 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             _albumSearch = albumSearch;
             _albumInfo = albumInfo;
             _metadataProfiles = metadataProfiles;
+            _rootFolders = rootFolders;
+            _qualityProfiles = qualityProfiles;
             _commandQueue = commandQueue;
             _logger = logger;
         }
 
         // A song can be added when its album isn't in Lidarr and Lidarr's metadata knows the album or at
-        // least its artist.
+        // least its artist; or when the album is there without the song, and another may have it.
         public static bool CanAdd(PlaylistEntry t) =>
-            (t.Status == EntryStatus.NotInLibrary || t.Status == EntryStatus.Unmapped) && !t.Local && t.AlbumId == 0 &&
-            (t.AlbumMbid != null || !t.NoAlbum && AlbumByTrack.CanLook(t));
+            (t.Status == EntryStatus.NotInLibrary || t.Status == EntryStatus.Unmapped) && !t.Local &&
+            (t.AlbumId == 0
+                ? t.AlbumMbid != null || !t.NoAlbum && AlbumByTrack.CanLook(t)
+                : AlbumLacks(t) && !t.NoAlbum && AlbumByTrack.CanLook(t));
+
+        // Lidarr has the song's album, but no track of it there (not even in a very different version).
+        public static bool AlbumLacks(PlaylistEntry t) =>
+            t.Status == EntryStatus.NotInLibrary && t.AlbumId > 0 && t.OtherVersionMs == 0 && t.Link?.Picked != true;
 
         public void Execute(AddPlaylistSongsCommand message)
         {
@@ -124,7 +138,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             }
 
             var list = _importLists.All().FirstOrDefault(l => l.Id == listId);
-            if (list == null || string.IsNullOrWhiteSpace(list.RootFolderPath) || list.ProfileId == 0 || list.MetadataProfileId == 0)
+            var target = list == null ? null : TargetFor(message.PlaylistId, list);
+            if (target == null || string.IsNullOrWhiteSpace(target.RootFolderPath) || target.QualityProfileId == 0 || list.MetadataProfileId == 0)
             {
                 throw new InvalidOperationException("The playlist's import list needs a root folder, a quality profile and a metadata profile (Settings → Import Lists)");
             }
@@ -137,7 +152,12 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 s.AlbumArtist = s.Link.ArtistName ?? s.AlbumArtist;
             }
 
-            var found = FindAlbums(songs);
+            // Albums in Lidarr that no release of has the song (Spotify's lookup named a single for the
+            // album, say): another album with it is looked for, below.
+            var lacking = songs.Where(s => s.Link?.Picked != true && Lacks(s)).ToList();
+            lacking.ForEach(s => s.AlbumMbid = null);
+
+            var found = FindAlbums(songs.Except(lacking).ToList());
             var (byTrack, without, unanswered) = FindByTracks(songs);
             var tagId = _tagService.Add(new NzbDrone.Core.Tags.Tag { Label = Tag }).Id;
             var known = _artistService.GetAllArtists().Select(a => a.Id).ToHashSet();
@@ -165,7 +185,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                         continue;
                     }
 
-                    var artist = (song.ArtistMbid != null ? _artistService.FindById(song.ArtistMbid) : null) ?? NewArtist(song, list, tagId);
+                    var artist = (song.ArtistMbid != null ? _artistService.FindById(song.ArtistMbid) : null) ?? NewArtist(song, list, target, tagId);
                     var album = _addAlbumService.AddAlbum(new Album
                     {
                         ForeignAlbumId = group.Key,
@@ -260,6 +280,20 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             _logger.ProgressInfo(text);
         }
 
+        // False while the album's tracks aren't loaded yet.
+        private bool Lacks(PlaylistEntry song)
+        {
+            var album = song.AlbumMbid == null ? null : _albumService.FindById(song.AlbumMbid);
+            if (album == null)
+            {
+                return false;
+            }
+
+            var releases = _releaseService.GetReleasesByAlbum(album.Id).Select(r => r.Id).ToList();
+            var tracks = _trackService.GetTracksByReleases(releases);
+            return tracks.Count > 0 && !tracks.Any(t => PlaylistResolver.Matches(song, t));
+        }
+
         // Songs whose Spotify album has no MusicBrainz id yet: looked up by name (AlbumByName). Sets
         // AlbumMbid; returns Spotify album id -> MusicBrainz id.
         private Dictionary<string, string> FindAlbums(List<PlaylistEntry> songs)
@@ -334,11 +368,41 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             return (found, without, unanswered);
         }
 
+        private sealed class Target
+        {
+            public string RootFolderPath;
+            public int QualityProfileId;
+            public HashSet<int> Tags;
+        }
+
+        // Where and how the playlist's new artists go: its own settings (Edit), else the import
+        // list's. A root folder or quality profile removed from Lidarr meanwhile counts as unset.
+        private Target TargetFor(string playlistId, ImportListDefinition list)
+        {
+            var (folder, profile, names) = _store.Read(d =>
+            {
+                var p = d.Playlists.FirstOrDefault(x => x.SpotifyId == playlistId);
+                return (p?.RootFolderPath, p?.QualityProfileId ?? 0, p?.Tags?.ToList() ?? new List<string>());
+            });
+            var tags = new HashSet<int>(list.Tags ?? new HashSet<int>());
+            foreach (var name in names)
+            {
+                tags.Add(_tagService.Add(new NzbDrone.Core.Tags.Tag { Label = name }).Id);
+            }
+
+            return new Target
+            {
+                RootFolderPath = folder != null && _rootFolders.All().Any(r => r.Path == folder) ? folder : list.RootFolderPath,
+                QualityProfileId = profile > 0 && _qualityProfiles.All().Any(q => q.Id == profile) ? profile : list.ProfileId,
+                Tags = tags
+            };
+        }
+
         // A new artist gets Lidarr's "None" metadata profile: only the albums added for songs come in,
         // not the whole discography. (The list's profile where "None" is gone.)
-        private Artist NewArtist(PlaylistEntry song, ImportListDefinition list, int tagId)
+        private Artist NewArtist(PlaylistEntry song, ImportListDefinition list, Target target, int tagId)
         {
-            var tags = new HashSet<int>(list.Tags ?? new HashSet<int>()) { tagId };
+            var tags = new HashSet<int>(target.Tags) { tagId };
             return new Artist
             {
                 Metadata = new ArtistMetadata
@@ -348,8 +412,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 },
                 Monitored = false,
                 MonitorNewItems = NewItemMonitorTypes.None,
-                RootFolderPath = list.RootFolderPath,
-                QualityProfileId = list.ProfileId,
+                RootFolderPath = target.RootFolderPath,
+                QualityProfileId = target.QualityProfileId,
                 MetadataProfileId = _metadataProfiles.All().FirstOrDefault(p => p.Name == "None")?.Id ?? list.MetadataProfileId,
                 Tags = tags,
                 AddOptions = new AddArtistOptions
