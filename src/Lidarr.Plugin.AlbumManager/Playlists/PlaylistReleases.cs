@@ -63,6 +63,11 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             foreach (var (albumId, releases, songs) in wanted)
             {
                 var has = releases.ToDictionary(r => r.Id, r => songs.Count(s => tracks[r.Id].Any(t => PlaylistResolver.SameSong(s, t))));
+                if (has.Values.Max() == 0)
+                {
+                    has = releases.ToDictionary(r => r.Id, r => songs.Count(s => tracks[r.Id].Any(t => PlaylistResolver.Matches(s, t))));
+                }
+
                 var most = has.Values.Max();
                 if (most > 0)
                 {

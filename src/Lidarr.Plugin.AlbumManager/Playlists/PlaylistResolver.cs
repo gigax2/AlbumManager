@@ -185,6 +185,23 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 };
             }
 
+            // Else a file of it in another form. Not for classical pieces (their own rules above), and
+            // not among Various Artists' tracks, where the title alone says little.
+            var otherForms = song.Composer != null
+                ? new List<(Artist Artist, Song Song)>()
+                : artists.Where(a => NameKey(a.Name) != "various artists")
+                    .SelectMany(a => SongsOf(a.Id).Select(s => (Artist: a, Song: s)))
+                    .Where(c => OtherForm.Same(song.Title, song.Duration, c.Song.Title, c.Song.Duration))
+                    .OrderByDescending(c => spotifyAlbum != null && c.Song.AlbumId == spotifyAlbum.Id)
+                    .ThenByDescending(c => c.Song.Versions.SetEquals(song.Versions))
+                    .ThenBy(c => LengthDifference(song, c.Song))
+                    .ToList();
+            var otherFile = otherForms.FirstOrDefault(c => c.Song.Track.TrackFileId > 0);
+            if (otherFile.Song != null)
+            {
+                return InOtherForm(EntryStatus.OnDisk, otherFile.Artist, otherFile.Song, spotifyAlbum);
+            }
+
             if (candidates.Count == 0 && spotifyAlbum != null && FindByOtherRelease(entry, song, spotifyAlbum, artists) is Match renamed)
             {
                 return renamed;
@@ -206,7 +223,14 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 };
             }
 
-            // Spotify's album is in Lidarr with a song of the same title but another length.
+            // Spotify's album has it in another form, without a file: that is the one to download.
+            var otherTrack = otherForms.FirstOrDefault(c => spotifyAlbum != null && c.Song.AlbumId == spotifyAlbum.Id);
+            if (otherTrack.Song != null)
+            {
+                return InOtherForm(EntryStatus.Missing, otherTrack.Artist, otherTrack.Song, spotifyAlbum);
+            }
+
+            // Spotify's album is in Lidarr with a song of the same title but too different a length.
             var otherVersion = spotifyAlbum == null ? null : artists.SelectMany(a => SongsOf(a.Id))
                 .Where(s => s.AlbumId == spotifyAlbum.Id && SameSong(song.OfAnyLength(), s))
                 .FirstOrDefault();
@@ -219,6 +243,17 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 AlbumId = spotifyAlbum?.Id ?? 0
             };
         }
+
+        private static Match InOtherForm(string status, Artist artist, Song track, Album spotifyAlbum) => new Match
+        {
+            Status = status,
+            ArtistId = artist.Id,
+            AlbumId = track.AlbumId,
+            TrackId = track.Track.Id,
+            TrackFileId = status == EntryStatus.OnDisk ? track.Track.TrackFileId : 0,
+            OtherAlbum = spotifyAlbum == null || track.AlbumId != spotifyAlbum.Id,
+            OtherVersionMs = track.Duration
+        };
 
         // By MusicBrainz id: Lidarr may have the composer's name in their own script.
         private static bool IsComposer(Artist artist, PlaylistEntry entry) =>
@@ -251,7 +286,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             var ordered = TrackMatch.Ordered(selected);
             foreach (var release in releases.Where(r => r.Key != selected[0].AlbumReleaseId))
             {
-                var named = release.Where(t => SameSong(song, Song.Of(entry, t))).ToList();
+                var named = release.Where(t => SameSong(song, Song.Of(entry, t)) || song.Composer == null && OtherForm.Same(song.Title, song.Duration, t.Title, t.Duration)).ToList();
                 if (named.Count == 0)
                 {
                     continue;
@@ -420,6 +455,19 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             entry.RecordingId != null && entry.RecordingId == track.ForeignRecordingId ||
             SameSong(Song.Of(entry), Song.Of(entry, track)) ||
             Song.Of(entry).Composer != null && SamePiece(Song.Of(entry), Song.Of(entry, track));
+
+        // The song, or else another form of it (OtherForm).
+        internal static bool Matches(PlaylistEntry entry, Track track) => SameSong(entry, track) || IsOtherForm(entry, track);
+
+        internal static bool IsOtherForm(PlaylistEntry entry, Track track) =>
+            Song.Of(entry).Composer == null && OtherForm.Same(entry.Title, entry.DurationMs, track.Title, track.Duration);
+
+        // The song's tracks among these: as Spotify has it, else its other forms.
+        internal static List<Track> TracksOf(PlaylistEntry entry, IReadOnlyCollection<Track> tracks)
+        {
+            var exact = tracks.Where(t => SameSong(entry, t)).ToList();
+            return exact.Count > 0 ? exact : tracks.Where(t => IsOtherForm(entry, t)).ToList();
+        }
 
         private static bool SamePiece(Song song, Song track) =>
             song.Versions.SetEquals(track.Versions) && Classical.SameLength(song.Duration, track.Duration) &&

@@ -91,6 +91,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             _data.JellyfinDeletes ??= new List<string>();
             _data.AddedAlbums ??= new List<string>();
             _data.AddedArtists ??= new List<string>();
+            _data.SpotifyLists ??= new Dictionary<int, SpotifyLibraryList>();
+            _data.ThisIs ??= new Dictionary<string, ThisIsPlaylist>();
             _data.Adding ??= new Dictionary<string, DateTime>();
             _data.Searches ??= new Dictionary<string, SongSearch>();
             _data.Links ??= new Dictionary<string, ManualLink>();

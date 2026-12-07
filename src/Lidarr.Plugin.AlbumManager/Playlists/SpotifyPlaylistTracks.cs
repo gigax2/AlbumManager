@@ -49,7 +49,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public override IList<ImportListItemInfo> Fetch()
         {
             var fetched = new List<FetchedPlaylist>();
-            var picked = Settings.PlaylistIds.Distinct().ToList();
+            var picked = Settings.PlaylistIds.Concat(_playlists.ThisIsPlaylists(Definition.Id)).Distinct().ToList();
 
 
             // A playlist that can't be read keeps its tracks, with the error shown.

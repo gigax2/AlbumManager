@@ -378,7 +378,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 return;
             }
 
-            if (!PlaylistResolver.SameSong(song, track))
+            if (!PlaylistResolver.Matches(song, track))
             {
                 SetState(job, SearchState.Failed, $"Lidarr's track \"{track.Title}\" isn't this song");
                 return;
@@ -509,8 +509,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                         var names = keys == null
                             ? FileTitle.Names(name, title, artistWords, TrackMatch.AllWords(song.Link?.Picked == true ? track.Title : song.Title))
                             : keys.All(TrackMatch.AllWords(file.Filename).Contains) && TrackMatch.AllWords(name).Contains(keys.Last());
-                        if (!names ||
-                            !PlaylistResolver.VersionsOf(name).SetEquals(versions))
+                        // Another version or length: another form, taken when there is no better file.
+                        var otherForm = !PlaylistResolver.VersionsOf(name).SetEquals(versions);
+                        if (!names || otherForm && (keys != null || !OtherForm.SameKind(song.Title, name)))
                         {
                             continue;
                         }
@@ -530,12 +531,15 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                         }
 
                         named++;
-                        if (file.Length > 0 && seconds > 0 && (keys == null
-                                ? Math.Abs(file.Length.Value - seconds) > MaxLengthDifferenceSeconds
-                                : !Classical.SameLength(file.Length.Value, seconds)))
+                        if (file.Length > 0 && seconds > 0)
                         {
-                            wrongLength++;
-                            continue;
+                            if (keys != null ? !Classical.SameLength(file.Length.Value, seconds) : !OtherForm.CloseEnough(file.Length.Value, seconds))
+                            {
+                                wrongLength++;
+                                continue;
+                            }
+
+                            otherForm |= keys == null && Math.Abs(file.Length.Value - seconds) > MaxLengthDifferenceSeconds;
                         }
 
                         var quality = QualityParser.ParseQuality(file.Filename, null, file.BitRate ?? 0, file.BitDepth ?? 0);
@@ -554,6 +558,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                             Rank = rank,
                             Own = ByArtist(parts, artistWords),
                             HasLength = file.Length > 0,
+                            OtherForm = otherForm,
                             FreeSlot = response.HasFreeUploadSlot,
                             Queue = response.QueueLength,
                             Speed = response.UploadSpeed
@@ -563,7 +568,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
                 _logger.Info("Playlists: slskd search \"{0}\" for \"{1}\": {2} audio files, {3} of the song, {4} usable ({5} of another length, {6} of a quality the profile doesn't allow)",
                     query, song.Title, files, named, result.Count, wrongLength, wrongQuality);
-                if (result.Count > 0)
+                if (result.Any(c => !c.OtherForm))
                 {
                     break;
                 }
@@ -571,6 +576,12 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
             // Files filed under the artist first, then the best quality the profile allows (its last items
             // are its best), known length, then the users who can send it now.
+            // Other forms only without a file of the song as it is.
+            if (result.Any(c => !c.OtherForm))
+            {
+                result.RemoveAll(c => c.OtherForm);
+            }
+
             return result.OrderByDescending(c => c.Own)
                 .ThenByDescending(c => c.Rank)
                 .ThenByDescending(c => c.HasLength)
@@ -822,7 +833,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 return (ImportStart.Stop, null);
             }
 
-            if (!PlaylistResolver.SameSong(d.Song, d.Track))
+            if (!PlaylistResolver.Matches(d.Song, d.Track))
             {
                 SetState(d.Job, SearchState.Failed, $"Lidarr's track \"{d.Track.Title}\" isn't this song; not imported");
                 return (ImportStart.Stop, null);
@@ -885,7 +896,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             var to = TrackMatch.Ordered(tracks.Where(t => t.AlbumReleaseId == selected.Id));
             return TrackMatch.Map(from, to).TryGetValue(track.Id, out var id)
                 ? to.First(t => t.Id == id)
-                : to.FirstOrDefault(t => PlaylistResolver.SameSong(song, t)) ?? track;
+                : PlaylistResolver.TracksOf(song, to).FirstOrDefault() ?? track;
         }
 
         // A queued Manual Import: done when the track has a file. Lidarr may reject the file (logged,
@@ -924,8 +935,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             // that release's track of the song.
             if (track == null || track.TrackFileId <= 0)
             {
-                track = _trackService.GetTracksByAlbum(d.Song.AlbumId)
-                    .FirstOrDefault(t => t.TrackFileId > 0 && PlaylistResolver.SameSong(d.Song, t));
+                track = PlaylistResolver.TracksOf(d.Song, _trackService.GetTracksByAlbum(d.Song.AlbumId).Where(t => t.TrackFileId > 0).ToList())
+                    .FirstOrDefault();
             }
 
             if (track != null && track.TrackFileId > 0)
@@ -988,7 +999,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     return;
                 }
 
-                var songs = _store.Read(d => d.AddedAlbums.Contains(album.ForeignAlbumId, StringComparer.OrdinalIgnoreCase)
+                // Saved albums and followed artists' albums are wanted whole.
+                var owner = message.Artist ?? _artistService.GetArtist(album.Artist.Value.Id);
+                var songs = _store.Read(d => PlaylistOnly(d, album, owner)
                     ? d.Playlists.SelectMany(p => p.Tracks)
                         .Where(t => t.AlbumId == album.Id || string.Equals(t.AlbumMbid, album.ForeignAlbumId, StringComparison.OrdinalIgnoreCase))
                         .Select(t => t.ForMatching())
@@ -1001,11 +1014,12 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
                 var keep = songs.Where(s => s.TrackId > 0).Select(s => s.TrackId).ToHashSet();
                 var tracks = _trackService.GetTracksByAlbum(album.Id).Where(t => t.TrackFileId > 0).ToList();
-                var drop = tracks.Where(t => !keep.Contains(t.Id) && !songs.Any(s => PlaylistResolver.SameSong(s, t)))
+                var theirs = songs.SelectMany(s => PlaylistResolver.TracksOf(s, tracks)).Select(t => t.Id).ToHashSet();
+                var drop = tracks.Where(t => !keep.Contains(t.Id) && !theirs.Contains(t.Id))
                     .Select(t => t.TrackFileId).Distinct().ToList();
 
                 // A file holding a wanted track too (one file for several tracks) stays.
-                var wantedFiles = tracks.Where(t => keep.Contains(t.Id) || songs.Any(s => PlaylistResolver.SameSong(s, t))).Select(t => t.TrackFileId).ToHashSet();
+                var wantedFiles = tracks.Where(t => keep.Contains(t.Id) || theirs.Contains(t.Id)).Select(t => t.TrackFileId).ToHashSet();
                 drop.RemoveAll(wantedFiles.Contains);
 
                 // Only files of this import.
@@ -1022,10 +1036,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     return;
                 }
 
-                var artist = message.Artist ?? _artistService.GetArtist(album.Artist.Value.Id);
                 foreach (var file in _mediaFileService.ExistingFiles(drop))
                 {
-                    _deleteMediaFiles.DeleteTrackFile(artist, file);
+                    _deleteMediaFiles.DeleteTrackFile(owner, file);
                 }
 
                 _logger.Info("Playlists: \"{0}\" came in whole; kept its playlist songs, removed the other {1} files", album.Title, drop.Count);
@@ -1034,6 +1047,17 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             {
                 _logger.Warn(ex, "Playlists: removing the non-playlist songs of an imported album failed");
             }
+        }
+
+        private static bool PlaylistOnly(PlaylistData data, Album album, Artist artist)
+        {
+            if (!data.AddedAlbums.Contains(album.ForeignAlbumId, StringComparer.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            var library = SpotifyLibrary.Of(data);
+            return !library.Saved(album, artist) && !library.Followed(artist);
         }
 
         private sealed class SearchRun
@@ -1067,6 +1091,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             public int Rank;
             public bool Own;
             public bool HasLength;
+            public bool OtherForm;
             public bool FreeSlot;
             public int Queue;
             public long Speed;

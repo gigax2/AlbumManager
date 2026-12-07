@@ -55,7 +55,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public static bool CanLook(PlaylistEntry song) => !string.IsNullOrEmpty(song.ArtistMbid) || IsSoundtrack(song);
 
         // By the album's title, or an album artist such as "EA Games Soundtrack".
-        internal static bool IsSoundtrack(PlaylistEntry song) => Soundtrack.IsMatch(song.Album + " | " + song.AlbumArtist);
+        internal static bool IsSoundtrack(PlaylistEntry song) => IsSoundtrack(song.Album + " | " + song.AlbumArtist);
+
+        internal static bool IsSoundtrack(string title) => Soundtrack.IsMatch(title ?? string.Empty);
 
         // Null: none of those read has the song. A failing metadata server throws.
         public Result Find(PlaylistEntry song)
@@ -119,6 +121,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
         private Result FirstWith(PlaylistEntry song, IEnumerable<string> ids)
         {
+            Result otherForm = null;
             foreach (var id in ids)
             {
                 if (!_albums.TryGetValue(id, out var read))
@@ -137,9 +140,15 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 {
                     return read;
                 }
+
+                if (otherForm == null && read.Album.AlbumReleases?.Value?.Any(r => r.Tracks?.Value?.Any(t => PlaylistResolver.IsOtherForm(song, t)) == true) == true)
+                {
+                    otherForm = read;
+                }
             }
 
-            return null;
+            // No album has it as Spotify does: the first with another form of it.
+            return otherForm;
         }
 
         private List<Album> Search(string title, string artist)

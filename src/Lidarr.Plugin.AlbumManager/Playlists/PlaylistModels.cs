@@ -21,6 +21,12 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public List<string> AddedAlbums { get; set; } = new List<string>();
         public List<string> AddedArtists { get; set; } = new List<string>();
 
+        // Import list id -> what that Spotify Saved Albums or Followed Artists list holds (SpotifyLibrary).
+        public Dictionary<int, SpotifyLibraryList> SpotifyLists { get; set; } = new Dictionary<int, SpotifyLibraryList>();
+
+        // Spotify artist id (of a followed artist) -> Spotify's "This Is <artist>" playlist, once looked for.
+        public Dictionary<string, ThisIsPlaylist> ThisIs { get; set; } = new Dictionary<string, ThisIsPlaylist>();
+
         // Spotify track id -> when Add was asked: the page shows "Adding…" until the library has the
         // song or AddingFor has passed (Lidarr's refresh of a new artist takes a while).
         public Dictionary<string, DateTime> Adding { get; set; } = new Dictionary<string, DateTime>();
@@ -112,6 +118,14 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public const string Failed = "failed";
     }
 
+    public class ThisIsPlaylist
+    {
+        // Null: there is none (looked for again after a while).
+        public string PlaylistId { get; set; }
+        public string Name { get; set; }
+        public DateTime CheckedAt { get; set; }
+    }
+
     public class SpotifyMapping
     {
         public string Mbid { get; set; }
@@ -136,6 +150,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
         // As Lidarr's monitored artists and albums: its songs are brought in by themselves.
         public bool Monitored { get; set; }
+
+        // Spotify's "This Is <artist>" of a followed artist, synced by the plugin (not picked in the list).
+        public bool ThisIs { get; set; }
 
         // How the tracks were read: an older copy is read again although unchanged on Spotify.
         public int ReadVersion { get; set; }

@@ -52,7 +52,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public IEnumerable<KeyValuePair<string, string>> JellyfinPathMappings { get; set; }
 
         [FieldDefinition(4, Label = "Delete Removed Songs", Type = FieldType.Checkbox,
-            HelpText = "When a song leaves the playlists, delete its file if Add brought it in (not when its album is monitored, another playlist has the song, or the file was in your library before), and remove the albums and artists Add brought in that no playlist needs any more (unless monitored or with files).")]
+            HelpText = "When a song leaves the playlists, delete its file if a playlist search brought it in (not when its album is monitored, another playlist has the song, or the file was in your library before), and remove the albums and artists added for playlist songs that no playlist needs any more (unless monitored or with files).")]
         public bool DeleteRemovedSongs { get; set; }
 
         [FieldDefinition(5, Label = "Check Spotify Every", Type = FieldType.Number, Unit = "hours",

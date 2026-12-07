@@ -34,8 +34,8 @@ artist name, the Albums view by artist and title. **Enter** searches for new mus
 
 Right of Lidarr's search box on the artist page, the Albums view and Wanted: hide albums that are
 **Unmonitored**, **On the rules pick** (★), have **Auto Release on**, have **All tracks downloaded**, or
-are **Playlist-only** (in Lidarr only for playlist songs: added by Add, or without files by an artist Add
-added, and not monitored; shown once there are such albums).
+are **Playlist-only** (in Lidarr only for playlist songs: added for a playlist song, or without files by an artist
+added that way, and not monitored; shown once there are such albums).
 On the Library's artist list, Unmonitored switches Lidarr's filter to Monitored Only. One setting for
 all pages, saved in the browser.
 
@@ -134,14 +134,14 @@ Otherwise they stay in the queue as *Import failed*; use Manual Import.
 ## Playlists
 
 Lidarr's own Spotify Playlists list adds the whole album of every song. This one works song by song.
-It shows where each song stands, adds the albums of missing songs to Lidarr without monitoring them, and
+It shows where each song stands, adds the albums of missing songs to Lidarr without monitoring them,
 downloads single songs, and keeps Jellyfin playlists of the songs you have.
 
 ### Setting up
 
 **Settings → Import Lists → + → Spotify Playlists (AlbumManager)**, with *Enable Automatic Add* on
 (that lets Lidarr sync it; a sync never adds artists or albums by itself). Its **Root Folder**, **Quality
-Profile**, **Metadata Profile** and **Tags** are used for what **Add** brings in; *Monitor* and *Search*
+Profile**, **Metadata Profile** and **Tags** are used for what a search adds; *Monitor* and *Search*
 are not (nothing is monitored or searched). Turn off any of Lidarr's own Spotify Playlists lists for the
 same playlists.
 
@@ -160,11 +160,12 @@ by that artist, "feat. …" left off) or
 everything not downloaded) on a playlist's page. The page follows imports, deletions and renames.
 
 The bookmark in front of a playlist's name is its **monitored** flag (off at first). A monitored
-playlist brings its songs in by itself, new ones too: after each sync and library change, **Add** runs
-for those not in Lidarr and **Search** for the missing ones, each song at most once a day. Albums and
+playlist brings its songs in by itself, new ones too: after each sync and library change, it searches the
+songs that are missing or not in Lidarr, each at most once a day. Albums and
 artists stay unmonitored in Lidarr.
 
-**Add** (per song) and **Add Missing** (the whole playlist) bring the songs that aren't in Lidarr in:
+**Automatic search** (per song) and **Search Missing** (the whole playlist) first add what isn't in
+Lidarr yet:
 - the song's album, unmonitored, as a manual addition (a refresh never removes it, even a single your
   metadata profile leaves out);
 - its artist if new: unmonitored, new albums not monitored, tagged `playlist`, with Lidarr's **None**
@@ -176,20 +177,26 @@ artists stay unmonitored in Lidarr.
 - once Lidarr has refreshed the artist, an added album whose selected release lacks the song is moved to
   a release that has it (its Auto Release turns off unless that is the rules' pick).
 
-When no album with the song is found, it says **no album match** (Add is offered again after a
-week).
+When no album with the song is found, it says **no album match** (the automatic search is offered
+again after a week).
 
 **Classical songs** (a composer and performers, a title or album that reads like a classical work) are
 filed under the composer, not under whoever recorded them. The composer's tracks match by catalogue
 number or by the words of the piece's name, in any performance of a similar length (within a quarter).
 
-The songs then show as **Missing**. When the album has the song only in another version (another
-length), the page says so. Add runs as a Lidarr task (System → Tasks); nothing is searched.
+**Other forms** count when the song isn't there as Spotify has it: another mix or edit, a live or
+remix version, up to twice or half as long (not karaoke, instrumental, a cappella or cover versions,
+and not for classical pieces or among Various Artists). A file in the library in another form shows as
+**Downloaded**; one on Spotify's album without a file is **Missing** and downloaded as it is; slskd
+files and albums of another form are taken only when none fits exactly. The page marks such songs
+**(other version)**.
 
-**Automatic search** (per song) and **Search Missing** download the **Missing** songs:
+The songs then show as **Missing**. Adding runs as a Lidarr task (System → Tasks).
+
+Then the songs are downloaded:
 - first the single file from slskd, through Tubifarry's slskd download client (its address and API
-  key): the file name must have the title, the path the artist, the same version (remix, live…) and
-  about the same length, in a quality the artist's profile allows; up to three sources are tried, and
+  key): the file name must have the title, the path the artist, preferably the same version (remix,
+  live…) and about the same length, in a quality the artist's profile allows; up to three sources are tried, and
   the file is imported onto the song's track. When a search for artist and title brings no usable
   file (Soulseek returns nothing for some), it searches the artist alone, then (compilations) the
   album, then the title alone. Files from a compilation's folder may leave the artist out when their
@@ -204,11 +211,12 @@ Each song shows its state (queued, searching, downloading, importing, album sear
 saves to a folder Lidarr sees under another path? Add a Remote Path Mapping (Settings → Download
 Clients).
 
-When a song leaves the playlists (or a playlist is taken out of the list), its file is deleted if Add
-brought it in: the album is unmonitored and was added by Add, or its artist was. Files stay when the
-album is monitored, another playlist has the song, or the file was in your library before. A playlist
-that suddenly reads without songs deletes nothing. Albums and artists Add brought in are removed from
-Lidarr too once no playlist song needs them, unless they are monitored or have files. **Delete Removed
+When a song leaves the playlists (or a playlist is taken out of the list), its file is deleted if a
+playlist search brought it in: the album is unmonitored and was added for a playlist song, or its artist was. Files stay when the
+album is monitored, saved on Spotify or by a followed artist (see below), another playlist has the song,
+or the file was in your library before. A playlist that suddenly reads without songs deletes nothing.
+Albums and artists added for playlist songs are removed from Lidarr too once no playlist song needs them, unless
+they are monitored or have files. **Delete Removed
 Songs** in the list's settings turns both off.
 
 Each song that isn't downloaded has two buttons:
@@ -233,10 +241,39 @@ when the playlist is no longer synced. Jellyfin only, not Emby. In the list's se
 Jellyfin sees the music under another path than Lidarr. Turn on the connection's *Update Library* so new
 files reach Jellyfin right away.
 
-Songs that are in Lidarr only for playlists (on disk, in a playlist, and neither their album nor
-their artist monitored) get the Jellyfin tag `playlist-only`, as do the albums, artists and album
-artists whose songs are all such songs. Filter for it in Jellyfin's music library (Filter → Tags). Monitoring the album or artist removes the tag, at
-the latest at the next sync. The tag belongs to the plugin: it is removed from everything else.
+### Saved albums, followed artists and Jellyfin tags
+
+Songs get Jellyfin tags that say where they come from, every one that applies (one prefix, so they sort together):
+
+| Tag | Song |
+| --- | --- |
+| `spotify-playlist` | is in a synced playlist |
+| `spotify-album` | is on an album in Lidarr's **Spotify Saved Albums** list |
+| `spotify-artist` | is by an artist in Lidarr's **Spotify Followed Artists** list |
+
+Albums and artists carry their songs' tags, but only a followed artist gets `spotify-artist` (not others
+named on their songs), and only album artists get `spotify-album`. These tags (and `playlist-only` of
+earlier versions) belong to the plugin: it removes them from everything else.
+
+For saved albums and followed artists, add Lidarr's own **Spotify Saved Albums** and **Spotify Followed
+Artists** lists (Settings → Import Lists), with *Enable Automatic Add* on; they add the music to Lidarr as
+usual. After Lidarr syncs them the plugin reads them too, with the same sign-in. Saved albums and followed
+artists are wanted whole: playlist cleanup never deletes their files or removes them, and a followed
+artist that a playlist song had brought in gets the followed list's metadata profile, so their albums come in.
+An album Lidarr's Spotify lookup doesn't know counts when the
+library has it under the same artist and title, a soundtrack also under another artist. Tagging needs the
+playlist list and the Jellyfin connection.
+
+Spotify's own "This Is <artist>" playlist of each followed artist is looked for (searched for on Spotify;
+artists without one are tried again after a month) and synced like the picked playlists, with a Jellyfin
+playlist of the songs you have, tagged `spotify-this-is`. Nothing is downloaded for them and they are
+listed apart on the Playlists page, which also keeps them out of Wanted. An artist you stop following loses
+theirs.
+
+With the [Hide Tagged](https://github.com/gigax2/AlbumManager/tree/main/jellyfin) Jellyfin plugin
+(1.0.5.0 or newer), Jellyfin's artist pages then show followed artists, the Albums page saved albums, and
+music that is only in a playlist is found under Playlists. Music with none of the tags is shown
+everywhere. The plugin also adds an artist's "This Is" playlist to the artist's albums in apps like Finamp.
 
 The playlists are kept in `albummanager/playlists.json` in Lidarr's app data folder (not part of
 Lidarr's backup).

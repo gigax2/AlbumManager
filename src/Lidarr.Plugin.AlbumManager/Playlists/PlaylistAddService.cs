@@ -13,7 +13,7 @@ using NzbDrone.Core.Tags;
 
 namespace Lidarr.Plugin.AlbumManager.Playlists
 {
-    // Playlists page → Add / Add Missing: the albums (and artists) of playlist songs that aren't in Lidarr.
+    // Before a playlist song's search: the albums (and artists) of playlist songs that aren't in Lidarr.
     public class AddPlaylistSongsCommand : Command
     {
         // The playlist (Spotify id); TrackIds: its songs to add (Spotify ids), empty: all that can be.
@@ -416,6 +416,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             var tracks = all.ToLookup(t => t.AlbumReleaseId);
             int Has(AlbumRelease r) => songs.Count(s => tracks[r.Id].Any(t => PlaylistResolver.SameSong(s, t)));
 
+            int HasAnyForm(AlbumRelease r) => songs.Count(s => tracks[r.Id].Any(t => PlaylistResolver.Matches(s, t)));
+
             var current = releases.FirstOrDefault(r => r.Monitored);
             if (current != null && Has(current) == songs.Count)
             {
@@ -423,11 +425,12 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             }
 
             var best = releases.OrderByDescending(Has)
+                .ThenByDescending(HasAnyForm)
                 .ThenByDescending(r => r == current)
                 .ThenByDescending(r => string.Equals(r.Status, "Official", StringComparison.OrdinalIgnoreCase))
                 .ThenBy(r => r.TrackCount)
                 .First();
-            if (best == current || Has(best) == 0)
+            if (best == current || HasAnyForm(best) == 0)
             {
                 return;
             }
