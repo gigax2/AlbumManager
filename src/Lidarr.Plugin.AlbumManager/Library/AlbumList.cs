@@ -113,6 +113,8 @@ namespace Lidarr.Plugin.AlbumManager.Library
             }
 
             var check = rules.Check(albums, artists, releasesByAlbum, ReleaseRulesService.TrackFileCounts(statistics));
+            var playlistOnly = Resolve<Playlists.IPlaylistService>(services).PlaylistOnlyAlbums(albums, artistByMetadata,
+                id => albumStatistics.TryGetValue(id, out var stat) ? stat.TrackFileCount : 0);
 
             using var stream = new MemoryStream();
             using (var writer = new Utf8JsonWriter(stream))
@@ -122,6 +124,8 @@ namespace Lidarr.Plugin.AlbumManager.Library
                 JsonSerializer.Serialize(writer, resources, Json);
                 writer.WritePropertyName("check");
                 JsonSerializer.Serialize(writer, check, checkJson);
+                writer.WritePropertyName("playlistOnly");
+                JsonSerializer.Serialize(writer, playlistOnly.OrderBy(id => id).ToList());
                 writer.WriteEndObject();
             }
 

@@ -355,6 +355,256 @@ namespace Lidarr.Plugin.AlbumManager
 
                     payload = ImportFit.Check(_services.GetRequiredService<NzbDrone.Core.Music.ITrackService>(), fitRequest);
                     break;
+
+                // Library → Playlists (Playlists/PlaylistService).
+                case "playlists" when !post:
+                    payload = _services.GetRequiredService<Playlists.IPlaylistService>().Overview();
+                    break;
+
+                case "playlist" when !post:
+                    var playlist = _services.GetRequiredService<Playlists.IPlaylistService>().Detail(context.Request.Query["id"].ToString());
+                    if (playlist == null)
+                    {
+                        context.Response.StatusCode = StatusCodes.Status404NotFound;
+                        return;
+                    }
+
+                    payload = playlist;
+                    break;
+
+                // Wanted → Playlist Songs (?kind=wanted), Activity → Queue (?kind=activity) and the
+                // playlist markers on Lidarr's pages (?kind=library).
+                case "playlist-status" when !post:
+                    payload = _services.GetRequiredService<Playlists.IPlaylistService>().SearchStatus();
+                    break;
+
+                case "playlist-songs" when !post:
+                    payload = _services.GetRequiredService<Playlists.IPlaylistService>().Songs(context.Request.Query["kind"].ToString());
+                    break;
+
+                // Activity → Queue → Remove Selected, for playlist songs.
+                case "playlist-searches-remove" when post:
+                    PlaylistRemoveRequest removeRequest;
+                    try
+                    {
+                        removeRequest = await JsonSerializer.DeserializeAsync<PlaylistRemoveRequest>(context.Request.Body, Json);
+                    }
+                    catch (JsonException)
+                    {
+                        removeRequest = null;
+                    }
+
+                    if (removeRequest?.TrackIds == null)
+                    {
+                        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                        return;
+                    }
+
+                    _services.GetRequiredService<Playlists.IPlaylistSearchService>().Remove(removeRequest.TrackIds);
+                    payload = new { ok = true };
+                    break;
+
+                // Link… on the playlists page: the downloaded tracks to choose from.
+                case "playlist-link-files" when !post:
+                    payload = new
+                    {
+                        files = _services.GetRequiredService<Playlists.IPlaylistService>()
+                            .LinkFiles(context.Request.Query["id"].ToString(), context.Request.Query["q"].ToString())
+                    };
+                    break;
+
+                // The playlist's monitored toggle.
+                case "playlist-monitor" when post:
+                    Playlists.PlaylistMonitorRequest monitorRequest;
+                    try
+                    {
+                        monitorRequest = await JsonSerializer.DeserializeAsync<Playlists.PlaylistMonitorRequest>(context.Request.Body, Json);
+                    }
+                    catch (JsonException)
+                    {
+                        monitorRequest = null;
+                    }
+
+                    if (monitorRequest?.SpotifyId == null)
+                    {
+                        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                        return;
+                    }
+
+                    _services.GetRequiredService<Playlists.IPlaylistService>().Monitor(monitorRequest.SpotifyId, monitorRequest.Monitored);
+                    payload = new { ok = true };
+                    break;
+
+                // Playlists page → a playlist → Delete: what to do with its files.
+                case "playlist-delete" when post:
+                    Playlists.PlaylistDeleteRequest deleteRequest;
+                    try
+                    {
+                        deleteRequest = await JsonSerializer.DeserializeAsync<Playlists.PlaylistDeleteRequest>(context.Request.Body, Json);
+                    }
+                    catch (JsonException)
+                    {
+                        deleteRequest = null;
+                    }
+
+                    if (deleteRequest?.SpotifyId == null)
+                    {
+                        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                        return;
+                    }
+
+                    _services.GetRequiredService<Playlists.IPlaylistService>().ChooseDelete(deleteRequest);
+                    payload = new { ok = true };
+                    break;
+
+                // Playlists page → a playlist → Edit.
+                case "playlist-edit" when post:
+                    Playlists.PlaylistEditRequest editRequest;
+                    try
+                    {
+                        editRequest = await JsonSerializer.DeserializeAsync<Playlists.PlaylistEditRequest>(context.Request.Body, Json);
+                    }
+                    catch (JsonException)
+                    {
+                        editRequest = null;
+                    }
+
+                    if (editRequest?.SpotifyId == null)
+                    {
+                        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                        return;
+                    }
+
+                    _services.GetRequiredService<Playlists.IPlaylistService>().Edit(editRequest);
+                    payload = new { ok = true };
+                    break;
+
+                // Find album… on the playlists page: albums with their tracks.
+                case "playlist-albums" when !post:
+                    try
+                    {
+                        payload = new
+                        {
+                            albums = _services.GetRequiredService<Playlists.IPlaylistService>()
+                                .FindAlbums(context.Request.Query["id"].ToString(), context.Request.Query["q"].ToString())
+                        };
+                    }
+                    catch (Exception ex)
+                    {
+                        NLog.LogManager.GetCurrentClassLogger().Warn(ex, "Playlists: searching albums failed");
+                        context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+                        context.Response.ContentType = "application/json; charset=utf-8";
+                        await context.Response.WriteAsync(JsonSerializer.Serialize(new { error = ex.Message }, Json));
+                        return;
+                    }
+
+                    break;
+
+                // Find album…: this track is the song.
+                case "playlist-pick" when post:
+                    Playlists.PlaylistPickRequest pickRequest;
+                    try
+                    {
+                        pickRequest = await JsonSerializer.DeserializeAsync<Playlists.PlaylistPickRequest>(context.Request.Body, Json);
+                    }
+                    catch (JsonException)
+                    {
+                        pickRequest = null;
+                    }
+
+                    if (pickRequest?.SpotifyId == null || pickRequest.AlbumMbid == null || pickRequest.RecordingId == null)
+                    {
+                        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                        return;
+                    }
+
+                    try
+                    {
+                        _services.GetRequiredService<Playlists.IPlaylistService>().Pick(pickRequest);
+                        payload = new { ok = true };
+                    }
+                    catch (Exception ex)
+                    {
+                        NLog.LogManager.GetCurrentClassLogger().Warn(ex, "Playlists: picking a track failed");
+                        context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+                        context.Response.ContentType = "application/json; charset=utf-8";
+                        await context.Response.WriteAsync(JsonSerializer.Serialize(new { error = ex.Message }, Json));
+                        return;
+                    }
+
+                    break;
+
+                // Link… on the playlists page.
+                case "playlist-link" when post:
+                    Playlists.PlaylistLinkRequest linkRequest;
+                    try
+                    {
+                        linkRequest = await JsonSerializer.DeserializeAsync<Playlists.PlaylistLinkRequest>(context.Request.Body, Json);
+                    }
+                    catch (JsonException)
+                    {
+                        linkRequest = null;
+                    }
+
+                    if (linkRequest?.SpotifyId == null)
+                    {
+                        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                        return;
+                    }
+
+                    try
+                    {
+                        _services.GetRequiredService<Playlists.IPlaylistService>().Link(linkRequest);
+                        payload = new { ok = true };
+                    }
+                    catch (Exception ex)
+                    {
+                        NLog.LogManager.GetCurrentClassLogger().Warn(ex, "Playlists: linking a song failed");
+                        context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+                        context.Response.ContentType = "application/json; charset=utf-8";
+                        await context.Response.WriteAsync(JsonSerializer.Serialize(new { error = ex.Message }, Json));
+                        return;
+                    }
+
+                    break;
+
+                // Sync: Lidarr's Import List Sync for our lists (all, or { listId }).
+                case "playlists-sync" when post:
+                    PlaylistSyncRequest syncRequest;
+                    try
+                    {
+                        syncRequest = await JsonSerializer.DeserializeAsync<PlaylistSyncRequest>(context.Request.Body, Json);
+                    }
+                    catch (JsonException)
+                    {
+                        syncRequest = null;
+                    }
+
+                    payload = new { commandIds = _services.GetRequiredService<Playlists.IPlaylistService>().SyncLists(syncRequest?.ListId) };
+                    break;
+
+                // Refresh → confirmed: the empty root folders really are empty.
+                case "playlists-forget-files" when post:
+                    _services.GetRequiredService<Playlists.IPlaylistService>().ForgetFiles();
+                    payload = new { ok = true };
+                    break;
+
+                // Look at the library and update Jellyfin now; runs in the background.
+                case "playlists-refresh" when post:
+                    var playlists = _services.GetRequiredService<Playlists.IPlaylistService>();
+                    _ = Task.Run(() =>
+                    {
+                        try
+                        {
+                            playlists.Refresh();
+                        }
+                        catch (Exception ex)
+                        {
+                            NLog.LogManager.GetCurrentClassLogger().Error(ex, "Playlists: refresh failed");
+                        }
+                    });
+                    payload = new { ok = true, unscannedFolders = playlists.UnscannedFolders() };
+                    break;
                 default:
                     context.Response.StatusCode = StatusCodes.Status404NotFound;
                     return;
@@ -416,7 +666,7 @@ namespace Lidarr.Plugin.AlbumManager
                 List<NzbDrone.Core.Music.Album> albums = null;
                 if (int.TryParse(context.Request.Query["albumId"], out var albumId))
                 {
-                    albums = albumService.GetAlbums(new List<int> { albumId });
+                    albums = albumService.ExistingAlbums(new[] { albumId });
                 }
                 else if (int.TryParse(context.Request.Query["artistId"], out var artistId))
                 {
@@ -433,6 +683,16 @@ namespace Lidarr.Plugin.AlbumManager
                 // Never block the search itself.
                 NLog.LogManager.GetCurrentClassLogger().Error(ex, "Release rules: could not apply them before an interactive search");
             }
+        }
+
+        private sealed class PlaylistRemoveRequest
+        {
+            public List<string> TrackIds { get; set; }
+        }
+
+        private sealed class PlaylistSyncRequest
+        {
+            public int? ListId { get; set; }
         }
 
         private sealed class SetManagedRequest
