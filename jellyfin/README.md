@@ -1,19 +1,32 @@
 # Hide Tagged (Jellyfin plugin)
 
-Hides entries from the **Albums**, **Album Artists** and **Artists** pages when they carry one of the
-tags you list (default `playlist-only`). Built for Jellyfin 12.4.
+Decides by tags what the **Albums**, **Album Artists** and **Artists** pages show. Built for Jellyfin 12.4.
 
-## What is hidden
+Made to go with AlbumManager's Spotify playlists, which tag music by how it came: `spotify-playlist` (in
+a playlist), `spotify-album` (a saved album), `spotify-artist` (a followed artist). A song or album may
+have several. The result: the artist pages show followed artists, the Albums page saved albums, and what
+is only in a playlist is found under Playlists.
 
-- An album with one of the tags, or whose songs all have one (not necessarily the same one).
-- An artist whose songs and albums are all hidden this way. On the Album Artists page only what lists
-  them as album artist counts. An artist's own tag counts only for an artist without songs or albums,
-  because Jellyfin can give an artist the tags of its albums; a setting makes the tag always count.
+## What is shown
+
+- **Albums** page: an album with a song that has the album tag, or a song with none of the tags.
+- **Artists** and **Album Artists** pages: an artist who has the artist tag and is the album artist of a song
+  with it, and anyone with a song with none of the tags. On the Album Artists page only what lists them as album artist counts.
+- Music with none of the tags is shown everywhere. An artist's own tags alone decide only for an artist
+  without songs or albums, because Jellyfin can give an artist the tags of its albums.
 
 Not changed: songs, playlists, search, favourites, an artist's own page, and a page filtered by one of the
-tags (Filter → Tags shows the hidden albums again). Requests made with an API key see everything, so other
-programs are not affected. It applies to all users, in the web client and in apps that load these pages
-through the same requests.
+tags (Filter → Tags shows what has it). Requests made with an API key see everything, so other programs are
+not affected. It applies to all users, in the web client and in apps that load these pages through the same
+requests.
+
+## "This Is" playlists
+
+AlbumManager syncs Spotify's "This Is <artist>" playlist of each followed artist as a Jellyfin playlist and
+tags it `spotify-this-is`. Such a playlist is added to the top of the album list of the artist it is named
+after, in apps that load the list of an artist's albums as Finamp does (the Albums section of its artist
+page). Opening it plays the playlist. The web client's artist page is not changed. Set the tag in the
+settings; empty turns this off.
 
 ## Apps
 
@@ -31,12 +44,15 @@ By hand: take `HideTagged-jellyfin-<version>.zip` from the
 [releases](https://github.com/gigax2/AlbumManager/releases), unpack it into
 `<jellyfin config>/plugins/HideTagged_<version>/` and restart Jellyfin.
 
-Settings: Dashboard → Plugins → Hide Tagged (tags, one per line, and which pages).
+Settings: Dashboard → Plugins → Hide Tagged (the album tag, the artist tag, other tags, and which pages).
+
+Up to 1.0.4.0 the plugin had one list of tags that hid (`playlist-only`); 1.0.5.0 starts with the settings
+above, and goes with the AlbumManager version that writes these tags.
 
 ## Build
 
 `./build.sh` writes `dist/Jellyfin.Plugin.HideTagged.dll`. To release, push a tag like
-`jellyfin-v1.0.5.0`: GitHub builds it, publishes the release and adds it to `manifest.json` on `main`.
+`jellyfin-v1.0.6.0`: GitHub builds it, publishes the release and adds it to `manifest.json` on `main`.
 
 ## Limits
 

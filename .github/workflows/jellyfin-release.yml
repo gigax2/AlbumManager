@@ -33,7 +33,7 @@ jobs:
           name: Hide Tagged (Jellyfin) ${{ env.VERSION }}
           make_latest: false
           body: |
-            **Jellyfin** plugin (not for Lidarr): hides albums and artists with certain tags from the Albums, Album Artists and Artists pages. For Jellyfin 12.4.
+            **Jellyfin** plugin (not for Lidarr): decides by tags which albums and artists the Albums, Album Artists and Artists pages show. For Jellyfin 12.4.
 
             Install: add `https://raw.githubusercontent.com/${{ github.repository }}/main/jellyfin/manifest.json` as a plugin repository in Jellyfin. See [jellyfin/README.md](https://github.com/${{ github.repository }}/blob/main/jellyfin/README.md).
 

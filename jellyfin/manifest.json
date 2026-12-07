@@ -2,8 +2,8 @@
   {
     "guid": "6f1b0a52-3f0e-4c6e-9a57-2b8f6d1c9e44",
     "name": "Hide Tagged",
-    "description": "Hides albums and artists with certain tags from the Albums, Album Artists and Artists pages.",
-    "overview": "Hides tagged albums and artists from the library pages.",
+    "description": "Decides by tags which albums and artists the Albums, Album Artists and Artists pages show.",
+    "overview": "Shows albums and artists on the library pages by their tags.",
     "owner": "gigax2",
     "category": "General",
     "versions": [
