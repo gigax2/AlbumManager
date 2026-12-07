@@ -22,8 +22,13 @@ namespace Lidarr.Plugin.AlbumManager
         // Loader reads urlBase from the page so it works behind a reverse proxy sub-path. data-repo: the
         // plugin's GitHub repository, for the release rules' "More Info" links (Lidarr points those at
         // its own wiki, built from the implementation name).
+        // Lidarr doesn't wait for the script, so its own page would show first: the page area stays
+        // hidden (html.av-loading) until the script has done its first pass, 5 seconds at most.
         private const string Loader =
-            "<script>(function(){var s=document.createElement('script');" +
+            "<style>html.av-loading [class*=\"Page-main-\"]{visibility:hidden}</style>" +
+            "<script>(function(){var d=document.documentElement,show=function(){d.classList.remove('av-loading')};" +
+            "d.classList.add('av-loading');setTimeout(show,5000);" +
+            "var s=document.createElement('script');s.onerror=show;" +
             "s.src=((window.Lidarr&&window.Lidarr.urlBase)||'')+'/albummanager/albummanager.js?v=" + "{VERSION}" + "';" +
             "s.setAttribute('data-repo',{REPO});" +
             "document.head.appendChild(s);})();</script>";

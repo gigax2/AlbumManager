@@ -62,8 +62,6 @@
   function loadPrefs() {
     var d = {
       view: 'artists', layout: 'posters', sortKey: 'artist', sortDir: 'asc', filter: 'all', type: 'any', size: 'medium',
-      // Artist page search behaviour (Options menu); off = Lidarr's own.
-      artistSearchPerAlbum: false, artistInteractivePicker: false,
       // Activity → History: Lidarr's list (one row per track) instead of ours (one row per album and
       // event); ours is the default. Albums per page in ours.
       historyTracks: false, historyPageSize: 20,
@@ -80,8 +78,6 @@
       var s = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}');
       for (var k in s) if (Object.prototype.hasOwnProperty.call(d, k)) d[k] = s[k];
     } catch (e) { /* ignore */ }
-    d.artistSearchPerAlbum = d.artistSearchPerAlbum === true;
-    d.artistInteractivePicker = d.artistInteractivePicker === true;
     d.historyTracks = d.historyTracks === true;
     var perPage = Math.round(Number(d.historyPageSize));
     d.historyPageSize = perPage >= 1 && perPage <= 250 ? perPage : 20;
@@ -166,7 +162,9 @@
     if (!classMap[name]) {
       var age = Date.now() - lastScan;
       var changed = document.styleSheets.length !== scannedSheets;
-      if (age > 10000 || (age > 1000 && changed)) scanStyles();
+      // While the page is held back for us (see sync), look often: it shows once the classes are found.
+      var starting = document.documentElement.classList.contains('av-loading');
+      if (age > 10000 || (age > 1000 && changed) || (starting && age > 50)) scanStyles();
       // A stylesheet came less than a second after the last scan: look again once that second is
       // over, even if nothing on the page changes by then.
       else if (changed && !clsRetry) clsRetry = setTimeout(function () { clsRetry = 0; schedule(); }, 1050 - age);
@@ -191,7 +189,7 @@
   // Our own nodes: never taken for Lidarr's (some carry its classes), and DOM changes inside them
   // don't need a sync.
   var OWN_NODES = '#av-root, #av-pl-root, .av-menu, .av-modal-bg, #av-toasts, .av-artist-rel, .av-artist-auto, .av-wanted-auto, ' +
-    '.av-relnote, .av-edit-proxy, .av-hdr, .av-hfilters, .av-rr-info, .av-mi, .av-mi-fit, .av-is, .av-is-files, .av-is-folder, .av-dl-ext, .av-ibadge, .av-auto-note, #av-hist, #av-hist-btn, #av-plq, .av-plq-remove, .av-side-child, .av-act-badge, .av-plm, .av-pl-del';
+    '.av-relnote, .av-edit-proxy, .av-hdr, .av-hfilters, .av-rr-info, .av-mi, .av-mi-fit, .av-is, .av-is-files, .av-is-folder, .av-dl-ext, .av-ibadge, .av-auto-note, #av-hist, #av-hist-btn, #av-plq, .av-plq-remove, .av-side-child, .av-act-badge, .av-plm, .av-pl-del, .av-pager, .av-artist-search';
 
   function notOurs(el) {
     return !el.closest(OWN_NODES);
@@ -962,6 +960,13 @@
     var hide = sidebar ? ':not(.' + sidebar + ')' : ':not(:first-child)';
     var css = [
       '.av-on > :not(#av-root)' + hide + '{display:none !important}',
+      // Page buttons under the artist list and our album list.
+      '.av-pager{display:flex;justify-content:center;align-items:center;gap:6px;padding:16px 0 8px}',
+      '.av-pg{background:none;border:0;padding:6px 8px;cursor:pointer;color:var(--textColor,#ccc);font-size:14px;display:flex;align-items:center}',
+      '.av-pg:hover:not(:disabled){color:var(--linkColor,#5d9cec)}',
+      '.av-pg:disabled{color:var(--disabledColor,#666);cursor:default}',
+      '.av-pg-num{min-width:64px;justify-content:center}',
+      '.av-pg-select{background:var(--inputBackgroundColor,#333);color:var(--textColor,#ccc);border:1px solid var(--inputBorderColor,#555);border-radius:4px;padding:3px 6px}',
       // Same sizing trick Lidarr uses (PageContentBody: flex 1 0 1px) so the body scrolls
       // instead of growing the page.
       // clip, not just hidden: a hidden overflow can still be scrolled (focus, scrollIntoView), which
@@ -1281,8 +1286,8 @@
 
   // Our toolbar borrows its SVG icons from Lidarr's own (hidden) Library toolbar, so they match
   // exactly. Found by icon name; by position as a fallback ([Update All, RSS Sync, Select Artists,
-  // Options] buttons, then [View, Sort, Filter] menu buttons).
-  var BORROW = { refresh: 'arrows-rotate', select: 'check', options: 'table-cells', view: 'eye', sort: 'sort', filter: 'filter' };
+  // Options] buttons, then [View, Sort, Filter] menu buttons). The search icon is our own.
+  var BORROW = { refresh: 'arrows-rotate', select: 'check', view: 'eye', sort: 'sort', filter: 'filter' };
 
   function borrowIcon(kind) {
     var toolbar = q('PageToolbar-toolbar');
@@ -1290,7 +1295,7 @@
     var buttons = qa('PageToolbarButton-toolbarButton', toolbar);
     var menus = qa('ToolbarMenuButton-menuButton', toolbar);
     var src = buttons.concat(menus).filter(function (b) { return iconOf(b) === BORROW[kind]; })[0] ||
-      { refresh: buttons[0], select: buttons[2], options: buttons[3], view: menus[0], sort: menus[1], filter: menus[2] }[kind];
+      { refresh: buttons[0], select: buttons[2], view: menus[0], sort: menus[1], filter: menus[2] }[kind];
     var svg = src && src.querySelector('svg');
     return svg ? svg.outerHTML : '';
   }
@@ -1301,7 +1306,7 @@
 
   function button(id, kind, label) {
     return '<a id="' + id + '" class="av-btn ' + cls('PageToolbarButton-toolbarButton') + '" data-icon="' + kind + '" title="' + esc(label) + '">' +
-      '<span class="av-icon">' + borrowIcon(kind) + '</span>' +
+      '<span class="av-icon">' + (kind === 'search' ? actionIcon(kind) : borrowIcon(kind)) + '</span>' +
       '<div class="' + cls('PageToolbarButton-labelContainer') + '"><div class="av-label ' + cls('PageToolbarButton-label') + '">' + esc(label) + '</div></div></a>';
   }
 
@@ -1321,7 +1326,7 @@
           '<div id="av-actions" hidden></div>' +
         '</div>' +
         '<div class="av-tb-section">' +
-          button('av-options', 'options', 'Options') +
+          button('av-search', 'search', 'Search Missing') +
           '<div class="av-sep"></div>' +
           button('av-view', 'view', 'View') +
           button('av-sort', 'sort', 'Sort') +
@@ -1337,7 +1342,7 @@
     root.querySelector('#av-view').addEventListener('click', function (e) { toggleMenu(e.currentTarget, viewMenu); });
     root.querySelector('#av-sort').addEventListener('click', function (e) { toggleMenu(e.currentTarget, sortMenu); });
     root.querySelector('#av-filter').addEventListener('click', function (e) { toggleMenu(e.currentTarget, filterMenu); });
-    root.querySelector('#av-options').addEventListener('click', function (e) { toggleMenu(e.currentTarget, optionsMenu); });
+    root.querySelector('#av-search').addEventListener('click', confirmSearchMissing);
 
     // In-app navigation for album/artist links; let modified clicks open new tabs normally.
     root.addEventListener('click', function (e) {
@@ -1432,8 +1437,14 @@
 
     plLibNeed();
     var list = visibleAlbums();
-    lastVisible = list;
-    pruneSelection(list);
+    // One page of them; another filter, sort or search starts at the first.
+    var key = [prefs.filter, prefs.type, prefs.sortKey, prefs.sortDir, headerSearch.term].join('|');
+    if (albumPage.key !== key) { albumPage.key = key; albumPage.page = 1; }
+    var pages = Math.max(1, Math.ceil(list.length / PAGE_SIZE));
+    albumPage.page = Math.min(albumPage.page, pages);
+    var shown = list.slice((albumPage.page - 1) * PAGE_SIZE, albumPage.page * PAGE_SIZE);
+    lastVisible = shown;
+    pruneSelection(shown);
     var w = SIZES[prefs.size];
     var html = [];
 
@@ -1443,10 +1454,10 @@
         ? 'No albums to show: ' + plural(hiddenCount.albums, 'album') + ' hidden by the Hide icons at the top.'
         : 'No albums match the current filter.') + '</div>');
     } else if (prefs.layout === 'table') {
-      html.push(renderTable(list));
+      html.push(renderTable(shown));
     } else {
       html.push('<div id="av-grid" style="grid-template-columns:repeat(auto-fill,' + w + 'px)">');
-      list.forEach(function (a) {
+      shown.forEach(function (a) {
         var st = stats(a);
         var kind = statusKind(a, st);
         var cover = coverUrl(a);
@@ -1485,6 +1496,7 @@
       html.push('</div>');
     }
 
+    if (pages > 1) html.push('<div class="av-pager" data-av-pager="albums">' + pagerHtml(albumPage.page, pages) + '</div>');
     html.push(renderFooter(list));
     renderActions();
     host.innerHTML = html.join('');
@@ -2402,15 +2414,51 @@
     return { label: label, selected: selected, onPick: onPick, extra: extra || '', tip: tip || '' };
   }
 
+  // Our View menu: the views and the poster size.
   function viewMenu() {
     var albums = prefs.view === 'albums';
-    return [
+    var items = [
       item('Artists', prefs.view === 'artists', function () { setView('artists'); }),
       'sep',
       'Albums',
       item('Posters', albums && prefs.layout === 'posters', function () { setView('albums', 'posters'); }),
       item('Table', albums && prefs.layout === 'table', function () { setView('albums', 'table'); })
     ];
+    if (prefs.layout === 'posters') {
+      items.push('sep', 'Poster size');
+      [['small', 'Small'], ['medium', 'Medium'], ['large', 'Large']].forEach(function (s) {
+        items.push(item(s[1], prefs.size === s[0], function () { prefs.size = s[0]; savePrefs(); renderContent(); }));
+      });
+    }
+    return items;
+  }
+
+  // Search Missing: every released, monitored album with missing tracks that the filter and search
+  // leave, on every page. Albums already in the download queue are left alone.
+  function confirmSearchMissing() {
+    if (!data.albums) return;
+    var now = Date.now();
+    var ids = visibleAlbums().filter(function (a) {
+      var t = releaseTime(a);
+      return a.monitored && !isComplete(stats(a)) && !data.queue[a.id] && !(t !== null && t > now);
+    }).map(function (a) { return a.id; });
+    if (!ids.length) {
+      toast('Nothing to search: no monitored album shown here is missing tracks.', 'ok');
+      return;
+    }
+    openDialog({
+      title: 'Search ' + plural(ids.length, 'missing album') + '?',
+      body: '<p>Searches every monitored album with missing tracks that matches the current filter and search, ' +
+        'on all pages. Albums already in the download queue or not released yet are skipped.</p>' +
+        '<p>Each album is searched on your indexers one after another, and what is found is downloaded.</p>',
+      foot: actionButton('cancel', 'Cancel', 'default') + actionButton('ok', 'Search', 'primary'),
+      onAction: function (act, dlg) {
+        dlg.close();
+        api('POST', '/command', { name: 'AlbumSearch', albumIds: ids })
+          .then(function () { toast('Search started for ' + plural(ids.length, 'album') + ' — see System → Tasks / Activity.', 'ok'); })
+          .catch(function (e) { toast('Could not start the search: ' + (e.message || e), 'error'); });
+      }
+    });
   }
 
   function sortMenu() {
@@ -2438,36 +2486,6 @@
         items.push(item(t, prefs.type === t, function () { prefs.type = t; savePrefs(); renderContent(); }));
       });
     }
-    return items;
-  }
-
-  var OPTION_TIPS = {
-    perAlbum: 'Lidarr\'s artist search looks only for the artist name, which on Soulseek mostly finds unrelated folders.\n' +
-      'On: search each monitored album that is missing tracks or below its cutoff, skipping albums in the download queue ' +
-      '(one indexer request per album).\nSaved in this browser.',
-    picker: 'Lidarr\'s artist Interactive Search also looks only for the artist name.\n' +
-      'On: choose an album first and open its Interactive Search. The artist-wide search stays available.\nSaved in this browser.'
-  };
-
-  function optionsMenu() {
-    var items = [];
-    if (prefs.layout === 'table') {
-      items.push('Sort by clicking a column header');
-    } else {
-      items.push('Poster size');
-      [['small', 'Small'], ['medium', 'Medium'], ['large', 'Large']].forEach(function (s) {
-        items.push(item(s[1], prefs.size === s[0], function () { prefs.size = s[0]; savePrefs(); renderContent(); }));
-      });
-    }
-    items.push('sep', 'Artist page');
-    items.push(item('Search Monitored: one search per album', prefs.artistSearchPerAlbum, function () {
-      prefs.artistSearchPerAlbum = !prefs.artistSearchPerAlbum;
-      savePrefs();
-    }, '', OPTION_TIPS.perAlbum));
-    items.push(item('Interactive Search: choose an album', prefs.artistInteractivePicker, function () {
-      prefs.artistInteractivePicker = !prefs.artistInteractivePicker;
-      savePrefs();
-    }, '', OPTION_TIPS.picker));
     return items;
   }
 
@@ -2830,6 +2848,233 @@
     }
   }
 
+  // ---- Pages of 100: our Albums view and Lidarr's artist list
+
+  var PAGE_SIZE = 100;
+  var albumPage = { page: 1, key: '', pick: false };
+  var artistPage = { page: 1, key: '', pick: false, memo: [], info: { ids: null, pages: 1, all: [] } };
+
+  // Lidarr's pager icons (Font Awesome): first, previous, next, last.
+  var PAGER_ICONS = {
+    first: 'M493.6 445c-11.2 5.3-24.5 3.6-34.1-4.4L288 297.7V416c0 12.4-7.2 23.7-18.4 29s-24.5 3.6-34.1-4.4L64 297.7V416c0 17.7-14.3 32-32 32S0 433.7 0 416V96C0 78.3 14.3 64 32 64s32 14.3 32 32v118.3L235.5 71.4c9.5-7.9 22.8-9.7 34.1-4.4S288 83.6 288 96v118.3L459.5 71.4c9.5-7.9 22.8-9.7 34.1-4.4S512 83.6 512 96v320c0 12.4-7.2 23.7-18.4 29z',
+    previous: 'M459.5 440.6c9.5 7.9 22.8 9.7 34.1 4.4s18.4-16.6 18.4-29V96c0-12.4-7.2-23.7-18.4-29s-24.5-3.6-34.1 4.4L288 214.3v83.4zM256 352V96c0-12.4-7.2-23.7-18.4-29s-24.5-3.6-34.1 4.4l-192 160C4.2 237.5 0 246.5 0 256s4.2 18.5 11.5 24.6l192 160c9.5 7.9 22.8 9.7 34.1 4.4s18.4-16.6 18.4-29v-64z',
+    next: 'M52.5 440.6c-9.5 7.9-22.8 9.7-34.1 4.4S0 428.4 0 416V96c0-12.4 7.2-23.7 18.4-29s24.5-3.6 34.1 4.4L224 214.3v83.4zM256 352V96c0-12.4 7.2-23.7 18.4-29s24.5-3.6 34.1 4.4l192 160c7.3 6.1 11.5 15.1 11.5 24.6s-4.2 18.5-11.5 24.6l-192 160c-9.5 7.9-22.8 9.7-34.1 4.4s-18.4-16.6-18.4-29v-64z',
+    last: 'M18.4 445c11.2 5.3 24.5 3.6 34.1-4.4L224 297.7V416c0 12.4 7.2 23.7 18.4 29s24.5 3.6 34.1-4.4L448 297.7V416c0 17.7 14.3 32 32 32s32-14.3 32-32V96c0-17.7-14.3-32-32-32s-32 14.3-32 32v118.3L276.5 71.4c-9.5-7.9-22.8-9.7-34.1-4.4S224 83.6 224 96v118.3L52.5 71.4c-9.5-7.9-22.8-9.7-34.1-4.4S0 83.6 0 96v320c0 12.4 7.2 23.7 18.4 29z'
+  };
+
+  // Like Lidarr's: first, previous, "page / pages" (a click turns it into a select), next, last.
+  function pagerHtml(page, pages, pick) {
+    var link = function (icon, to, label) {
+      var off = to < 1 || to > pages || to === page;
+      return '<button type="button" class="av-pg" title="' + label + '"' + (off ? ' disabled' : ' data-av-page="' + to + '"') + '>' +
+        '<svg viewBox="0 0 512 512" width="14" height="14"><path fill="currentColor" d="' + PAGER_ICONS[icon] + '"/></svg></button>';
+    };
+    var number = '<button type="button" class="av-pg av-pg-num" data-av-pagepick title="Go to page">' + page + ' / ' + pages + '</button>';
+    if (pick) {
+      var options = '';
+      for (var n = 1; n <= pages; n++) options += '<option value="' + n + '"' + (n === page ? ' selected' : '') + '>' + n + '</option>';
+      number = '<select class="av-pg-select" data-av-pageselect>' + options + '</select>';
+    }
+    return link('first', 1, 'First page') + link('previous', page - 1, 'Previous page') + number +
+      link('next', page + 1, 'Next page') + link('last', pages, 'Last page');
+  }
+
+  // Lidarr's filter conditions (its createClientSideCollectionSelector), to know which artists there
+  // are before one page of them is taken.
+  var FILTER_TYPES = {
+    contains: function (v, f) { return Array.isArray(v) ? v.indexOf(f) >= 0 : String(v).toLowerCase().indexOf(String(f).toLowerCase()) >= 0; },
+    notContains: function (v, f) { return !FILTER_TYPES.contains(v, f); },
+    equal: function (v, f) { return v === f; },
+    notEqual: function (v, f) { return v !== f; },
+    greaterThan: function (v, f) { return v > f; },
+    greaterThanOrEqual: function (v, f) { return v >= f; },
+    lessThan: function (v, f) { return v < f; },
+    lessThanOrEqual: function (v, f) { return v <= f; },
+    startsWith: function (v, f) { return String(v).toLowerCase().indexOf(String(f).toLowerCase()) === 0; },
+    notStartsWith: function (v, f) { return !FILTER_TYPES.startsWith(v, f); },
+    endsWith: function (v, f) { return String(v).toLowerCase().endsWith(String(f).toLowerCase()); },
+    notEndsWith: function (v, f) { return !FILTER_TYPES.endsWith(v, f); }
+  };
+
+  function passesFilters(item, filters, predicates) {
+    return filters.every(function (f) {
+      var type = f.type || 'equal';
+      var test;
+      if (predicates && Object.prototype.hasOwnProperty.call(predicates, f.key)) {
+        test = function (v) { return predicates[f.key](item, v, type); };
+      } else if (Object.prototype.hasOwnProperty.call(item, f.key) && FILTER_TYPES[type]) {
+        test = function (v) { return FILTER_TYPES[type](item[f.key], v); };
+      } else {
+        return false;
+      }
+      if (!Array.isArray(f.value)) return test(f.value);
+      return type === 'notContains' || type === 'notEqual' ? f.value.every(test) : f.value.some(test);
+    });
+  }
+
+  // The order of lodash's orderBy, which Lidarr sorts with (null, undefined and NaN go last).
+  function sortOrder(a, b) {
+    var rank = function (v) { return v === null ? 1 : v === undefined ? 2 : v !== v ? 3 : 0; };
+    var r = rank(a) - rank(b);
+    if (r || rank(a)) return r;
+    return a > b ? 1 : a < b ? -1 : 0;
+  }
+
+  // The artists Lidarr's filter leaves, in its sort order: all of them, the number of pages, and the
+  // ids of the page shown (null: there is only one). Worked out again only when something changed.
+  function artistPageInfo() {
+    var state = getLidarrStore().getState();
+    var index = state.artistIndex;
+    var items = state.artist.items;
+    var custom = (state.customFilters || {}).items || [];
+    var memo = [items, index, custom, artistPage.page, headerSearch.term];
+    if (memo.every(function (v, i) { return v === artistPage.memo[i]; })) return artistPage.info;
+    var selected = index.selectedFilterKey;
+    var filter = selected && (index.filters.find(function (f) { return f.key === selected; }) ||
+      custom.filter(function (f) { return f.id === selected; })[0]);
+    var conditions = (filter ? filter.filters : []).filter(function (f) { return f.key !== 'avPage'; });
+    var all = items.filter(function (item) { return passesFilters(item, conditions, index.filterPredicates); });
+    var key = [selected, index.sortKey, index.sortDirection, headerSearch.term].join('|');
+    if (artistPage.key && artistPage.key !== key) artistPage.page = 1;
+    artistPage.key = key;
+    var pages = Math.max(1, Math.ceil(all.length / PAGE_SIZE));
+    artistPage.page = Math.min(artistPage.page, pages);
+    var ids = null;
+    if (pages > 1) {
+      var sorts = [[index.sortKey, index.sortDirection]];
+      if (index.secondarySortKey && index.secondarySortDirection &&
+          (index.sortKey !== index.secondarySortKey || index.sortDirection !== index.secondarySortDirection)) {
+        sorts.push([index.secondarySortKey, index.secondarySortDirection]);
+      }
+      var value = function (item, sort) {
+        var by = (index.sortPredicates || {})[sort[0]];
+        return by ? by(item, sort[1]) : item[sort[0]];
+      };
+      var keyed = all.map(function (item) { return { id: item.id, by: sorts.map(function (sort) { return value(item, sort); }) }; });
+      keyed.sort(function (x, y) {
+        for (var i = 0; i < sorts.length; i++) {
+          var r = sortOrder(x.by[i], y.by[i]);
+          if (r) return sorts[i][1] === 'ascending' ? r : -r;
+        }
+        return 0;
+      });
+      ids = {};
+      keyed.slice((artistPage.page - 1) * PAGE_SIZE, artistPage.page * PAGE_SIZE).forEach(function (k) { ids[k.id] = true; });
+    }
+    artistPage.memo = [items, index, custom, artistPage.page, headerSearch.term];
+    artistPage.info = { ids: ids, pages: pages, all: all };
+    return artistPage.info;
+  }
+
+  // The pager under Lidarr's artist list (above its legend), and the legend's totals: Lidarr counts
+  // only the artists shown, so those of every page are written into it.
+  function decorateArtistPages() {
+    var own = document.querySelector('.av-pager[data-av-pager="artists"]');
+    var footer = isLibrary() && !isOurView() && document.querySelector('[class*="ArtistIndexFooter-footer"]');
+    var info = footer && artistFilters.applied && getLidarrStore() ? artistPageInfo() : null;
+    if (!info || info.pages < 2) {
+      if (own) own.remove();
+      return;
+    }
+    ensureStyle();
+    if (!own) {
+      own = document.createElement('div');
+      own.className = 'av-pager';
+      own.setAttribute('data-av-pager', 'artists');
+    }
+    if (own.nextSibling !== footer) footer.parentNode.insertBefore(own, footer);
+    var shownAs = artistPage.page + '/' + info.pages + (artistPage.pick ? '?' : '');
+    if (own.getAttribute('data-shown') !== shownAs) {
+      own.setAttribute('data-shown', shownAs);
+      own.innerHTML = pagerHtml(artistPage.page, info.pages, artistPage.pick);
+    }
+    writeArtistTotals(footer, info.all);
+  }
+
+  function writeArtistTotals(footer, all) {
+    var ended = 0, monitored = 0, tracks = 0, files = 0, size = 0;
+    all.forEach(function (a) {
+      var st = a.statistics || {};
+      if (a.status === 'ended') ended++;
+      if (a.monitored) monitored++;
+      tracks += st.trackCount || 0;
+      files += st.trackFileCount || 0;
+      size += st.sizeOnDisk || 0;
+    });
+    var unit = size ? Math.min(4, Math.floor(Math.log(size) / Math.log(1024))) : 0;
+    var totals = [all.length, ended, all.length - ended, monitored, all.length - monitored, tracks, files,
+      Math.round(size / Math.pow(1024, unit) * 10) / 10 + ' ' + ['B', 'KiB', 'MiB', 'GiB', 'TiB'][unit]];
+    var cells = footer.querySelectorAll('dd');
+    if (cells.length !== totals.length) return;
+    totals.forEach(function (total, i) {
+      // The text node itself is changed, so React can still update it.
+      var text = cells[i].firstChild;
+      if (text && text.nodeType === 3 && text.nodeValue !== String(total)) text.nodeValue = String(total);
+    });
+  }
+
+  function goToPage(where, page) {
+    var state = where === 'albums' ? albumPage : artistPage;
+    state.page = page;
+    state.pick = false;
+    if (where === 'albums') {
+      renderContent();
+      var body = document.getElementById('av-body');
+      if (body) body.scrollTop = 0;
+      return;
+    }
+    var pager = document.querySelector('.av-pager[data-av-pager="artists"]');
+    for (var el = pager && pager.parentNode; el; el = el.parentNode) if (el.scrollTop) el.scrollTop = 0;
+    window.scrollTo(0, 0);
+    applyArtistFilters();
+    schedule();
+  }
+
+  document.addEventListener('click', function (e) {
+    var el = e.target && e.target.closest && e.target.closest('.av-pager [data-av-page], .av-pager [data-av-pagepick]');
+    if (!el) return;
+    var pager = el.closest('.av-pager');
+    var where = pager.getAttribute('data-av-pager');
+    if (el.hasAttribute('data-av-page')) { goToPage(where, Number(el.getAttribute('data-av-page'))); return; }
+    var state = where === 'albums' ? albumPage : artistPage;
+    var pages = Number(el.textContent.split('/')[1]);
+    pager.innerHTML = pagerHtml(state.page, pages, true);
+    if (where === 'artists') { state.pick = true; pager.setAttribute('data-shown', state.page + '/' + pages + '?'); }
+    pager.querySelector('select').focus();
+  });
+
+  document.addEventListener('change', function (e) {
+    var sel = e.target;
+    if (!sel || !sel.matches || !sel.matches('[data-av-pageselect]')) return;
+    goToPage(sel.closest('.av-pager').getAttribute('data-av-pager'), Number(sel.value));
+  });
+
+  // Left without choosing: the number again.
+  document.addEventListener('focusout', function (e) {
+    var sel = e.target;
+    if (!sel || !sel.matches || !sel.matches('[data-av-pageselect]')) return;
+    setTimeout(function () {
+      var pager = sel.isConnected && sel.closest('.av-pager');
+      if (!pager) return;
+      artistPage.pick = false;
+      if (pager.getAttribute('data-av-pager') === 'albums') pager.innerHTML = pagerHtml(albumPage.page, sel.options.length);
+      else schedule();
+    }, 0);
+  });
+
+  // Lidarr's Update All / Update Filtered takes the artists shown: here, those of every page.
+  document.addEventListener('click', function (e) {
+    var btn = e.target && e.target.closest && e.target.closest('[class*="PageToolbarButton-toolbarButton"]');
+    if (!btn || !isLibrary() || isOurView() || !artistFilters.applied || !/^\s*update (all|filtered)\s*$/i.test(btn.textContent)) return;
+    var info = artistPageInfo();
+    if (info.pages < 2) return;
+    e.preventDefault();
+    e.stopPropagation();
+    api('POST', '/command', { name: 'RefreshArtist', artistIds: info.all.map(function (a) { return a.id; }) })
+      .then(function () { toast('Updating ' + plural(info.all.length, 'artist') + '.', 'ok'); })
+      .catch(function (err) { toast('Could not update the artists: ' + (err.message || err), 'error'); });
+  }, true);
+
   // ---- Lidarr's search box filters the Library
   //
   // On the Library, what is typed into the header's search box filters the list below: our Albums
@@ -2837,7 +3082,8 @@
   // Enter goes on to Add New with the words; Escape clears. Lidarr empties the box when it loses the
   // focus: that is kept from it while a filter is on.
 
-  var headerSearch = { term: '', timer: 0, original: null, state: '', releasing: false };
+  var headerSearch = { term: '', timer: 0, releasing: false };
+  var artistFilters = { original: null, applied: null, key: '', own: null };
 
   function plainText(s) {
     return String(s || '').normalize('NFKD').replace(/[\u0300-\u036f'’]/g, '').toLowerCase();
@@ -2856,37 +3102,49 @@
     return !!(el && el.tagName === 'INPUT' && el.closest('[class*="ArtistSearchInput-wrapper"]'));
   }
 
-  // Lidarr's artist list: a condition added to each of its filters (in memory only; the chosen filter
-  // stays), taken out again without a search.
-  function applyArtistSearch() {
+  // Lidarr's artist list: conditions added to each of its filters (in memory only; the chosen filter
+  // stays), for the search and for the pages.
+  function applyArtistFilters() {
     var want = headerSearch.term && isLibrary() && !isOurView() ? headerSearch.term : '';
-    if (!want && !headerSearch.original) return;
     var store = getLidarrStore();
     var state = store && store.getState();
     var index = state && state.artistIndex;
-    if (!index) return;
+    if (!index || !index.filters) return;
+    var paged = ((state.artist || {}).items || []).length > PAGE_SIZE;
     var set = function (values) { store.dispatch({ type: 'base/set', payload: Object.assign({ section: 'artistIndex' }, values) }); };
-    if (!want) {
-      var original = headerSearch.original;
-      headerSearch.original = null;
-      headerSearch.state = '';
+    if (!want && !paged) {
+      if (!artistFilters.original) return;
+      var original = artistFilters.original;
+      artistFilters.original = artistFilters.applied = null;
       set({ filters: original });
       return;
     }
-    var key = want + '|' + index.selectedFilterKey;
-    if (headerSearch.state === key) return;
-    headerSearch.state = key;
-    if (!headerSearch.original) headerSearch.original = index.filters;
-    var extra = { key: 'avSearch', value: want, type: 'equal' };
-    var filters = headerSearch.original.map(function (f) { return Object.assign({}, f, { filters: f.filters.concat(extra) }); });
-    // A filter of the user's own: stood in for under its id while searching.
-    if (!filters.some(function (f) { return f.key === index.selectedFilterKey; })) {
-      var own = ((state.customFilters || {}).items || []).filter(function (f) { return f.id === index.selectedFilterKey; })[0];
-      filters.push({ key: index.selectedFilterKey, label: own ? own.label : 'Search', filters: (own ? own.filters : []).concat(extra) });
+    var custom = (state.customFilters || {}).items || [];
+    var own = custom.filter(function (f) { return f.id === index.selectedFilterKey; })[0];
+    var key = [want, paged ? artistPage.page : 0, own ? own.id : ''].join('|');
+    if (index.filters === artistFilters.applied && key === artistFilters.key && own === artistFilters.own) return;
+    if (index.filters !== artistFilters.applied) artistFilters.original = index.filters;
+    var extra = [];
+    if (want) extra.push({ key: 'avSearch', value: want, type: 'equal' });
+    if (paged) extra.push({ key: 'avPage', value: 'page', type: 'equal' });
+    var add = function (f) { return Object.assign({}, f, { filters: f.filters.concat(extra) }); };
+    var filters = artistFilters.original.map(add);
+    // A filter of the user's own: stood in for under its id, found by Lidarr's lookup but not listed
+    // in its Filter menu a second time.
+    if (own) {
+      var standIn = [add({ key: own.id, label: own.label, filters: own.filters })];
+      filters.find = function (test) { return Array.prototype.find.call(this, test) || standIn.find(test); };
     }
     var predicates = Object.assign({}, index.filterPredicates, {
-      avSearch: function (artist, value) { return matchesSearch(artist.artistName, searchWords(value)); }
+      avSearch: function (artist, value) { return matchesSearch(artist.artistName, searchWords(value)); },
+      avPage: function (artist) {
+        var ids = artistPageInfo().ids;
+        return !ids || !!ids[artist.id];
+      }
     });
+    artistFilters.applied = filters;
+    artistFilters.key = key;
+    artistFilters.own = own;
     set({ filterPredicates: predicates, filters: filters });
   }
 
@@ -2894,7 +3152,7 @@
     if (term === headerSearch.term) return;
     headerSearch.term = term;
     document.documentElement.classList.toggle('av-searching', !!term);
-    applyArtistSearch();
+    applyArtistFilters();
     if (isOurView()) renderContent();
   }
 
@@ -2947,7 +3205,7 @@
         clearHeaderSearch();
       }
     }
-    applyArtistSearch();
+    applyArtistFilters();
   }
 
   // Selected release is the rules pick (and the server's check of downloaded files agrees).
@@ -4022,13 +4280,16 @@
     setTimeout(invalidate, 3000);
   }
 
-  // Artist page "Search Monitored" (Options → "Search Monitored: one search per album"): Lidarr runs
+  // Artist page "Search Monitored": Lidarr runs
   // one artist-wide search (just the artist name), which on Soulseek mostly finds unrelated folders.
   // Run an album search per album instead (the same search as Search Album), for the monitored albums
   // that need something: missing tracks or files below the quality cutoff (Lidarr doesn't upgrade past
-  // the cutoff), and not already in the download queue.
+  // the cutoff), and not already in the download queue. Lidarr's own search stays available as the
+  // "Search Artist" button next to it.
+  var bypassArtistSearch = false;
+
   document.addEventListener('click', function (e) {
-    if (!prefs.artistSearchPerAlbum || !e.target || !e.target.closest || !data.albums || !pathFid('artist')) return;
+    if (bypassArtistSearch || !e.target || !e.target.closest || !data.albums || !pathFid('artist')) return;
     var hit = toolbarHit(e.target);
     if (!hit || hit.role !== 'magnifying-glass#0') return;
     var monitored = artistAlbums(pathFid('artist')).filter(function (a) { return a.monitored; });
@@ -4051,12 +4312,12 @@
       return api('POST', '/command', { name: 'AlbumSearch', albumIds: albums.map(function (a) { return a.id; }) })
         .then(function () {
           toast('Searching ' + plural(albums.length, 'album') + ', one album search each.' + (skipped ? ' Skipped ' + skipped + '.' : '') +
-            ' Progress: System → Tasks. (Turn off in Albums → Options.)', 'ok');
+            ' Progress: System → Tasks.', 'ok');
         });
     }).catch(function (err) { toast('Could not start the search: ' + (err.message || err), 'error'); });
   }, true);
 
-  // Artist page "Interactive Search" (Options → "Interactive Search: choose an album"): Lidarr's
+  // Artist page "Interactive Search": Lidarr's
   // artist-wide interactive search also queries just the artist name. Offer the artist's albums
   // instead; each opens that album's own Interactive Search. The artist-wide search stays available
   // from the dialog.
@@ -4064,7 +4325,7 @@
   var openInteractive = null; // { fid, at }: open this album's Interactive Search once its page is there
 
   document.addEventListener('click', function (e) {
-    if (!prefs.artistInteractivePicker || bypassArtistInteractive || !e.target || !e.target.closest || !data.albums || !pathFid('artist')) return;
+    if (bypassArtistInteractive || !e.target || !e.target.closest || !data.albums || !pathFid('artist')) return;
     var hit = toolbarHit(e.target);
     if (!hit || hit.role !== 'user#0') return;
     var albums = artistAlbums(pathFid('artist'));
@@ -4097,7 +4358,7 @@
     openDialog({
       title: 'Interactive Search: which album?',
       body: '<p class="av-dlg-note">Lidarr\'s artist-wide search looks only for the artist name, which on Soulseek mostly finds ' +
-          'unrelated folders. Choose an album to search for it. (Turn off in Albums → Options.)</p>' +
+          'unrelated folders. Choose an album to search for it.</p>' +
         '<ul class="av-pick-list">' + rows + '</ul>',
       foot: actionButton('cancel', 'Cancel', 'default') + actionButton('artist', 'Whole Artist (artist name only)', 'default'),
       focus: ['[data-pick-album]:not([disabled])'],
@@ -4116,6 +4377,37 @@
         }
       }
     });
+  }
+
+  // Artist page: Lidarr's own search (the artist's name only), beside Search Monitored.
+  function decorateArtistSearch() {
+    var ours = document.querySelector('.av-artist-search');
+    var theirs = pathFid('artist') ? findToolbarButton('magnifying-glass#0') : null;
+    if (!theirs || !notOurs(theirs)) {
+      if (ours) ours.remove();
+      return;
+    }
+    if (!ours) {
+      ensureStyle();
+      ours = theirs.cloneNode(true);
+      ours.classList.add('av-artist-search');
+      // Copied while Lidarr's was greyed out (page still loading): never greyed out itself, the click
+      // looks at Lidarr's.
+      ours.removeAttribute('disabled');
+      Array.prototype.slice.call(ours.classList).forEach(function (c) { if (/isDisabled/.test(c)) ours.classList.remove(c); });
+      var svg = ours.querySelector('svg');
+      if (svg) svg.classList.remove('fa-spin');
+      setFirstText(ours, 'Search Artist');
+      ours.title = 'Lidarr\'s own search: the artist\'s name only';
+      ours.addEventListener('click', function (e) {
+        e.preventDefault();
+        var btn = findToolbarButton('magnifying-glass#0');
+        if (!btn || isDisabledBtn(btn)) return;
+        bypassArtistSearch = true;
+        try { btn.click(); } finally { bypassArtistSearch = false; }
+      });
+    }
+    if (ours.previousSibling !== theirs) theirs.parentNode.insertBefore(ours, theirs.nextSibling);
   }
 
   // After picking an album: open its Interactive Search once the album page's toolbar is there.
@@ -7091,8 +7383,8 @@
   }, true);
 
   var DECORATORS = [
-    ensureSidebarItem, injectViewMenuItem, decorateHeaderSearch, decorateArtistIndex,
-    decorateArtistPage, decorateArtistHeader,
+    ensureSidebarItem, injectViewMenuItem, decorateHeaderSearch, decorateArtistPages, decorateArtistIndex,
+    decorateArtistPage, decorateArtistHeader, decorateArtistSearch,
     decorateAlbumHeader, decorateAlbumTracks, decorateAlbumToolbar, openPendingInteractive,
     decorateEditRelease, decorateAutoSwitch, decorateManualImport, decorateInteractiveSearch,
     decorateWanted, decorateUnmapped, decorateHistory, decoratePlugins,
@@ -7113,6 +7405,8 @@
     } catch (e) {
       if (window.console) console.warn('[AlbumManager]', e);
     }
+    // Our changes are in place: show the page (the loader hid it, see AlbumManagerStartupFilter).
+    document.documentElement.classList.remove('av-loading');
   }
 
   // A release picker lost focus: apply the updates held back while it was open.
