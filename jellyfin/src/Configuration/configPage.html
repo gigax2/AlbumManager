@@ -2,21 +2,34 @@
 <html>
 <head><meta charset="utf-8"><title>Hide Tagged</title></head>
 <body>
-<div id="HideTaggedPage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-textarea,emby-button,emby-checkbox">
+<div id="HideTaggedPage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-textarea,emby-button,emby-checkbox">
   <div data-role="content">
     <div class="content-primary">
       <h2>Hide Tagged</h2>
       <form id="HideTaggedForm">
         <div class="inputContainer">
-          <label class="textareaLabel" for="Tags">Tags, one per line</label>
-          <textarea id="Tags" is="emby-textarea" class="textarea-mono" rows="4"></textarea>
-          <div class="fieldDescription">Hidden: an album with one of these tags or whose songs all have one, and an artist with nothing but such songs and albums. Songs, playlists and search are not changed, and filtering a page by one of the tags shows them. Empty: nothing is hidden.</div>
+          <label class="inputLabel" for="AlbumTag">Album tag</label>
+          <input id="AlbumTag" is="emby-input" type="text">
+          <div class="fieldDescription">Albums with songs of this tag are shown on the Albums page.</div>
+        </div>
+        <div class="inputContainer">
+          <label class="inputLabel" for="ArtistTag">Artist tag</label>
+          <input id="ArtistTag" is="emby-input" type="text">
+          <div class="fieldDescription">Album artists of songs with this tag are shown on the artist pages.</div>
+        </div>
+        <div class="inputContainer">
+          <label class="textareaLabel" for="OtherTags">Other tags, one per line</label>
+          <textarea id="OtherTags" is="emby-textarea" class="textarea-mono" rows="3"></textarea>
+          <div class="fieldDescription">Tags that belong on none of these pages. Music with none of all these tags is shown everywhere. Songs, playlists and search are not changed, and filtering a page by one of the tags shows what it has.</div>
+        </div>
+        <div class="inputContainer">
+          <label class="inputLabel" for="ThisIsTag">"This Is" playlist tag</label>
+          <input id="ThisIsTag" is="emby-input" type="text">
+          <div class="fieldDescription">A playlist with this tag, named "This Is" and an artist's name, is added to that artist's albums in apps such as Finamp. Empty: not done.</div>
         </div>
         <label class="checkboxContainer"><input id="HideAlbums" type="checkbox" is="emby-checkbox"><span>Hide on the Albums page</span></label>
         <label class="checkboxContainer"><input id="HideAlbumArtists" type="checkbox" is="emby-checkbox"><span>Hide on the Album Artists page</span></label>
         <label class="checkboxContainer"><input id="HideArtists" type="checkbox" is="emby-checkbox"><span>Hide on the Artists page</span></label>
-        <label class="checkboxContainer"><input id="ArtistTagHides" type="checkbox" is="emby-checkbox"><span>An artist's own tag hides it, whatever its songs</span></label>
-        <div class="fieldDescription">Off by default: Jellyfin can give an artist the tags of its albums, so one tagged album would hide the whole artist.</div>
         <button is="emby-button" type="submit" class="raised button-submit block"><span>Save</span></button>
       </form>
     </div>
@@ -24,12 +37,14 @@
   <script type="text/javascript">
     (function () {
       var id = '6f1b0a52-3f0e-4c6e-9a57-2b8f6d1c9e44';
-      var boxes = ['HideAlbums', 'HideAlbumArtists', 'HideArtists', 'ArtistTagHides'];
+      var boxes = ['HideAlbums', 'HideAlbumArtists', 'HideArtists'];
+      var fields = ['AlbumTag', 'ArtistTag', 'ThisIsTag'];
       var page = document.querySelector('#HideTaggedPage');
       page.addEventListener('pageshow', function () {
         Dashboard.showLoadingMsg();
         ApiClient.getPluginConfiguration(id).then(function (config) {
-          page.querySelector('#Tags').value = (config.Tags || []).join('\n');
+          page.querySelector('#OtherTags').value = (config.OtherTags || []).join('\n');
+          fields.forEach(function (f) { page.querySelector('#' + f).value = config[f] || ''; });
           boxes.forEach(function (b) { page.querySelector('#' + b).checked = config[b]; });
           Dashboard.hideLoadingMsg();
         });
@@ -38,7 +53,8 @@
         e.preventDefault();
         Dashboard.showLoadingMsg();
         ApiClient.getPluginConfiguration(id).then(function (config) {
-          config.Tags = page.querySelector('#Tags').value.split('\n').map(function (t) { return t.trim(); }).filter(Boolean);
+          config.OtherTags = page.querySelector('#OtherTags').value.split('\n').map(function (t) { return t.trim(); }).filter(Boolean);
+          fields.forEach(function (f) { config[f] = page.querySelector('#' + f).value.trim(); });
           boxes.forEach(function (b) { config[b] = page.querySelector('#' + b).checked; });
           ApiClient.updatePluginConfiguration(id, config).then(Dashboard.processPluginConfigurationUpdateResult);
         });

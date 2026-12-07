@@ -24,7 +24,7 @@ namespace Jellyfin.Plugin.HideTagged
 
         public override string Name => "Hide Tagged";
 
-        public override string Description => "Hides entries with certain tags from the Albums, Album Artists and Artists pages.";
+        public override string Description => "Decides by tags which albums and artists the Albums, Album Artists and Artists pages show.";
 
         public override Guid Id => new Guid("6f1b0a52-3f0e-4c6e-9a57-2b8f6d1c9e44");
 

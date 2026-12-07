@@ -5,16 +5,33 @@ using System.Linq;
 using System.Text;
 using System.Threading;
 using Jellyfin.Data.Enums;
+using Jellyfin.Plugin.HideTagged.Configuration;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Audio;
 using MediaBrowser.Controller.Library;
 
 namespace Jellyfin.Plugin.HideTagged
 {
-    // What the tags hide: an album that carries one of them or whose songs all do, and an artist whose songs and
-    // albums are all hidden that way. An artist's own tag only counts for an artist with neither, unless
-    // asked for: Jellyfin can give an artist the tags of its albums, even of one among many. Worked out
-    // from the whole library and kept until the library changes.
+    // The tags in force. A song or album with none of them is "untagged" and shown everywhere.
+    public sealed record TagRules(string Album, string Artist, string[] All)
+    {
+        public static TagRules Of(PluginConfiguration config)
+        {
+            var album = (config.AlbumTag ?? string.Empty).Trim();
+            var artist = (config.ArtistTag ?? string.Empty).Trim();
+            var all = (config.OtherTags ?? Array.Empty<string>()).Select(t => t.Trim()).Append(album).Append(artist)
+                .Where(t => t.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            return new TagRules(album, artist, all);
+        }
+
+        public string Key => string.Join("\n", All.Prepend(Artist).Prepend(Album));
+    }
+
+    // What the tags hide. The Albums page shows an album that has a song with the album tag or an untagged
+    // song. The artist pages show an artist who has an untagged song or album, or who has the artist tag and
+    // is the album artist of a song or album with it. An artist's own tag alone hides or shows only an
+    // artist without songs or albums: Jellyfin can give an artist the tags of its albums. Worked out from
+    // the whole library and kept until the library changes.
     public sealed class HiddenItems
     {
         private readonly ILibraryManager _library;
@@ -30,15 +47,14 @@ namespace Jellyfin.Plugin.HideTagged
             _library.ItemRemoved += Changed;
         }
 
-        public Snapshot For(IReadOnlyCollection<string> tags, bool artistTagHides)
+        public Snapshot For(TagRules rules)
         {
             lock (_lock)
             {
                 var version = Volatile.Read(ref _version);
-                if (_snapshot == null || _snapshot.Version != version || _snapshot.ArtistTagHides != artistTagHides ||
-                    !_snapshot.Tags.SequenceEqual(tags, StringComparer.OrdinalIgnoreCase))
+                if (_snapshot == null || _snapshot.Version != version || _snapshot.Rules != rules.Key)
                 {
-                    _snapshot = Build(tags.ToArray(), artistTagHides, version);
+                    _snapshot = Build(rules, version);
                 }
 
                 return _snapshot;
@@ -53,66 +69,89 @@ namespace Jellyfin.Plugin.HideTagged
             }
         }
 
-        private Snapshot Build(string[] tags, bool artistTagHides, int version)
+        private Snapshot Build(TagRules rules, int version)
         {
-            var wanted = new HashSet<string>(tags, StringComparer.OrdinalIgnoreCase);
-            bool Tagged(BaseItem item) => item.Tags.Any(wanted.Contains);
+            var all = new HashSet<string>(rules.All, StringComparer.OrdinalIgnoreCase);
+            bool Untagged(BaseItem item) => !item.Tags.Any(all.Contains);
+            static bool Has(BaseItem item, string tag) => item.Tags.Contains(tag, StringComparer.OrdinalIgnoreCase);
 
-            // Key -> true while every song seen so far carries one of the tags.
+            // Key -> whether something seen so far puts it on its page.
             var albums = new Dictionary<Guid, bool>();
             var artists = new Dictionary<string, bool>();
             var albumArtists = new Dictionary<string, bool>();
-            static void See<T>(Dictionary<T, bool> all, T key, bool tagged)
+            static void See<T>(Dictionary<T, bool> seen, T key, bool shown)
                 where T : notnull
-                => all[key] = tagged && (!all.TryGetValue(key, out var before) || before);
+                => seen[key] = shown || (seen.TryGetValue(key, out var before) && before);
+
+            // Artists whose own entry has the artist tag. Others named as album artist of such music (a
+            // followed artist's soundtrack filed under "Various Artists") don't come with it.
+            var entries = Items(BaseItemKind.MusicArtist);
+            var tagged = entries.Where(a => Has(a, rules.Artist)).Select(a => Key(a.Name)).ToHashSet();
+
+            // Per album, from its songs: whether one is untagged, one has the artist tag, and whom they name.
+            var songsOf = new Dictionary<Guid, AlbumSongs>();
 
             foreach (var song in Items(BaseItemKind.Audio).OfType<Audio>())
             {
-                var tagged = Tagged(song);
+                var untagged = Untagged(song);
+                var followed = Has(song, rules.Artist);
+                var names = song.Artists.Select(Key).ToList();
+                var albumNames = song.AlbumArtists.Select(Key).ToList();
                 if (song.AlbumEntity is MusicAlbum album)
                 {
-                    See(albums, album.Id, tagged);
+                    See(albums, album.Id, untagged || Has(song, rules.Album));
+                    if (!songsOf.TryGetValue(album.Id, out var of))
+                    {
+                        songsOf[album.Id] = of = new AlbumSongs();
+                    }
+
+                    of.Untagged |= untagged;
+                    of.Followed |= followed;
+                    of.Artists.UnionWith(names.Concat(albumNames));
+                    of.AlbumArtists.UnionWith(albumNames);
                 }
 
-                foreach (var name in song.Artists.Concat(song.AlbumArtists))
+                foreach (var name in names)
                 {
-                    See(artists, Key(name), tagged);
+                    See(artists, name, untagged);
                 }
 
-                foreach (var name in song.AlbumArtists)
+                foreach (var name in albumNames)
                 {
-                    See(albumArtists, Key(name), tagged);
+                    See(artists, name, untagged || (followed && tagged.Contains(name)));
+                    See(albumArtists, name, untagged || (followed && tagged.Contains(name)));
                 }
             }
 
-            var albumItems = Items(BaseItemKind.MusicAlbum).OfType<MusicAlbum>().ToList();
-            var hiddenAlbums = albums.Where(a => a.Value).Select(a => a.Key).ToHashSet();
-            hiddenAlbums.UnionWith(albumItems.Where(Tagged).Select(a => a.Id));
-
-            // An album may name album artists its songs don't: such an artist has what the album has.
-            foreach (var album in albumItems)
+            foreach (var album in Items(BaseItemKind.MusicAlbum).OfType<MusicAlbum>())
             {
-                var hidden = hiddenAlbums.Contains(album.Id);
-                foreach (var name in album.Artists.Concat(album.AlbumArtists))
+                var hasSongs = songsOf.TryGetValue(album.Id, out var of);
+                of ??= new AlbumSongs { Untagged = Untagged(album), Followed = Has(album, rules.Artist) };
+                See(albums, album.Id, Has(album, rules.Album) || (!hasSongs && of.Untagged));
+
+                // An album may name artists its songs don't: such an artist has what the album has.
+                var albumNames = album.AlbumArtists.Select(Key).ToList();
+                foreach (var name in albumNames.Where(n => !of.AlbumArtists.Contains(n)))
                 {
-                    See(artists, Key(name), hidden);
+                    See(artists, name, of.Untagged || (of.Followed && tagged.Contains(name)));
+                    See(albumArtists, name, of.Untagged || (of.Followed && tagged.Contains(name)));
                 }
 
-                foreach (var name in album.AlbumArtists)
+                foreach (var name in album.Artists.Select(Key).Where(n => !of.Artists.Contains(n) && !albumNames.Contains(n)))
                 {
-                    See(albumArtists, Key(name), hidden);
+                    See(artists, name, of.Untagged);
                 }
             }
 
-            var taggedArtists = Items(BaseItemKind.MusicArtist).Where(Tagged).Select(a => Key(a.Name)).ToList();
+            var alone = entries.Where(a => !Untagged(a) && !Has(a, rules.Artist)).Select(a => Key(a.Name)).ToList();
             HashSet<string> Hidden(Dictionary<string, bool> content)
             {
-                var hidden = content.Where(a => a.Value).Select(a => a.Key).ToHashSet();
-                hidden.UnionWith(taggedArtists.Where(a => artistTagHides || !content.ContainsKey(a)));
+                var hidden = content.Where(a => !a.Value).Select(a => a.Key).ToHashSet();
+                hidden.UnionWith(alone.Where(a => !content.ContainsKey(a)));
                 return hidden;
             }
 
-            return new Snapshot(tags, artistTagHides, version, hiddenAlbums.ToArray(), Hidden(artists), Hidden(albumArtists));
+            return new Snapshot(rules.Key, version, albums.Where(a => !a.Value).Select(a => a.Key).ToArray(), Hidden(artists), Hidden(albumArtists));
         }
 
         private IReadOnlyList<BaseItem> Items(BaseItemKind kind) =>
@@ -127,6 +166,14 @@ namespace Jellyfin.Plugin.HideTagged
             return key.Length > 0 ? key : text.ToLower(CultureInfo.InvariantCulture);
         }
 
-        public sealed record Snapshot(string[] Tags, bool ArtistTagHides, int Version, Guid[] Albums, HashSet<string> Artists, HashSet<string> AlbumArtists);
+        public sealed record Snapshot(string Rules, int Version, Guid[] Albums, HashSet<string> Artists, HashSet<string> AlbumArtists);
+
+        private sealed class AlbumSongs
+        {
+            public bool Untagged;
+            public bool Followed;
+            public readonly HashSet<string> Artists = new HashSet<string>();
+            public readonly HashSet<string> AlbumArtists = new HashSet<string>();
+        }
     }
 }

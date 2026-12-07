@@ -12,7 +12,7 @@
     <Nullable>enable</Nullable>
     <AssemblyName>Jellyfin.Plugin.HideTagged</AssemblyName>
     <RootNamespace>Jellyfin.Plugin.HideTagged</RootNamespace>
-    <Version>1.0.4.0</Version>
+    <Version>1.0.5.0</Version>
     <NetVersion>10.0.14</NetVersion>
     <JellyfinVersion>12.4.0</JellyfinVersion>
   </PropertyGroup>
