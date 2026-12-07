@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "1.0.5.0",
+        "changelog": "https://github.com/gigax2/AlbumManager/releases/tag/jellyfin-v1.0.5.0",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/gigax2/AlbumManager/releases/download/jellyfin-v1.0.5.0/HideTagged-jellyfin-1.0.5.0.zip",
+        "checksum": "1b6c915afe7c3ffa67fdfd6c89df9579",
+        "timestamp": "2026-12-07T18:50:33Z"
+      },
+      {
         "version": "1.0.4.0",
         "changelog": "https://github.com/gigax2/AlbumManager/releases/tag/jellyfin-v1.0.4.0",
         "targetAbi": "12.4.0.0",
