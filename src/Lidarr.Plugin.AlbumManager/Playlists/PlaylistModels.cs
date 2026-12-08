@@ -28,6 +28,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         // Import list id -> what that Spotify Saved Albums or Followed Artists list holds (SpotifyLibrary).
         public Dictionary<int, SpotifyLibraryList> SpotifyLists { get; set; } = new Dictionary<int, SpotifyLibraryList>();
 
+        // Import list id -> the Spotify user it was last seen signed in as (SpotifySignInShare).
+        public Dictionary<int, string> SpotifyAccounts { get; set; } = new Dictionary<int, string>();
+
         // Spotify artist id (of a followed artist) -> Spotify's "This Is <artist>" playlist, once looked for.
         public Dictionary<string, ThisIsPlaylist> ThisIs { get; set; } = new Dictionary<string, ThisIsPlaylist>();
 

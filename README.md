@@ -156,6 +156,12 @@ own Spotify Playlists lists for the same playlists.
 Click **Authenticate with Spotify** (Lidarr's own Spotify app, through its relay spotify.lidarr.audio),
 then pick the playlists, also ones you follow.
 
+**One sign-in for all Spotify lists:** authenticate and save any one of them (this list, or Lidarr's
+Spotify Playlists, Saved Albums or Followed Artists) and the others of the same Spotify account get the
+same sign-in. Every Authenticate therefore asks Spotify for all three permissions (playlists, saved
+albums, followed artists). A list signed in to another account is left alone; one that has not had a
+working sign-in since the plugin could first check it counts as the same account.
+
 Spotify's own playlists (Discover Weekly, Top 50…) can't be read by other apps.
 
 ### Library → Playlists

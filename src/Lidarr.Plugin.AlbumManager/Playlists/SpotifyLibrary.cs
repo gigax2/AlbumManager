@@ -117,6 +117,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         private readonly IImportListStatusService _status;
         private readonly IArtistService _artistService;
         private readonly IMetadataProfileService _metadataProfiles;
+        private readonly ISpotifySignInShare _signIns;
         private readonly Logger _logger;
 
         private readonly object _lock = new object();
@@ -129,6 +130,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                                      IImportListStatusService status,
                                      IArtistService artistService,
                                      IMetadataProfileService metadataProfiles,
+                                     ISpotifySignInShare signIns,
                                      Logger logger)
         {
             _store = store;
@@ -138,6 +140,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             _status = status;
             _artistService = artistService;
             _metadataProfiles = metadataProfiles;
+            _signIns = signIns;
             _logger = logger;
         }
 
@@ -213,6 +216,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
             try
             {
+                // First, for a sign-in Lidarr has just renewed.
+                _signIns.Share();
                 var definitions = _importLists.All()
                     .Where(d => d.Implementation == nameof(SpotifySavedAlbums) || d.Implementation == nameof(SpotifyFollowedArtists))
                     .ToList();

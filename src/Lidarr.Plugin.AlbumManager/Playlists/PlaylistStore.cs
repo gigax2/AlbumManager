@@ -93,6 +93,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             _data.AddedArtists ??= new List<string>();
             _data.SpotifyLists ??= new Dictionary<int, SpotifyLibraryList>();
             _data.ThisIs ??= new Dictionary<string, ThisIsPlaylist>();
+            _data.SpotifyAccounts ??= new Dictionary<int, string>();
             _data.Adding ??= new Dictionary<string, DateTime>();
             _data.DeleteChoices ??= new Dictionary<string, PlaylistDeleteChoice>();
             _data.Searches ??= new Dictionary<string, SongSearch>();
