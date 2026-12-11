@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Lidarr.Plugin.AlbumManager.Rules;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -22,8 +23,13 @@ namespace Lidarr.Plugin.AlbumManager
         // Loader reads urlBase from the page so it works behind a reverse proxy sub-path. data-repo: the
         // plugin's GitHub repository, for the release rules' "More Info" links (Lidarr points those at
         // its own wiki, built from the implementation name).
+        // Lidarr doesn't wait for the script, so its own page would show first: the page area stays
+        // hidden (html.av-loading) until the script has done its first pass, 5 seconds at most.
         private const string Loader =
-            "<script>(function(){var s=document.createElement('script');" +
+            "<style>html.av-loading [class*=\"Page-main-\"]{visibility:hidden}</style>" +
+            "<script>(function(){var d=document.documentElement,show=function(){d.classList.remove('av-loading')};" +
+            "d.classList.add('av-loading');setTimeout(show,5000);" +
+            "var s=document.createElement('script');s.onerror=show;" +
             "s.src=((window.Lidarr&&window.Lidarr.urlBase)||'')+'/albummanager/albummanager.js?v=" + "{VERSION}" + "';" +
             "s.setAttribute('data-repo',{REPO});" +
             "document.head.appendChild(s);})();</script>";
@@ -88,6 +94,14 @@ namespace Lidarr.Plugin.AlbumManager
                 return;
             }
 
+            // Authenticate with Spotify: ask for what all Spotify lists need (SpotifySignInShare).
+            if (HttpMethods.IsPost(context.Request.Method) &&
+                path.EndsWith("/api/v1/importlist/action/startOAuth", StringComparison.OrdinalIgnoreCase))
+            {
+                await WidenSpotifyScopeAsync(context, next);
+                return;
+            }
+
             if (!HttpMethods.IsGet(context.Request.Method) && !HttpMethods.IsHead(context.Request.Method))
             {
                 await next();
@@ -116,6 +130,51 @@ namespace Lidarr.Plugin.AlbumManager
             }
 
             await InjectAsync(context, next);
+        }
+
+        // Lidarr answers with the Spotify page to open ({"oauthUrl": ...}); only its scope is replaced.
+        private static async Task WidenSpotifyScopeAsync(HttpContext context, Func<Task> next)
+        {
+            context.Request.Headers.Remove("Accept-Encoding");
+
+            var originalBody = context.Response.Body;
+            using var buffer = new MemoryStream();
+            context.Response.Body = buffer;
+            try
+            {
+                await next();
+            }
+            finally
+            {
+                context.Response.Body = originalBody;
+            }
+
+            var body = buffer.ToArray();
+            if (context.Response.StatusCode == StatusCodes.Status200OK && body.Length > 0)
+            {
+                try
+                {
+                    using var json = JsonDocument.Parse(body);
+                    if (json.RootElement.ValueKind == JsonValueKind.Object &&
+                        json.RootElement.TryGetProperty("oauthUrl", out var value) &&
+                        value.GetString() is string url &&
+                        url.StartsWith("https://accounts.spotify.com/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        url = Regex.Replace(url, "(?<=[?&]scope=)[^&]*", Uri.EscapeDataString(Playlists.SpotifySignInShare.AllScopes));
+                        body = JsonSerializer.SerializeToUtf8Bytes(new { oauthUrl = url });
+                    }
+                }
+                catch (JsonException)
+                {
+                }
+            }
+
+            if (!context.Response.HasStarted)
+            {
+                context.Response.ContentLength = body.Length;
+            }
+
+            await originalBody.WriteAsync(body);
         }
 
         private static bool IsApiOrStaticPath(string path)

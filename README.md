@@ -26,6 +26,14 @@ Open it from **Library → View** or from **Albums** below Library in the sideba
 - **Select Albums**: monitor, unmonitor, search, refresh, Auto Release on/off, apply the release rules,
   or delete. **Apply Rules** never deletes files; **Force Rules** also switches albums whose files don't
   fit the rules' pick, after asking (the files are removed and the album searched again).
+- **Search Missing**: searches every monitored album with missing tracks that matches the filter and
+  search, on all pages, after asking. Albums in the download queue or not released yet are skipped.
+
+## Pages
+
+The Albums view and Lidarr's artist list show 100 entries a page, with page buttons below the list.
+Filter, sort and search cover the whole library and start again at the first page. **Select All**
+selects the page shown; **Update All** still updates every artist.
 
 ## Search box filter
 
@@ -150,6 +158,12 @@ own Spotify Playlists lists for the same playlists.
 
 Click **Authenticate with Spotify** (Lidarr's own Spotify app, through its relay spotify.lidarr.audio),
 then pick the playlists, also ones you follow.
+
+**One sign-in for all Spotify lists:** authenticate and save any one of them (this list, or Lidarr's
+Spotify Playlists, Saved Albums or Followed Artists) and the others of the same Spotify account get the
+same sign-in. Every Authenticate therefore asks Spotify for all three permissions (playlists, saved
+albums, followed artists). A list signed in to another account is left alone; one that has not had a
+working sign-in since the plugin could first check it counts as the same account.
 
 Spotify's own playlists (Discover Weekly, Top 50…) can't be read by other apps.
 
@@ -300,14 +314,13 @@ everywhere. The plugin also adds an artist's "This Is" playlist to the artist's 
 The playlists are kept in `albummanager/playlists.json` in Lidarr's app data folder (not part of
 Lidarr's backup).
 
-## Options
+## Artist page searches
 
-In the Albums view, **Options**: poster size, and two artist-page settings (off by default):
-- **Search Monitored: one search per album** instead of one search for the artist's name (better on
-  Soulseek; one indexer request per album).
-- **Interactive Search: choose an album** first.
-
-Options are saved per browser.
+- **Search Monitored** searches each monitored album that is missing tracks or below its cutoff,
+  skipping albums in the download queue (better on Soulseek; one indexer request per album).
+  **Search Artist** next to it is Lidarr's own search for the artist's name.
+- **Interactive Search** asks for an album first. **Whole Artist (artist name only)** in that window
+  is Lidarr's own.
 
 ## How it works
 

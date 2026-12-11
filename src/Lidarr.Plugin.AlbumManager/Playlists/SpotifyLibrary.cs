@@ -117,10 +117,15 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         private readonly IImportListStatusService _status;
         private readonly IArtistService _artistService;
         private readonly IMetadataProfileService _metadataProfiles;
+        private readonly ISpotifySignInShare _signIns;
         private readonly Logger _logger;
 
         private readonly object _lock = new object();
         private readonly Dictionary<int, DateTime> _failed = new Dictionary<int, DateTime>();
+
+        // When the "This Is" search last failed: it runs after every Import List Sync (every few minutes),
+        // so it waits RetryFailed before asking Spotify again.
+        private DateTime _thisIsFailed;
 
         public SpotifyLibraryService(IPlaylistStore store,
                                      IPlaylistService playlists,
@@ -129,6 +134,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                                      IImportListStatusService status,
                                      IArtistService artistService,
                                      IMetadataProfileService metadataProfiles,
+                                     ISpotifySignInShare signIns,
                                      Logger logger)
         {
             _store = store;
@@ -138,6 +144,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             _status = status;
             _artistService = artistService;
             _metadataProfiles = metadataProfiles;
+            _signIns = signIns;
             _logger = logger;
         }
 
@@ -146,13 +153,20 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         private void FindThisIs()
         {
             var now = DateTime.UtcNow;
+            if (now - _thisIsFailed < RetryFailed)
+            {
+                return;
+            }
+
             var due = _store.Read(d => d.SpotifyLists.Values.SelectMany(l => l.Artists)
                 .Where(a => !string.IsNullOrEmpty(a.SpotifyId) && !string.IsNullOrWhiteSpace(a.Artist))
                 .GroupBy(a => a.SpotifyId).Select(g => g.First())
                 .Where(a => !d.ThisIs.TryGetValue(a.SpotifyId, out var t) || (t.PlaylistId == null && now - t.CheckedAt > RetryThisIs))
                 .Take(100).ToList());
-            var definition = _importLists.All().Where(d => d.Implementation == nameof(SpotifyPlaylistTracks) && d.EnableAutomaticAdd)
-                .OrderBy(d => d.Id).FirstOrDefault();
+
+            // The list that syncs them (signed in to the same account as the followed artists' list, as a rule).
+            var listId = _playlists.ThisIsListId();
+            var definition = listId == null ? null : _importLists.All().FirstOrDefault(d => d.Id == listId);
             if (due.Count == 0 || definition == null)
             {
                 return;
@@ -161,17 +175,12 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             var found = new Dictionary<string, ThisIsPlaylist>();
             try
             {
-                using var api = ((SpotifyPlaylistTracks)_factory.GetInstance(definition)).GetApi();
+                var list = (SpotifyPlaylistTracks)_factory.GetInstance(definition);
+                using var api = list.GetApi();
                 foreach (var artist in due)
                 {
                     var wanted = SpotifyLibrary.NameKey("This Is " + artist.Artist);
-                    var result = api.SearchItems("This Is " + artist.Artist, SpotifyAPI.Web.Enums.SearchType.Playlist, 20);
-                    if (result.HasError())
-                    {
-                        _logger.Debug("Playlists: searching Spotify for \"This Is {0}\" failed: {1}", artist.Artist, result.Error.Message);
-                        break;
-                    }
-
+                    var result = list.SearchPlaylists(api, "This Is " + artist.Artist);
                     var hit = result.Playlists?.Items?.FirstOrDefault(p => p != null && p.Owner?.Id == "spotify" && SpotifyLibrary.NameKey(p.Name) == wanted);
                     found[artist.SpotifyId] = new ThisIsPlaylist { PlaylistId = hit?.Id, Name = hit?.Name, CheckedAt = DateTime.UtcNow };
                     Thread.Sleep(200);
@@ -179,7 +188,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             }
             catch (Exception ex)
             {
-                _logger.Warn(ex, "Playlists: looking for the \"This Is\" playlists failed");
+                // What was found so far is kept; the others are looked for after RetryFailed.
+                _thisIsFailed = DateTime.UtcNow;
+                _logger.Warn(ex, "Playlists: searching Spotify for the \"This Is\" playlists failed (with the sign-in of \"{0}\"); trying again in an hour", definition.Name);
             }
 
             if (found.Count == 0)
@@ -213,6 +224,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
             try
             {
+                // First, for a sign-in Lidarr has just renewed.
+                _signIns.Share();
                 var definitions = _importLists.All()
                     .Where(d => d.Implementation == nameof(SpotifySavedAlbums) || d.Implementation == nameof(SpotifyFollowedArtists))
                     .ToList();

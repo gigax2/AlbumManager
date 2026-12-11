@@ -73,8 +73,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         void Pick(PlaylistPickRequest request);
 
         // Spotify's "This Is <artist>" playlists of the followed artists, to sync besides the picked ones.
-        // Only the first playlist list takes them.
+        // Only one playlist list takes them (ThisIsListId): the first one Lidarr syncs.
         List<string> ThisIsPlaylists(int listId);
+        int? ThisIsListId();
 
         // Queues Lidarr's Import List Sync for every enabled playlist list (or one); returns the command ids.
         List<int> SyncLists(int? listId);
@@ -228,7 +229,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
         public List<string> ThisIsPlaylists(int listId)
         {
-            if (Lists().OrderBy(l => l.Id).FirstOrDefault()?.Id != listId)
+            if (ThisIsListId() != listId)
             {
                 return new List<string>();
             }
@@ -239,6 +240,37 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 return d.ThisIs.Where(kv => followed.Contains(kv.Key) && kv.Value.PlaylistId != null)
                     .Select(kv => kv.Value.PlaylistId).Distinct().ToList();
             });
+        }
+
+        // Not a list Lidarr skips (Enable Automatic Add off): nobody would sync them. Also the list the
+        // "This Is" search (SpotifyLibraryService) signs in with.
+        public int? ThisIsListId()
+        {
+            return Lists().Where(l => l.EnableAutomaticAdd).OrderBy(l => l.Id).FirstOrDefault()?.Id;
+        }
+
+        // Playlists other enabled lists sync, with the first such list: those of their picks, and the
+        // "This Is" ones when another list takes them. One that leaves a list for another is handed over
+        // rather than dropped with its songs.
+        private Dictionary<string, int> SyncedElsewhere(int listId)
+        {
+            var result = new Dictionary<string, int>();
+            var thisIsList = ThisIsListId();
+            foreach (var other in Lists().Where(l => l.EnableAutomaticAdd && l.Id != listId).OrderBy(l => l.Id))
+            {
+                var ids = (other.Settings as SpotifyPlaylistTracksSettings)?.PlaylistIds ?? Enumerable.Empty<string>();
+                if (other.Id == thisIsList)
+                {
+                    ids = ids.Concat(ThisIsPlaylists(other.Id));
+                }
+
+                foreach (var id in ids.Where(id => !string.IsNullOrEmpty(id)))
+                {
+                    result.TryAdd(id, other.Id);
+                }
+            }
+
+            return result;
         }
 
         public bool TakeAsked(int listId)
@@ -283,6 +315,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             }
 
             var byName = SearchByName(tracks, mapped);
+            var elsewhere = SyncedElsewhere(listId);
 
             _work.Wait();
             try
@@ -355,7 +388,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
                         stored.ListId = listId;
                         stored.ThisIs = data.ThisIs.Values.Any(t => t.PlaylistId == f.SpotifyId);
-                        if (!f.Cached)
+                        if (!f.Cached && !f.NotAsked)
                         {
                             stored.CheckedAt = now;
                         }
@@ -411,13 +444,30 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
                     // Playlists taken out of this list's settings.
                     var wanted = fetched.Select(f => f.SpotifyId).ToHashSet();
+                    var followed = data.SpotifyLists.Values.Any(l => l.Artists.Count > 0);
                     foreach (var gone in data.Playlists.Where(p => p.ListId == listId && !wanted.Contains(p.SpotifyId)).ToList())
                     {
+                        // Moved to another list, or "This Is" taken over by another (this one turned off
+                        // and on again, say): that list syncs it from now on, songs and files as they are.
+                        if (gone.SpotifyId != null && elsewhere.TryGetValue(gone.SpotifyId, out var other))
+                        {
+                            gone.ListId = other;
+                            _logger.Info("Playlists: \"{0}\" is synced by another import list now", gone.Name);
+                            continue;
+                        }
+
                         data.Playlists.Remove(gone);
                         dropped.AddRange(gone.Tracks.Select(t => t.SpotifyId).Where(id => id != null));
                         var choice = data.DeleteChoices.TryGetValue(gone.SpotifyId, out var c) && c.Fresh ? c : null;
                         data.DeleteChoices.Remove(gone.SpotifyId);
-                        if (choice == null)
+                        if (choice == null && gone.ThisIs && !followed)
+                        {
+                            // A "This Is" playlist whose Followed Artists list was deleted: as the playlists of
+                            // a deleted list (DropOrphans), its files stay. An artist unfollowed is a song
+                            // removed: below.
+                            _logger.Info("Playlists: \"{0}\" dropped, no Followed Artists list any more (files kept)", gone.Name);
+                        }
+                        else if (choice == null)
                         {
                             Leaving(gone.Tracks);
                         }
@@ -493,17 +543,28 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                     RemoveUnneeded(askedPlaces, after);
                 }
 
+                // The playlists read anew, one line each; the others (most syncs: saved copy, unchanged on
+                // Spotify) in the debug log. Read errors were logged where they happened.
+                var names = _store.Read(d => d.Playlists.Where(x => x.SpotifyId != null).GroupBy(x => x.SpotifyId)
+                    .ToDictionary(g => g.Key, g => (g.First().Name, g.First().Tracks.Count)));
                 foreach (var p in fetched)
                 {
-                    var (name, count) = _store.Read(d =>
+                    var (name, count) = names.TryGetValue(p.SpotifyId, out var n) ? n : (p.SpotifyId, 0);
+                    var state = p.Error != null ? $"not read: {p.Error}" : p.Cached ? "saved copy" : p.Unchanged ? "unchanged on Spotify" : "read";
+                    if (p.Error == null && !p.Saved)
                     {
-                        var s = d.Playlists.FirstOrDefault(x => x.SpotifyId == p.SpotifyId);
-                        return (s?.Name ?? p.SpotifyId, s?.Tracks.Count ?? 0);
-                    });
-                    _logger.ProgressInfo(p.Error != null
-                        ? $"Playlists: \"{name}\" could not be read: {p.Error}"
-                        : $"Playlists: synced \"{name}\" ({count} tracks{(p.Cached ? ", saved copy" : p.Unchanged ? ", unchanged on Spotify" : string.Empty)})");
+                        _logger.Info("Playlists: synced \"{0}\" ({1} tracks, read from Spotify)", name, count);
+                    }
+                    else
+                    {
+                        _logger.Debug("Playlists: synced \"{0}\" ({1} tracks, {2})", name, count, state);
+                    }
                 }
+
+                var failedCount = fetched.Count(p => p.Error != null);
+                var readCount = fetched.Count(p => p.Error == null && !p.Saved);
+                _logger.ProgressInfo($"Playlists: synced {fetched.Count} playlists ({readCount} read from Spotify, " +
+                                     $"{fetched.Count(p => p.Saved)} unchanged or not due{(failedCount > 0 ? $", {failedCount} not read" : string.Empty)})");
 
                 var pass = new JellyfinPass();
                 UpdateJellyfin(listId, settings, pass, false);
@@ -1072,7 +1133,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 return;
             }
 
-            var picked = settings.PlaylistIds.Distinct().ToList();
+            var picked = (settings.PlaylistIds ?? Enumerable.Empty<string>()).Where(id => !string.IsNullOrWhiteSpace(id)).Distinct().ToList();
             var changed = _store.Update(d =>
             {
                 var added = picked.Where(id => d.Playlists.All(p => p.SpotifyId != id)).ToList();
@@ -1083,7 +1144,21 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             if (changed)
             {
                 _commandQueue.Push(new ImportListSyncCommand(list.Id));
+                return;
             }
+
+            // Other settings (Jellyfin user, path mappings): the Jellyfin playlists follow them at once.
+            Task.Run(() =>
+            {
+                try
+                {
+                    Refresh();
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error(ex, "Playlists: updating Jellyfin after the list was saved failed");
+                }
+            });
         }
 
         // An import list deleted: its playlists go at the next look (Refresh → DropOrphans).
@@ -1334,12 +1409,26 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 gone.ForEach(id => data.SpotifyLists.Remove(id));
                 return (0, gone.Count > 0);
             });
+            if (!_store.Read(d => d.Playlists.Any(p => !listIds.Contains(p.ListId))))
+            {
+                return;
+            }
+
+            // One another list syncs as well is handed over to it, with its songs and settings.
+            var elsewhere = SyncedElsewhere(0);
             _store.Update(data =>
             {
                 var orphans = data.Playlists.Where(p => !listIds.Contains(p.ListId)).ToList();
+                foreach (var moved in orphans.Where(p => p.SpotifyId != null && elsewhere.ContainsKey(p.SpotifyId)).ToList())
+                {
+                    moved.ListId = elsewhere[moved.SpotifyId];
+                    orphans.Remove(moved);
+                    _logger.Info("Playlists: \"{0}\": its import list is gone, another one syncs it now", moved.Name);
+                }
+
                 if (orphans.Count == 0)
                 {
-                    return (0, false);
+                    return (0, true);
                 }
 
                 foreach (var gone in orphans)
@@ -2020,7 +2109,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             {
                 var songs = new List<PlaylistTrackInfo>();
                 var byId = new Dictionary<string, PlaylistTrackInfo>();
-                foreach (var p in d.Playlists.Where(p => !p.ThisIs || library))
+                // "This Is" playlists count as wanted only when monitored; a song searched from one is
+                // activity like any other.
+                foreach (var p in d.Playlists.Where(p => !p.ThisIs || library || activity || p.Monitored))
                 {
                     var position = 0;
                     foreach (var t in p.Tracks)
