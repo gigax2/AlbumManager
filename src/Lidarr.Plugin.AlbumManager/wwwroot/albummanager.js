@@ -72,7 +72,9 @@
       // Library → Playlists, a playlist's songs: sort and status filter.
       plSortKey: 'position', plSortDir: 'asc', plFilter: 'all',
       // Wanted → Playlist Songs: the same, for the songs of all playlists.
-      plwSortKey: 'playlist', plwSortDir: 'asc', plwFilter: 'all'
+      plwSortKey: 'playlist', plwSortDir: 'asc', plwFilter: 'all',
+      // Library → Playlists: the "This Is" section folded away.
+      plThisIsFolded: false
     };
     try {
       var s = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}');
@@ -1018,7 +1020,8 @@
       '  background:var(--modalBackdropBackgroundColor,rgba(0,0,0,.6))}',
       '.av-modal{width:520px;max-width:100%;max-height:90vh;overflow:auto;border-radius:6px;background:var(--modalBackgroundColor,#2a2a2a);',
       '  color:var(--textColor,#ccc);box-shadow:0 5px 20px rgba(0,0,0,.6)}',
-      '.av-modal-head{padding:15px 20px;font-size:18px;border-bottom:1px solid var(--borderColor,#555)}',
+      '.av-modal-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:15px 20px;font-size:18px;border-bottom:1px solid var(--borderColor,#555)}',
+      '.av-modal-x{flex:0 0 auto;padding:0 4px;border:0;background:none;color:inherit;font-size:26px;line-height:1;opacity:.7;cursor:pointer}.av-modal-x:hover{opacity:1}',
       '.av-modal-body{padding:15px 20px}.av-modal-body ul{margin:6px 0 14px;padding-left:20px}',
       '.av-modal-body label{display:flex;align-items:center;gap:8px;margin:6px 0;cursor:pointer}',
       '.av-del-warn{color:var(--dangerColor,#f05050);font-weight:bold}',
@@ -1086,8 +1089,10 @@
       '  color:var(--progressBarBackTextColor,#fff)}',
       '.av-tpb > div > span{color:var(--progressBarFrontTextColor,#fff)}',
       '#av-grid{display:grid;gap:20px;justify-content:start}',
-      '.av-card{position:relative;background:var(--cardBackgroundColor,#333);border-radius:4px;overflow:hidden;box-shadow:0 0 10px var(--cardShadowColor,rgba(0,0,0,.4));',
-      '  font-size:13px;color:var(--textColor,#ccc)}',
+      // As Lidarr's artist posters: flat footer in its poster colour, a shadow only on hover.
+      '.av-card{position:relative;background:var(--artistBackgroundColor,var(--cardBackgroundColor,#333));overflow:hidden;',
+      '  font-size:12px;color:var(--textColor,#ccc);transition:box-shadow 200ms ease-in}',
+      '.av-card:hover{z-index:2;box-shadow:0 0 12px var(--black,#000)}',
       '.av-cover{position:relative;display:block;aspect-ratio:1/1;background:var(--cardAlternateBackgroundColor,#2a2a2a);overflow:hidden}',
       '.av-cover img{width:100%;height:100%;object-fit:cover;display:block}',
       '.av-cover .av-ph{position:absolute;inset:0;display:none;align-items:center;justify-content:center;padding:10px;text-align:center;',
@@ -1119,7 +1124,8 @@
       '.av-rel-select.av-rel-pending{outline:1px dashed var(--themeBlue,#5d9cec);outline-offset:1px}',
       '.av-rel-confirm{flex:0 0 auto;width:26px;height:26px;padding:0;border:1px solid var(--inputBorderColor,#555);border-radius:4px;',
       '  background:var(--successColor,#27c24c);color:#fff;font-size:14px;line-height:24px;cursor:pointer}',
-      '.av-rel-confirm:disabled{background:transparent;color:var(--helpTextColor,#909293);opacity:.45;cursor:default}',
+      // Only there while a release change waits to be confirmed; its place stays, so rows don't shift.
+      '.av-rel-confirm:disabled{visibility:hidden}',
       '#av-table tr.av-wrong-row td.av-c-release{color:var(--warningColor,#ffa500)}',
       // notifications, release-rule markers in Lidarr's own pages, wrong-release dialog
       '#av-toasts{position:fixed;right:20px;bottom:20px;z-index:10002;display:flex;flex-direction:column;gap:8px;max-width:440px}',
@@ -1258,7 +1264,7 @@
       '.av-k-missing{background:var(--dangerColor,#f05050)}',
       '.av-k-unmonitored{background:var(--warningColor,#ffa500)}',
       '.av-info{padding:5px 8px 8px;text-align:center}',
-      '.av-title{font-weight:bold;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+      '.av-title{font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
       '.av-artist{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--linkColor,#5d9cec);text-decoration:none}',
       '.av-artist:hover{text-decoration:underline}',
       '.av-meta{color:var(--helpTextColor,#909293);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
@@ -1995,7 +2001,13 @@
     select.last = null;
     select.message = '';
     var btn = document.getElementById('av-select');
-    if (btn) btn.classList.toggle('av-active', on);
+    if (btn) {
+      btn.classList.toggle('av-active', on);
+      // As Lidarr's own Select Artists: "Stop Selecting" while on.
+      var label = btn.querySelector('.av-label');
+      if (label) label.textContent = on ? 'Stop Selecting' : 'Select Albums';
+      btn.title = on ? 'Stop Selecting' : 'Select Albums';
+    }
     syncSelection();
   }
 
@@ -3732,7 +3744,7 @@
       ensureStyle();
       var note = document.createElement('div');
       note.className = 'av-auto-note';
-      note.textContent = 'AlbumManager: On = the release rules choose this album\'s release. ' +
+      note.textContent = 'With the release rules: On = they choose this album\'s release. ' +
         'Off = the release stays fixed; Lidarr imports only that release. ' +
         'Saving a release other than the rules pick turns this off.';
       host.appendChild(note);
@@ -3925,7 +3937,7 @@
     overlay.className = 'av-modal-bg';
     overlay.innerHTML =
       '<div class="av-modal" role="dialog" aria-modal="true">' +
-        '<div class="av-modal-head">' + esc(o.title) + '</div>' +
+        '<div class="av-modal-head"><span>' + esc(o.title) + '</span><button type="button" class="av-modal-x" data-action="cancel" aria-label="Close">×</button></div>' +
         '<div class="av-modal-body">' + o.body + '</div>' +
         '<div class="av-modal-foot">' + o.foot + '</div>' +
       '</div>';
@@ -3954,7 +3966,7 @@
       if (b.getAttribute('data-action') === 'cancel') cancel();
       else if (o.onAction) o.onAction(b.getAttribute('data-action'), dlg);
     });
-    var focus = (o.focus || []).concat('[data-action="cancel"]')
+    var focus = (o.focus || []).concat('.av-modal-foot [data-action="cancel"]')
       .map(function (s) { return overlay.querySelector(s); }).filter(Boolean)[0];
     if (focus) focus.focus();
     return dlg;
@@ -4831,7 +4843,7 @@
       return;
     }
     var link = function (path, text) {
-      return '<a class="' + cls('Link-link') + '" href="' + esc(urlBase + path) + '" data-nav="' + esc(path) + '" title="' + esc(text) + '">' + esc(text) + '</a>';
+      return '<a class="' + [cls('Link-link'), cls('Link-to')].filter(Boolean).join(' ') + '" href="' + esc(urlBase + path) + '" data-nav="' + esc(path) + '" title="' + esc(text) + '">' + esc(text) + '</a>';
     };
     var rows = d.records.map(function (g) {
       var al = g.album || {}, ar = g.artist || {};
@@ -5625,7 +5637,6 @@
     // Font Awesome icons as Lidarr's bundle has them (borrowIcon only finds them on the Library page).
     sync: '<svg viewBox="0 0 512 512" width="1em" height="1em"><path fill="currentColor" d="M105.1 202.6c7.7-21.8 20.2-42.3 37.8-59.8c62.5-62.5 163.8-62.5 226.3 0L386.3 160 352 160c-17.7 0-32 14.3-32 32s14.3 32 32 32l111.5 0c0 0 0 0 0 0l.4 0c17.7 0 32-14.3 32-32l0-112c0-17.7-14.3-32-32-32s-32 14.3-32 32l0 35.2L414.4 97.6c-87.5-87.5-229.3-87.5-316.8 0C73.2 122 55.6 150.7 44.8 181.4c-5.9 16.7 2.9 34.9 19.5 40.8s34.9-2.9 40.8-19.5zM39 289.3c-5 1.5-9.8 4.2-13.7 8.2c-4 4-6.7 8.8-8.1 14c-.3 1.2-.6 2.5-.8 3.8c-.3 1.7-.4 3.4-.4 5.1L16 432c0 17.7 14.3 32 32 32s32-14.3 32-32l0-35.1 17.6 17.5c0 0 0 0 0 0c87.5 87.4 229.3 87.4 316.7 0c24.4-24.4 42.1-53.1 52.9-83.8c5.9-16.7-2.9-34.9-19.5-40.8s-34.9 2.9-40.8 19.5c-7.7 21.8-20.2 42.3-37.8 59.8c-62.5 62.5-163.8 62.5-226.3 0l-.1-.1L125.6 352l34.4 0c17.7 0 32-14.3 32-32s-14.3-32-32-32L48.4 288c-1.6 0-3.2 .1-4.8 .3s-3.1 .5-4.6 1z"/></svg>',
     refresh: '<svg viewBox="0 0 512 512" width="1em" height="1em"><path fill="currentColor" d="M463.5 224l8.5 0c13.3 0 24-10.7 24-24l0-128c0-9.7-5.8-18.5-14.8-22.2s-19.3-1.7-26.2 5.2L413.4 96.6c-87.6-86.5-228.7-86.2-315.8 1c-87.5 87.5-87.5 229.3 0 316.8s229.3 87.5 316.8 0c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0c-62.5 62.5-163.8 62.5-226.3 0s-62.5-163.8 0-226.3c62.2-62.2 162.7-62.5 225.3-1L327 183c-6.9 6.9-8.9 17.2-5.2 26.2s12.5 14.8 22.2 14.8l119.5 0z"/></svg>',
-    jellyfin: '<svg viewBox="0 0 576 512" width="1em" height="1em"><path fill="currentColor" d="M0 64C0 28.7 28.7 0 64 0L224 0l0 128c0 17.7 14.3 32 32 32l128 0 0 128-168 0c-13.3 0-24 10.7-24 24s10.7 24 24 24l168 0 0 112c0 35.3-28.7 64-64 64L64 512c-35.3 0-64-28.7-64-64L0 64zM384 336l0-48 110.1 0-39-39c-9.4-9.4-9.4-24.6 0-33.9s24.6-9.4 33.9 0l80 80c9.4 9.4 9.4 24.6 0 33.9l-80 80c-9.4 9.4-24.6 9.4-33.9 0s-9.4-24.6 0-33.9l39-39L384 336zm0-208l-128 0L256 0 384 128z"/></svg>',
     edit: '<svg viewBox="0 0 512 512" width="1em" height="1em"><path fill="currentColor" d="M352 320c88.4 0 160-71.6 160-160c0-15.3-2.2-30.1-6.2-44.2c-3.1-10.8-16.4-13.2-24.3-5.3l-76.8 76.8c-3 3-7.1 4.7-11.3 4.7L336 192c-8.8 0-16-7.2-16-16l0-57.4c0-4.2 1.7-8.3 4.7-11.3l76.8-76.8c7.9-7.9 5.4-21.2-5.3-24.3C382.1 2.2 367.3 0 352 0C263.6 0 192 71.6 192 160c0 19.1 3.4 37.5 9.5 54.5L19.9 396.1C7.2 408.8 0 426.1 0 444.1C0 481.6 30.4 512 67.9 512c18 0 35.3-7.2 48-19.9L297.5 310.5c17 6.2 35.4 9.5 54.5 9.5zM80 408a24 24 0 1 1 0 48 24 24 0 1 1 0-48z"/></svg>',
     back: '<svg viewBox="0 0 512 512" width="1em" height="1em"><path fill="currentColor" d="M512 256A256 256 0 1 0 0 256a256 256 0 1 0 512 0zM215 127c9.4-9.4 24.6-9.4 33.9 0s9.4 24.6 0 33.9l-71 71L392 232c13.3 0 24 10.7 24 24s-10.7 24-24 24l-214.1 0 71 71c9.4 9.4 9.4 24.6 0 33.9s-24.6 9.4-33.9 0L103 273c-9.4-9.4-9.4-24.6 0-33.9L215 127z"/></svg>',
     search: '<svg viewBox="0 0 512 512" width="1em" height="1em"><path fill="currentColor" d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352a144 144 0 1 0 0-288 144 144 0 1 0 0 288z"/></svg>',
@@ -5779,7 +5790,11 @@
       '#av-pl-body{flex:1 0 1px;min-height:0;overflow-y:auto;overflow-x:hidden;padding:20px;scrollbar-width:thin;scrollbar-color:var(--scrollbarBackgroundColor) transparent}',
       '.av-pl-note{padding:15px;margin-bottom:20px;border:1px solid var(--borderColor,#555);border-radius:4px;background:var(--cardBackgroundColor,rgba(255,255,255,.03));line-height:1.6}',
       '.av-pl-note.av-pl-err{border-color:var(--dangerColor,#f05050)}',
-      '.av-pl-list{display:flex;flex-direction:column;gap:12px}',
+      // Side by side where the page is wide enough: one card per row left most of it empty.
+      '.av-pl-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,460px),1fr));gap:12px}',
+      '.av-pl-fold{display:inline-flex;align-items:center;gap:8px;background:none;border:0;padding:0;color:inherit;font:inherit;cursor:pointer}',
+      '.av-pl-fold svg{width:14px;height:14px;transition:transform 150ms}.av-pl-fold[aria-expanded="false"] svg{transform:rotate(-90deg)}',
+      '.av-pl-fold:hover{color:var(--linkHoverColor,#5d9cec)}',
       '.av-pl-section{margin:26px 0 8px;font-weight:400}',
       '.av-pl-card{display:flex;gap:15px;align-items:center;padding:12px;border-radius:4px;background:var(--cardBackgroundColor,rgba(255,255,255,.04));',
       '  box-shadow:0 0 10px 1px var(--cardShadowColor,rgba(0,0,0,.15));cursor:pointer;color:inherit;text-decoration:none}',
@@ -5856,6 +5871,11 @@
       '.av-plf{display:flex;gap:20px;margin-bottom:16px}.av-plf-label{flex:0 0 110px;text-align:right;font-weight:bold;line-height:35px}',
       '.av-plf-field{flex:1;min-width:0}.av-plf-field select,.av-plf-field input[type=text]{box-sizing:border-box;width:100%;height:35px;padding:0 10px;' +
         'border:1px solid var(--inputBorderColor,#dde6e9);border-radius:4px;background:var(--inputBackgroundColor,#333);color:inherit}',
+      '.av-tags{display:flex;flex-wrap:wrap;align-items:center;gap:4px;box-sizing:border-box;min-height:35px;padding:3px 6px;cursor:text;' +
+        'border:1px solid var(--inputBorderColor,#dde6e9);border-radius:4px;background:var(--inputBackgroundColor,#333)}',
+      '.av-tags .av-tag{display:inline-flex;align-items:center;gap:4px;margin:0}',
+      '.av-tag-x{background:none;border:0;padding:0 0 0 2px;color:inherit;font-size:14px;line-height:1;cursor:pointer;opacity:.8}.av-tag-x:hover{opacity:1}',
+      '.av-plf-field .av-tags .av-tags-in{flex:1 0 80px;min-width:80px;height:27px;border:0;outline:0;padding:0 4px;background:transparent;color:inherit}',
       '.av-plf-field input[type=checkbox]{width:20px;height:20px;margin:7px 0}.av-plf-help{margin-top:4px;font-size:13px;opacity:.7}',
       '@media (max-width:768px){.av-plf{flex-direction:column;gap:4px}.av-plf-label{flex:none;text-align:left;line-height:normal}}',
       '@media (max-width:768px){#av-pl-body{padding:10px}#av-pl-root .av-pl-btn > div{display:none}' +
@@ -5970,7 +5990,6 @@
         plButton('av-pl-sync', 'sync', 'Sync', detail ? 'Read this playlist from Spotify again' : 'Read the playlists from Spotify again') +
         plButton('av-pl-refresh', 'refresh', 'Refresh', 'Scan the music folders for new and deleted files, then update the songs here and in Jellyfin') +
         (detail ? plButton('av-pl-search', 'search', 'Search Missing', 'Download every song that is missing or not in Lidarr: each on its own from slskd, else the whole album through your indexers (keeping only the playlist songs of a playlist-only album). Albums not in Lidarr yet are added first, unmonitored.') : '') +
-        plButton('av-pl-jellyfin', 'jellyfin', 'Update Jellyfin', 'Look at the library again and update the Jellyfin playlists now') +
         // Nothing is downloaded for a "This Is" playlist, so it has nothing to set.
         (detail && pl.detail && !pl.detail.thisIs ? '<div class="av-pl-sep"></div>' + plButton('av-pl-edit', 'edit', 'Edit', 'Monitored, quality profile, root folder and tags of this playlist, or delete it') : '') +
       '</div>' +
@@ -6003,8 +6022,7 @@
       '<div class="av-pl-tb">' +
         plButton('av-pl-search', 'search', 'Search Missing', 'Download every song of all playlists that is missing or not in Lidarr: each on its own from slskd, else the whole album through your indexers (keeping only the playlist songs of a playlist-only album). Albums not in Lidarr yet are added first, unmonitored.') +
       '</div>' +
-      '<div class="av-pl-tb">' + plButton('av-pl-playlists', 'playlists', 'Playlists', 'Library → Playlists') +
-        '<div class="av-pl-sep"></div>' + plButton('av-pl-sort', 'sort', 'Sort') + plButton('av-pl-filter', 'filter', 'Filter') +
+      '<div class="av-pl-tb">' + plButton('av-pl-sort', 'sort', 'Sort') + plButton('av-pl-filter', 'filter', 'Filter') +
       '</div>';
     if (!plmSearchable(songs).length) root.querySelector('#av-pl-search').classList.add('av-pl-disabled');
     plRenderBody(root, plWantedHtml());
@@ -6016,13 +6034,14 @@
     }
     var html = pl.error ? plNote('Unable to load the playlist songs: ' + esc(pl.error), 'danger') : '';
     if (!pl.songs.length) {
-      return html + plNote('Every song of your playlists is downloaded (or Spotify doesn\'t offer it). <a class="av-pl-link" data-nav="/playlists">Playlists</a>', 'info');
+      return html + plNote('Every song of your playlists is downloaded (or Spotify doesn\'t offer it); "This Is" playlists count only when monitored. <a class="av-pl-link" data-nav="/playlists">Playlists</a>', 'info');
     }
     var counts = {};
     pl.songs.forEach(function (t) { counts[t.status] = (counts[t.status] || 0) + 1; });
     var shown = plFiltered(pl.songs);
     html += '<div class="av-pl-shown">' + plural(pl.songs.length, 'song') + ' of your playlists not downloaded: ' +
-      PL_ORDER.filter(function (k) { return counts[k]; }).map(function (k) { return counts[k] + ' ' + PL_STATUS[k][0].toLowerCase(); }).join(', ') +
+      PL_ORDER.filter(function (k) { return counts[k]; }).map(function (k) { return counts[k] + ' ' + PL_STATUS[k][0].replace(/^\w/, function (c) { return c.toLowerCase(); }); }).join(', ') +
+      ' ("This Is" playlists only when monitored)' +
       (shown.length < pl.songs.length ? ' · ' + shown.length + ' shown · <a class="av-pl-link" data-pl-clear>Show all</a>' : '') + '</div>';
     if (!shown.length) return html + '<div class="av-message">No songs match the filter. <a class="av-pl-link" data-pl-clear>Show all</a></div>';
     return html + plTableHtml(shown);
@@ -6122,9 +6141,11 @@
     var thisIs = sorted.filter(function (p) { return p.thisIs; });
     html += cards(own);
     if (thisIs.length) {
-      html += '<h3 class="av-pl-section">"This Is" playlists of your followed artists (' + thisIs.length + ')</h3>' +
-        '<div class="av-message">Spotify\'s own, found by the plugin. They are synced to Jellyfin as playlists of the songs you have, and shown on the artist\'s page by the Hide Tagged plugin; nothing is downloaded for them.</div>' +
-        cards(thisIs);
+      var folded = prefs.plThisIsFolded === true;
+      html += '<h3 class="av-pl-section"><button type="button" class="av-pl-fold" data-pl-fold aria-expanded="' + !folded + '" title="' + (folded ? 'Show' : 'Hide') + ' them">' +
+        '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M2 5l6 6 6-6z"/></svg>"This Is" playlists of your followed artists (' + thisIs.length + ')</button></h3>' +
+        (folded ? '' : '<div class="av-pl-shown">Spotify\'s own, found by the plugin. They are synced to Jellyfin as playlists of the songs you have, and shown on the artist\'s page by the Hide Tagged plugin. Their songs are downloaded only when you search them or monitor the playlist.</div>' +
+        cards(thisIs));
     }
     return html;
   }
@@ -6154,6 +6175,49 @@
       .catch(function (e) { button.disabled = false; toast('Changing the playlist failed: ' + (e.message || e), 'error'); });
   }
 
+  // A tag field like Lidarr's: the tags as labels, typed ones added with Enter, a comma or Tab, the
+  // existing ones suggested.
+  function tagChip(t) {
+    return '<span class="av-tag ' + [cls('Label-label'), cls('Label-info'), cls('Label-medium')].filter(Boolean).join(' ') + '" data-tag="' + esc(t) + '">' +
+      esc(t) + '<button type="button" class="av-tag-x" aria-label="Remove ' + esc(t) + '" title="Remove">×</button></span>';
+  }
+  function tagInputHtml(values, known) {
+    return '<div class="av-tags">' + values.map(tagChip).join('') +
+      '<input type="text" class="av-tags-in" list="av-tags-known" autocomplete="off" aria-label="Tags">' +
+      '<datalist id="av-tags-known">' + known.map(function (k) { return '<option value="' + esc(k) + '">'; }).join('') + '</datalist></div>';
+  }
+  function tagsOf(box) {
+    var list = Array.prototype.map.call(box.querySelectorAll('.av-tag'), function (c) { return c.getAttribute('data-tag'); });
+    return list.concat(box.querySelector('.av-tags-in').value.split(','));
+  }
+  function wireTagInput(box) {
+    if (!box) return;
+    var input = box.querySelector('.av-tags-in');
+    var known = Array.prototype.map.call(box.querySelectorAll('datalist option'), function (o) { return o.value; });
+    function add() {
+      input.value.split(',').forEach(function (t) {
+        t = t.trim().toLowerCase().replace(/\s+/g, '-');
+        if (!t || box.querySelector('.av-tag[data-tag="' + CSS.escape(t) + '"]')) return;
+        input.insertAdjacentHTML('beforebegin', tagChip(t));
+      });
+      input.value = '';
+    }
+    input.addEventListener('keydown', function (e) {
+      if ((e.key === 'Enter' || e.key === ',' || (e.key === 'Tab' && input.value.trim())) && !e.isComposing) { e.preventDefault(); add(); }
+      else if (e.key === 'Backspace' && !input.value) { var last = box.querySelectorAll('.av-tag'); if (last.length) last[last.length - 1].remove(); }
+    });
+    // A suggestion picked from the list is taken at once.
+    input.addEventListener('input', function (e) {
+      if ((!e.inputType || e.inputType === 'insertReplacementText') && known.indexOf(input.value) !== -1) add();
+    });
+    input.addEventListener('blur', add);
+    box.addEventListener('click', function (e) {
+      var x = e.target.closest('.av-tag-x');
+      if (x) { x.parentNode.remove(); input.focus(); return; }
+      if (e.target === box) input.focus();
+    });
+  }
+
   // The playlist's Edit window, like Lidarr's Edit of an artist.
   function plEdit() {
     var p = pl.detail;
@@ -6179,11 +6243,11 @@
             profiles.map(function (q) { return option(q.id, q.name, q.id === p.qualityProfileId); }).join('') + '</select>') +
           row('Root Folder', '<select name="folder">' + option('', 'As the list (' + (list.rootFolderPath || 'not set') + ')', !p.rootFolderPath) +
             folders.map(function (f) { return option(f.path, f.path, f.path === p.rootFolderPath); }).join('') + '</select>') +
-          row('Tags', '<input type="text" name="tags" value="' + esc((p.tags || []).join(', ')) + '" autocomplete="off">',
-            'Separated by commas' + (listTags.length ? '; besides the list\'s: ' + esc(listTags.join(', ')) : '')) +
+          row('Tags', tagInputHtml(p.tags || [], tags.map(function (t) { return t.label; })),
+            listTags.length ? 'Besides the list\'s: ' + esc(listTags.join(', ')) : '') +
           '<div class="av-plf-help">Quality profile, root folder and tags apply to artists this playlist adds from now on. ' +
             'Artists already in Lidarr keep theirs.</div>',
-        foot: actionButton('delete', 'Delete', 'danger') + actionButton('cancel', 'Cancel', 'default') + actionButton('save', 'Save', 'success'),
+        foot: actionButton('delete', 'Delete', 'danger') + actionButton('cancel', 'Cancel', 'default') + actionButton('save', 'Save', 'default'),
         onAction: function (action, d) {
           // The confirmation takes this window's place.
           if (action === 'delete') { d.close(); plDelete(); return; }
@@ -6195,7 +6259,7 @@
             monitored: field('monitored').checked,
             qualityProfileId: Number(field('profile').value),
             rootFolderPath: field('folder').value,
-            tags: field('tags').value.split(',')
+            tags: tagsOf(d.el.querySelector('.av-tags'))
           }).then(okOrThrow).then(function () {
             d.close();
             toast('Playlist saved');
@@ -6209,6 +6273,7 @@
       });
       // On the left, as in Lidarr's windows.
       dlg.el.querySelector('.av-modal-foot [data-action="delete"]').style.marginRight = 'auto';
+      wireTagInput(dlg.el.querySelector('.av-tags'));
     }).catch(function (e) { toast('Unable to open Edit: ' + (e.message || e), 'error'); });
   }
 
@@ -6803,23 +6868,13 @@
       .then(function () { plSetBusy('refresh', false); pl.loadedAt = 0; if (isPlPage()) plLoad(); });
   }
 
-  function plJellyfin() {
-    plSetBusy('jellyfin', true);
-    pluginApi('playlists-refresh', {}).then(okOrThrow)
-      .then(function () { toast('Updating the Jellyfin playlists…'); return new Promise(function (res) { setTimeout(res, 4000); }); })
-      .catch(function (e) { toast('Update failed: ' + (e.message || e), 'error'); })
-      .then(function () { plSetBusy('jellyfin', false); pl.loadedAt = 0; plLoad(); });
-  }
-
   function plClick(e) {
     var btn = e.target.closest('.av-pl-btn');
     if (btn) {
       if (btn.id === 'av-pl-back') navigate('/playlists');
       else if (btn.id === 'av-pl-sync') plSync();
       else if (btn.id === 'av-pl-refresh') plRefresh();
-      else if (btn.id === 'av-pl-jellyfin') plJellyfin();
       else if (btn.id === 'av-pl-edit') plEdit();
-      else if (btn.id === 'av-pl-playlists') navigate('/playlists');
       else if (btn.id === 'av-pl-search') plSearch(null);
       else if (btn.id === 'av-pl-sort') toggleMenu(btn, plSortMenu);
       else if (btn.id === 'av-pl-filter') toggleMenu(btn, plFilterMenu);
@@ -6838,6 +6893,7 @@
     if (auto) { plAuto(auto.getAttribute('data-pl-auto')); return; }
     var manual = e.target.closest('[data-pl-manual]');
     if (manual) { plManual(manual.getAttribute('data-pl-manual')); return; }
+    if (e.target.closest('[data-pl-fold]')) { prefs.plThisIsFolded = !prefs.plThisIsFolded; savePrefs(); plRender(); return; }
     if (e.target.closest('[data-pl-clear]')) { prefs[plPref('Filter')] = 'all'; savePrefs(); plRender(); return; }
     var nav = e.target.closest('[data-nav]');
     if (nav && e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
@@ -7259,7 +7315,7 @@
     if (notIn.length) parts.push(notIn.length + ' not in Lidarr');
     var tip = (note ? note + '\n\n' : '') + plmLines(songs) + '\n\n' + plmClickTip(songs).replace('Click ♫', 'Click');
     var html = '<span>' + PL_ICONS.playlists + ' ' + esc(plural(songs.length, 'playlist song')) + '</span>' +
-      (parts.length ? '<span>' + esc(parts.join(' · ')) + '</span>' : '') +
+      (parts.length ? '<span>' + esc('· ' + parts.join(' · ')) + '</span>' : '') +
       (ids.length ? '<button type="button" data-plm-search="' + esc(ids.join(',')) + '" title="Download the ' +
         esc(plural(ids.length, 'playlist song')) + ': each from slskd, else its whole album (added to Lidarr first if needed)">Search</button>' : '');
     headerLabel(box, prefix, 'default', JSON.stringify(['pl', html, tip]), tip, html, 'pl');
@@ -7336,10 +7392,14 @@
       if (!songs.length) { if (note) note.remove(); return; }
       var onDisk = songs.filter(function (t) { return t.status === 'onDisk'; }).length;
       var lists = plmLists(songs).map(function (p) { return p.name; });
+      // The same song can come from several playlists or Spotify versions: name it once.
+      var seen = {}, names = songs.map(function (t) { return t.title; }).filter(function (n) {
+        var k = (n || '').toLowerCase(); if (seen[k]) return false; seen[k] = 1; return true;
+      });
       var what = album ? 'this album' : props.artistIds && props.artistIds.length > 1 ? 'these artists' : 'this artist';
       var html = PL_ICONS.playlists + ' ' + esc(plural(songs.length, 'song')) + ' of ' + what + (songs.length > 1 ? ' are' : ' is') +
-        ' in your playlists (' + esc(lists.join(', ')) + '): ' + esc(songs.slice(0, 5).map(function (t) { return t.title; }).join(', ') +
-        (songs.length > 5 ? ' …' : '')) + '. ' +
+        ' in your playlists (' + esc(lists.join(', ')) + '): ' + esc(names.slice(0, 5).join(', ') +
+        (names.length > 5 ? ' and ' + (names.length - 5) + ' more' : '')) + '. ' +
         (onDisk ? 'Deleting the files takes ' + (onDisk === songs.length ? (songs.length > 1 ? 'them' : 'it') : onDisk + ' of them') +
           ' out of the playlists (in Jellyfin too) until downloaded again. ' : '') +
         'Without the ' + (album ? 'album' : 'artist') + ' in Lidarr the playlist page shows ' + (songs.length > 1 ? 'them' : 'it') +

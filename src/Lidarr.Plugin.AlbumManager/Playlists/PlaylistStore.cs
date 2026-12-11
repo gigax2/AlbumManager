@@ -87,6 +87,7 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
 
             _data ??= new PlaylistData();
             _data.Playlists ??= new List<StoredPlaylist>();
+            _data.Playlists.RemoveAll(p => p == null);
             _data.SpotifyMap ??= new Dictionary<string, SpotifyMapping>();
             _data.JellyfinDeletes ??= new List<string>();
             _data.AddedAlbums ??= new List<string>();
@@ -98,6 +99,17 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             _data.DeleteChoices ??= new Dictionary<string, PlaylistDeleteChoice>();
             _data.Searches ??= new Dictionary<string, SongSearch>();
             _data.Links ??= new Dictionary<string, ManualLink>();
+            _data.FoundAlbums ??= new Dictionary<string, string>();
+            _data.NoAlbum ??= new Dictionary<string, DateTime>();
+            _data.AutoAdded ??= new Dictionary<string, DateTime>();
+            _data.AutoSearched ??= new Dictionary<string, DateTime>();
+            _data.SearchAfterAdd ??= new Dictionary<string, DateTime>();
+            foreach (var l in _data.SpotifyLists.Values.Where(l => l != null))
+            {
+                l.Albums ??= new List<SpotifyLibraryItem>();
+                l.Artists ??= new List<SpotifyLibraryItem>();
+            }
+
             if (_data.LookupVersion < PlaylistData.CurrentLookupVersion)
             {
                 _data.NoAlbum?.Clear();
@@ -108,10 +120,13 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             foreach (var p in _data.Playlists)
             {
                 p.Tracks ??= new List<PlaylistEntry>();
+                p.Tracks.RemoveAll(t => t == null);
+                p.Tags ??= new List<string>();
                 p.Jellyfin ??= new JellyfinState();
                 p.Jellyfin.ItemIds ??= new List<string>();
                 foreach (var t in p.Tracks)
                 {
+                    t.Artists ??= new List<string>();
                     t.Link = t.SpotifyId != null ? _data.Links.GetValueOrDefault(t.SpotifyId) : null;
                 }
             }

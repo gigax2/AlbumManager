@@ -168,13 +168,20 @@ namespace Lidarr.Plugin.AlbumManager.Rules
             // Each file goes to the target's track with the same song (same recording, same title, or for
             // titles in another script about the same length), so every file's song must be there. A big
             // edition may also hold other versions of the songs (live, demo); those differ in length.
+            // Told apart in the message: songs the target lacks, and songs it has in another version.
             var targetById = targetTracks.ToDictionary(t => t.Id);
-            var missing = fileTracks.Where(t => !map.ContainsKey(t.Id) || (managed && !TrackMatch.SameVersion(t, targetById[map[t.Id]])))
+            var absent = fileTracks.Where(t => !map.ContainsKey(t.Id)).Select(t => t.Title).Distinct().ToList();
+            var otherVersion = fileTracks.Where(t => managed && map.ContainsKey(t.Id) && !TrackMatch.SameVersion(t, targetById[map[t.Id]]))
                 .Select(t => t.Title).Distinct().ToList();
-            if (missing.Count > 0)
+            if (absent.Count + otherVersion.Count > 0)
             {
-                _logger.Info("{0}: {1} is {2}, which has songs the {3} {4} of {5} doesn't have ({6}); leaving it to the user (Manual Import)",
-                    log, title, other, managed ? "rules pick" : "fixed release", target, album, string.Join(", ", missing.Take(5)));
+                static string Names(List<string> titles) => string.Join(", ", titles.Take(5)) + (titles.Count > 5 ? ", …" : string.Empty);
+                var pick = $"{(managed ? "rules pick" : "fixed release")} {target} of {album}";
+                var what = absent.Count == 0
+                    ? $"whose versions of some songs differ in length from the {pick} ({Names(otherVersion)})"
+                    : $"which has songs the {pick} doesn't have ({Names(absent)})" +
+                      (otherVersion.Count > 0 ? $" and other versions of some ({Names(otherVersion)})" : string.Empty);
+                _logger.Info("{0}: {1} is {2}, {3}; leaving it to the user (Manual Import)", log, title, other, what);
                 return;
             }
 

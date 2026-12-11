@@ -1,3 +1,4 @@
+using FluentValidation;
 using FluentValidation.Results;
 using NLog;
 using NzbDrone.Common.Http;
@@ -49,7 +50,8 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public override IList<ImportListItemInfo> Fetch()
         {
             var fetched = new List<FetchedPlaylist>();
-            var picked = Settings.PlaylistIds.Concat(_playlists.ThisIsPlaylists(Definition.Id)).Distinct().ToList();
+            var picked = (Settings.PlaylistIds ?? Enumerable.Empty<string>()).Concat(_playlists.ThisIsPlaylists(Definition.Id))
+                .Where(id => !string.IsNullOrWhiteSpace(id)).Distinct().ToList();
 
 
             // A playlist that can't be read keeps its tracks, with the error shown.
@@ -93,8 +95,14 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             }
             catch (Exception ex)
             {
-                _logger.Warn(ex, "Playlists: Spotify refused the access");
-                ids.ForEach(id => fetched.Add(new FetchedPlaylist { SpotifyId = id, Error = ex.Message }));
+                // Not signed in, or the renewal through Lidarr's relay (spotify.lidarr.audio) failed, mostly a
+                // timeout: Spotify wasn't asked, so the playlists are asked at the next sync, not after Check
+                // Spotify Every.
+                var error = ex is ValidationException
+                    ? "Not signed in to Spotify: open the list in Settings → Import Lists and click Authenticate with Spotify"
+                    : "Renewing the Spotify sign-in failed (" + ex.Message + "); trying again at the next sync";
+                _logger.Warn(ex, "Playlists: {0}", error);
+                ids.ForEach(id => fetched.Add(new FetchedPlaylist { SpotifyId = id, Error = error, NotAsked = true }));
                 return;
             }
 
@@ -266,6 +274,13 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
             return AccessToken;
         }
 
+        // The "This Is" search (SpotifyLibraryService): Spotify's playlists for the words, an expired
+        // sign-in renewed once. Errors throw.
+        public SearchItem SearchPlaylists(SpotifyWebAPI api, string words)
+        {
+            return Execute(api, a => a.SearchItems(words, SpotifyAPI.Web.Enums.SearchType.Playlist, 20), RenewUser);
+        }
+
         // Settings → Test (and Save): the sign-in must work.
         protected override void Test(List<ValidationFailure> failures)
         {
@@ -294,9 +309,10 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 return new { playlists = new List<object>() };
             }
 
-            using var api = GetApi();
             try
             {
+                // Inside: a renewal that fails (relay timeout) is the picker's message, not a failed request.
+                using var api = GetApi();
                 var profile = Execute(api, a => a.GetPrivateProfile(), RenewUser);
                 var page = Execute(api, a => a.GetUserPlaylists(profile.Id), RenewUser);
                 var playlists = new List<SimplePlaylist>();
@@ -343,6 +359,9 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
         public bool Cached { get; set; }
         public bool Unchanged { get; set; }
         public bool Saved => Cached || Unchanged;
+
+        // With Error: the sign-in failed before Spotify was asked; asked again at the next sync.
+        public bool NotAsked { get; set; }
 
         // Set when the playlist couldn't be read: its stored tracks are kept as they were.
         public string Error { get; set; }

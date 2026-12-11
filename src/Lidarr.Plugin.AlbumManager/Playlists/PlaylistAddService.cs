@@ -185,13 +185,17 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                         continue;
                     }
 
-                    var artist = (song.ArtistMbid != null ? _artistService.FindById(song.ArtistMbid) : null) ?? NewArtist(song, list, target, tagId);
+                    // Lidarr files the album under its MusicBrainz artist: when that one is in Lidarr the
+                    // artist given here is ignored, else it's the new artist's template (Lidarr copies its
+                    // folder, profiles, monitoring and tags). So always a fresh one: an artist already in
+                    // Lidarr (Spotify's album artist, when MusicBrainz names another, a composer, say)
+                    // would make the new artist a copy of it, in its folder with " (1)".
                     var album = _addAlbumService.AddAlbum(new Album
                     {
                         ForeignAlbumId = group.Key,
                         Monitored = false,
                         AnyReleaseOk = true,
-                        Artist = artist,
+                        Artist = NewArtist(song, list, target, tagId),
                         AddOptions = new AddAlbumOptions { SearchForNewAlbum = false }
                     }, false);
                     addedAlbums.Add(album.ForeignAlbumId);
