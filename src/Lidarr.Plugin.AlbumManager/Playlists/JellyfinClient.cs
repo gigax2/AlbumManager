@@ -210,13 +210,23 @@ namespace Lidarr.Plugin.AlbumManager.Playlists
                 .ToList();
 
         // Asks Jellyfin to look at new files now instead of at its next scan.
-        public async Task MediaUpdatedAsync(IEnumerable<string> paths)
+        public Task MediaUpdatedAsync(IEnumerable<string> paths) =>
+            MediaUpdatedAsync(paths.Select(p => (p, "Created")));
+
+        // Tells Jellyfin about changed files (UpdateType Created, Modified or Deleted).
+        public async Task MediaUpdatedAsync(IEnumerable<(string Path, string Type)> changes)
         {
-            var updates = new JsonArray(paths.Select(p => (JsonNode)new JsonObject { ["Path"] = p, ["UpdateType"] = "Created" }).ToArray());
+            var updates = new JsonArray(changes.Select(c => (JsonNode)new JsonObject { ["Path"] = c.Path, ["UpdateType"] = c.Type }).ToArray());
             if (updates.Count > 0)
             {
                 await SendAsync(HttpMethod.Post, "/Library/Media/Updated", new JsonObject { ["Updates"] = updates });
             }
+        }
+
+        // A scan of every library.
+        public async Task RefreshLibraryAsync()
+        {
+            await SendAsync(HttpMethod.Post, "/Library/Refresh");
         }
 
         // Lidarr may keep "//" in a path ("/music/Artist//01. Song.mp3"); Jellyfin doesn't.

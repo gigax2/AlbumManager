@@ -311,6 +311,17 @@ namespace Lidarr.Plugin.AlbumManager
                         _services.GetRequiredService<NzbDrone.Core.Music.ITrackService>());
                     break;
 
+                // Interactive Search with the user's own artist/album words (CustomSearch); answers
+                // like GET /api/v1/release?albumId=, after the release rules, as that request gets them.
+                case "release-search" when !post:
+                    var rsq = context.Request.Query;
+                    ApplyRulesBeforeInteractiveSearch(context);
+                    var found = await CustomSearch.Run(_services,
+                        int.TryParse(rsq["albumId"], out var rsAlbum) ? rsAlbum : 0, rsq["artist"], rsq["album"]);
+                    context.Response.Headers.CacheControl = "no-store";
+                    await WriteAsync(context, found, "application/json; charset=utf-8");
+                    return;
+
                 // Sent with fetch keepalive, so it completes even when the page is left or reloaded.
                 case "set-release" when post:
                     SetReleaseRequest request;

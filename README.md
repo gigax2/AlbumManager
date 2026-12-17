@@ -55,7 +55,8 @@ all pages, saved in the browser.
 - **Download status** wherever albums are listed, and on the album and artist pages. While an album is
   queued, downloading or importing, its Search buttons open **Activity → Queue** instead.
 - **Artist page**: Release and Auto columns (the Rating column is hidden).
-- **Album page**: the selected release and whether it is the rules' pick.
+- **Album page**: the selected release and whether it is the rules' pick, and a **Manual Import**
+  button for the album's folder.
 - **Edit Album**: a release dropdown with the rules' pick (★) first and failing releases (✗) last.
 - **Manual Import**: per album, the release it imports into and whether that is the rules' pick (or,
   with Auto Release off, the fixed release); **Use rules pick** / **Use fixed release** moves the files
@@ -63,7 +64,9 @@ all pages, saved in the browser.
 - **Interactive Search**: the selected release above the results. For results that list their files
   (slskd through Tubifarry), a badge with the number of audio files, ✓ when it and the track titles in
   the file names match the selected release (hover for missing titles and extra files), and the
-  result's folder.
+  result's folder. **Artist** and **Album** boxes hold the words the indexers are searched for: change
+  them (add the year, a format, an edition) and press **Search** for other, usually fewer, results;
+  **Reset** goes back to Lidarr's words. Results found this way are grabbed as usual.
 - **Wanted**: ⚠ before albums on the wrong release, and an Auto column.
 - **Activity → History**: one row per album and event (click for its tracks), 20 to 250 per page.
   **Show Tracks** switches to Lidarr's list.
@@ -274,8 +277,9 @@ a Jellyfin playlist of the songs on disk, in Spotify's order: created, renamed, 
 when the playlist is no longer synced. Jellyfin only, not Emby. In the list's settings:
 **Jellyfin User** owns the playlists (empty: the first administrator); **Jellyfin Path Mappings** when
 Jellyfin sees the music under another path than Lidarr (a playlist's page says so when none of
-Jellyfin's libraries has the folder). The plugin tells Jellyfin about songs it doesn't list yet; the
-connection's *Update Library* also does for the rest of the library, but fails with Jellyfin 12.
+Jellyfin's libraries has the folder). The plugin tells Jellyfin about songs it doesn't list yet. With the
+connection's *Update Library* on, it also tells Jellyfin about every file Lidarr adds, deletes or
+renames (Lidarr's own update fails with Jellyfin 12).
 
 ### Saved albums, followed artists and Jellyfin tags
 

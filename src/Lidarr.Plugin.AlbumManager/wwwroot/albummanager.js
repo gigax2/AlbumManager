@@ -191,7 +191,7 @@
   // Our own nodes: never taken for Lidarr's (some carry its classes), and DOM changes inside them
   // don't need a sync.
   var OWN_NODES = '#av-root, #av-pl-root, .av-menu, .av-modal-bg, #av-toasts, .av-artist-rel, .av-artist-auto, .av-wanted-auto, ' +
-    '.av-relnote, .av-edit-proxy, .av-hdr, .av-hfilters, .av-rr-info, .av-mi, .av-mi-fit, .av-is, .av-is-files, .av-is-folder, .av-dl-ext, .av-ibadge, .av-auto-note, #av-hist, #av-hist-btn, #av-plq, .av-plq-remove, .av-side-child, .av-act-badge, .av-plm, .av-pl-del, .av-pager, .av-artist-search';
+    '.av-relnote, .av-mi-btn, .av-edit-proxy, .av-hdr, .av-hfilters, .av-rr-info, .av-mi, .av-mi-fit, .av-is, .av-is-files, .av-is-folder, .av-dl-ext, .av-ibadge, .av-auto-note, #av-hist, #av-hist-btn, #av-plq, .av-plq-remove, .av-side-child, .av-act-badge, .av-plm, .av-pl-del, .av-pager, .av-artist-search';
 
   function notOurs(el) {
     return !el.closest(OWN_NODES);
@@ -1242,6 +1242,11 @@
       '.av-is-rel{padding-left:8px;border-left:3px solid var(--borderColor,#555)}',
       '.av-is-pick{color:var(--successColor,#27c24c)}.av-is-notpick{color:var(--warningColor,#ffa500)}',
       '.av-is-note{color:var(--helpTextColor,#909293);font-size:12px}',
+      '.av-is-term{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:6px}',
+      '.av-is-term input{width:14em;min-width:8em;flex:0 1 auto;padding:2px 6px;border:1px solid var(--inputBorderColor,#555);border-radius:3px;background:var(--inputBackgroundColor,transparent);color:inherit;font-size:13px;line-height:1.6}',
+      '.av-is-term button{padding:0 10px;border:1px solid var(--borderColor,#555);border-radius:3px;background:transparent;color:inherit;font-size:12px;line-height:1.9;cursor:pointer}',
+      '.av-is-term button:disabled{opacity:.5;cursor:default}',
+      '.av-is-term .av-is-used{color:var(--warningColor,#ffa500);font-size:12px}',
       '.av-is-files{display:inline-block;margin-right:6px;padding:0 5px;border-radius:3px;font-size:11px;font-weight:bold;line-height:16px;color:#fff;white-space:nowrap;cursor:help;vertical-align:1px}',
       '.av-is-files.av-is-ok{background:var(--successColor,#27c24c)}',
       '.av-is-files.av-is-warn{background:var(--warningColor,#ffa500)}',
@@ -3890,6 +3895,11 @@
     var open = proto.open, send = proto.send;
     proto.open = function (method, url) {
       if (/^GET$/i.test(method) && /\/api\/v1\/history\?/.test(String(url))) onLidarrHistoryRequest(this, String(url));
+      if (/^GET$/i.test(method) && /\/api\/v1\/release\?(.*&)?albumId=/.test(String(url))) {
+        var xhr = this;
+        isLidarrSearch = xhr;
+        xhr.addEventListener('loadend', function () { if (isLidarrSearch === xhr) isLidarrSearch = null; });
+      }
       this.__avWrite = /^(POST|PUT|DELETE)$/i.test(method) &&
         /\/api\/v1\/(album|artist|trackfile|track|manualimport)\b/i.test(String(url));
       return open.apply(this, arguments);
@@ -4627,6 +4637,139 @@
     if (ibtn) queueLock(ibtn, a && a.id);
   }
 
+  // ---------------------------------------------------------------- album page Manual Import
+
+  // Lidarr has Manual Import on the artist page only (its dialog can't be built from outside React).
+  // The album page gets a "Manual Import" button after History: it goes to the artist page and opens
+  // Lidarr's own dialog there, pointed at the album's folder instead of the artist's, and comes back
+  // to the album page when the dialog closes.
+  var albumImport = null; // { artistFid, folder, back, at, inst }
+
+  function decorateAlbumImportButton() {
+    var fid = pathFid('album');
+    var section = fid && q('PageToolbarSection-left');
+    var c = section && cls('PageToolbarButton-toolbarButton');
+    if (!c || section.querySelector('.av-mi-btn')) return;
+    var mine = Array.prototype.slice.call(section.querySelectorAll('.' + c)).filter(notOurs);
+    // After History (clock icon); the icon is Interactive Search's, which Lidarr's Manual Import uses.
+    var hist = mine.filter(function (b) { return /^(clock-rotate-left|history)$/.test(iconOf(b)); })[0];
+    var user = findToolbarButton('user#0');
+    if (!hist || !user) return;
+    var b = hist.cloneNode(true);
+    b.classList.add('av-mi-btn');
+    b.removeAttribute('disabled');
+    b.removeAttribute('aria-disabled');
+    b.className = b.className.replace(/\S*isDisabled\S*/g, '').trim();
+    b.title = "Manual Import of this album's folder";
+    var icon = b.querySelector('svg');
+    var uicon = user.querySelector('svg:not(.av-arc)');
+    if (icon && uicon) icon.replaceWith(uicon.cloneNode(true));
+    var labelCls = cls('PageToolbarButton-label');
+    var label = labelCls && b.querySelector('.' + labelCls);
+    if (label) label.textContent = 'Manual Import';
+    b.addEventListener('click', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      startAlbumImport(fid);
+    }, true);
+    hist.parentNode.insertBefore(b, hist.nextSibling);
+  }
+
+  // The album's folder: where its files are, else the artist folder's subfolder named like the album
+  // (files gone from Lidarr but still on disk), else the artist folder.
+  function albumFolder(album) {
+    var artistPath = (album.artist && album.artist.path || '').replace(/[\\/]+$/, '');
+    var dir = function (p) { return p.replace(/[\\/][^\\/]*$/, ''); };
+    return api('GET', '/trackfile?albumId=' + album.id).then(function (r) { return r.json(); }).then(function (files) {
+      var dirs = {};
+      (files || []).forEach(function (f) { if (f.path) dirs[dir(f.path)] = (dirs[dir(f.path)] || 0) + 1; });
+      var best = Object.keys(dirs).sort(function (x, y) { return dirs[y] - dirs[x]; })[0];
+      if (best) return best;
+      if (!artistPath) return '';
+      return api('GET', '/filesystem?path=' + encodeURIComponent(artistPath + '/') + '&includeFiles=false')
+        .then(function (r) { return r.json(); })
+        .then(function (fs) {
+          var norm = function (s) { return (s || '').toLowerCase().replace(/[^a-z0-9]+/g, ''); };
+          var t = norm(album.title);
+          var hit = (fs.directories || []).filter(function (d) { return t && norm(d.name).indexOf(t) >= 0; })
+            .sort(function (x, y) { return x.name.length - y.name.length; })[0];
+          return hit ? hit.path.replace(/[\\/]+$/, '') : artistPath;
+        }, function () { return artistPath; });
+    });
+  }
+
+  function startAlbumImport(fid) {
+    var a = albumByFid(fid);
+    if (!a) { toast('Album not loaded yet, try again in a moment.', 'error'); return; }
+    api('GET', '/album/' + a.id).then(function (r) { return r.json(); }).then(function (album) {
+      var artistFid = album.artist && album.artist.foreignArtistId;
+      if (!artistFid) throw new Error('no artist');
+      return albumFolder(album).then(function (folder) {
+        if (!folder) throw new Error('no folder');
+        albumImport = { artistFid: artistFid, folder: folder, back: '/album/' + fid, at: Date.now() };
+        navigate('/artist/' + artistFid);
+      });
+    }).catch(function (e) { toast('Manual Import: ' + (e && e.message || e), 'error'); });
+  }
+
+  // On the artist page: find Lidarr's ArtistDetails component, have its render give the Manual Import
+  // dialog the album folder, and open it. Its own render is put back when the dialog closes.
+  function openPendingAlbumImport() {
+    var p = albumImport;
+    if (!p || p.inst) return;
+    if (Date.now() - p.at > 15000) { albumImport = null; return; }
+    if (pathFid('artist') !== p.artistFid) return;
+    var el = q('PageToolbar-toolbar');
+    var inst = el && reactInstance(el, function (s) { return typeof s.onInteractiveImportPress === 'function'; });
+    if (!inst) return;
+    var orig = inst.render;
+    p.inst = inst;
+    var close = function () {
+      if (albumImport !== p) return;
+      albumImport = null;
+      delete inst.render; // back to the class's own render
+      if (pathFid('artist') === p.artistFid) navigate(p.back);
+    };
+    inst.render = function () {
+      return mapImportModal(orig.call(this), function (props) {
+        var onClose = props.onModalClose;
+        return Object.assign({}, props, {
+          folder: p.folder,
+          onModalClose: function () { var r = onClose && onClose.apply(this, arguments); close(); return r; }
+        });
+      });
+    };
+    inst.onInteractiveImportPress();
+  }
+
+  // The React class component instance that rendered a DOM node, found by test(instance).
+  function reactInstance(el, test) {
+    var key = Object.keys(el).filter(function (k) {
+      return k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactInternalInstance$') === 0;
+    })[0];
+    for (var f = key && el[key], i = 0; f && i < 60; f = f.return, i++) {
+      var s = f.stateNode;
+      if (s && typeof s === 'object' && !(s instanceof Node) && test(s)) return s;
+    }
+    return null;
+  }
+
+  // Copy of a React element tree with the Manual Import modal's props changed (the element whose
+  // props have showFilterExistingFiles and folder); everything else is reused as it is.
+  function mapImportModal(node, change) {
+    if (Array.isArray(node)) {
+      var changed = false;
+      var out = node.map(function (n) { var m = mapImportModal(n, change); if (m !== n) changed = true; return m; });
+      return changed ? out : node;
+    }
+    if (!node || typeof node !== 'object' || !node.props) return node;
+    var props = node.props;
+    if ('showFilterExistingFiles' in props && 'folder' in props) return Object.assign({}, node, { props: change(props) });
+    if (props.children === undefined) return node;
+    var kids = mapImportModal(props.children, change);
+    return kids === props.children ? node : Object.assign({}, node, { props: Object.assign({}, props, { children: kids }) });
+  }
+
   // ---------------------------------------------------------------- Activity → History by album
 
   // By default (and after "Show Albums" in the History toolbar) Lidarr's table (one row per track) is
@@ -5337,6 +5480,93 @@
   var isFiles = {};
   var isReloadAt = 0;
 
+  // ---- Interactive Search: own search words. Lidarr asks the indexers for "<artist> <album>"; the
+  // words can be changed here (more of them for fewer results). The results replace Lidarr's in its
+  // own list (Redux section "releases", as its fetch handler fills it) and are grabbed as usual.
+  var isTerm = null;          // { albumId, artist, album, used, busy, error }
+  var isLidarrSearch = null;  // Lidarr's own GET /release?albumId= while it runs
+  var isTermSeq = 0;
+
+  function isTermDefaults(album) {
+    return { artist: artistName(album), album: album.title || '' };
+  }
+
+  function isTermSearch(albumId, artist, albumText) {
+    var store = getLidarrStore();
+    if (!store) { toast('Search: Lidarr\'s page state was not found.', 'error'); return; }
+    artist = artist.trim();
+    albumText = albumText.trim();
+    if (!artist || !albumText) { toast('Enter an artist and an album to search for.', 'warn'); return; }
+    if (isLidarrSearch) { try { isLidarrSearch.abort(); } catch (e) { /* ignore */ } isLidarrSearch = null; }
+    var seq = ++isTermSeq;
+    isTerm = { albumId: albumId, artist: artist, album: albumText, used: true, busy: true };
+    isFiles = {};
+    store.dispatch({ type: 'base/set', payload: { section: 'releases', isFetching: true } });
+    schedule();
+    pluginApi('release-search?albumId=' + encodeURIComponent(albumId) +
+      '&artist=' + encodeURIComponent(artist) + '&album=' + encodeURIComponent(albumText))
+      .then(okOrThrow)
+      .then(function (r) { return r.json(); })
+      .then(function (items) {
+        if (seq !== isTermSeq) return;
+        store.dispatch({ type: 'base/update', payload: { section: 'releases', data: items } });
+        store.dispatch({ type: 'base/set', payload: { section: 'releases', isFetching: false, isPopulated: true, error: null } });
+      }, function (e) {
+        if (seq !== isTermSeq) return;
+        store.dispatch({ type: 'base/set', payload: { section: 'releases', isFetching: false } });
+        toast('Search failed: ' + (e.message || e), 'error');
+      })
+      .then(function () {
+        if (seq !== isTermSeq || !isTerm) return;
+        isTerm.busy = false;
+        schedule();
+      });
+  }
+
+  // The search-words row at the top of the panel (built once per window, so typing isn't reset).
+  function isTermRow(panel, album) {
+    var row = panel.querySelector(':scope > .av-is-term');
+    if (!isTerm || isTerm.albumId !== album.id) {
+      var d = isTermDefaults(album);
+      isTerm = { albumId: album.id, artist: d.artist, album: d.album, used: false, busy: false };
+      if (row) row.remove();
+      row = null;
+    }
+    if (!row) {
+      row = document.createElement('div');
+      row.className = 'av-is-term';
+      row.innerHTML =
+        '<input type="text" class="av-is-artist" placeholder="Artist" title="Artist words sent to the indexers">' +
+        '<input type="text" class="av-is-album" placeholder="Album" title="Album words sent to the indexers (add words such as the year or FLAC for fewer results)">' +
+        '<button type="button" class="av-is-go" title="Search the indexers with these words">Search</button>' +
+        '<button type="button" class="av-is-reset" title="Search again with Lidarr\'s words: the artist and album as in your library">Reset</button>' +
+        '<span class="av-is-used"></span>';
+      var a = row.querySelector('.av-is-artist'), b = row.querySelector('.av-is-album');
+      a.value = isTerm.artist;
+      b.value = isTerm.album;
+      var go = function () { isTermSearch(album.id, a.value, b.value); };
+      row.querySelector('.av-is-go').addEventListener('click', go);
+      row.querySelector('.av-is-reset').addEventListener('click', function () {
+        var d = isTermDefaults(byId(album.id) || album);
+        a.value = d.artist;
+        b.value = d.album;
+        go();
+      });
+      [a, b].forEach(function (input) {
+        input.addEventListener('keydown', function (e) {
+          if (e.key === 'Enter') { e.preventDefault(); go(); }
+          e.stopPropagation();
+        });
+      });
+      panel.insertBefore(row, panel.firstChild);
+    }
+    var busy = !!isTerm.busy;
+    row.querySelectorAll('button').forEach(function (btn) { if (btn.disabled !== busy) btn.disabled = busy; });
+    var used = row.querySelector('.av-is-used');
+    var text = busy ? 'Searching…' : isTerm.used ? 'Results for: ' + isTerm.artist + ' – ' + isTerm.album : '';
+    if (used.textContent !== text) used.textContent = text;
+  }
+
   // A failed request is tried again after 15s (or when the results change), not on every redraw.
   function searchFiles(albumId, rows) {
     var c = isFiles[albumId];
@@ -5422,7 +5652,8 @@
     if (!albumId) {
       if (panel) panel.remove();
       // Closed: the next search of the same album fetches its files again, even with as many results.
-      if (!box) isFiles = {};
+      // A search still running answers into nothing.
+      if (!box) { isFiles = {}; isTerm = null; isTermSeq++; }
       return;
     }
     ensureStyle();
@@ -5457,11 +5688,14 @@
     if (!panel) {
       panel = document.createElement('div');
       panel.className = 'av-is';
+      panel.innerHTML = '<div class="av-is-info"></div>';
       box.insertBefore(panel, box.firstChild);
     }
-    if (panel.getAttribute('data-av-key') !== html) {
-      panel.setAttribute('data-av-key', html);
-      panel.innerHTML = html;
+    isTermRow(panel, album);
+    var info = panel.querySelector(':scope > .av-is-info');
+    if (info.getAttribute('data-av-key') !== html) {
+      info.setAttribute('data-av-key', html);
+      info.innerHTML = html;
     }
   }
 
@@ -7445,7 +7679,7 @@
   var DECORATORS = [
     ensureSidebarItem, injectViewMenuItem, decorateHeaderSearch, decorateArtistPages, decorateArtistIndex,
     decorateArtistPage, decorateArtistHeader, decorateArtistSearch,
-    decorateAlbumHeader, decorateAlbumTracks, decorateAlbumToolbar, openPendingInteractive,
+    decorateAlbumHeader, decorateAlbumTracks, decorateAlbumToolbar, decorateAlbumImportButton, openPendingInteractive, openPendingAlbumImport,
     decorateEditRelease, decorateAutoSwitch, decorateManualImport, decorateInteractiveSearch,
     decorateWanted, decorateUnmapped, decorateHistory, decoratePlugins,
     decorateRulesForm, decorateRulesLinks, decorateHideIcons, decoratePlaylists, decoratePlaylistQueue, decorateActivityBadge,

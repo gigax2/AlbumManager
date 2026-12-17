@@ -1,0 +1,119 @@
+using System.Reflection;
+using System.Text.Json;
+using Lidarr.Api.V1.Indexers;
+using Microsoft.Extensions.DependencyInjection;
+using NzbDrone.Common.Cache;
+using NzbDrone.Common.Extensions;
+using NzbDrone.Common.Serializer;
+using NzbDrone.Core.DecisionEngine;
+using NzbDrone.Core.Indexers;
+using NzbDrone.Core.IndexerSearch.Definitions;
+using NzbDrone.Core.Music;
+using NzbDrone.Core.Parser.Model;
+using NzbDrone.Core.Profiles.Qualities;
+
+namespace Lidarr.Plugin.AlbumManager.Rules
+{
+    // Interactive Search with the user's own search words: Lidarr's album search (ReleaseSearchService)
+    // with the artist and album text the indexers are asked for replaced, and the results answered like
+    // GET /api/v1/release?albumId= (ReleaseController): same decisions, order, weights, and the same
+    // cache, so Lidarr's own grab (POST /api/v1/release) finds them.
+    internal static class CustomSearch
+    {
+        private static readonly JsonSerializerOptions Json = CreateJson();
+        private static readonly MethodInfo Clone = typeof(object).GetMethod("MemberwiseClone", BindingFlags.Instance | BindingFlags.NonPublic);
+
+        private static JsonSerializerOptions CreateJson()
+        {
+            var options = STJson.GetSerializerSettings();
+            options.WriteIndented = false;
+            return options;
+        }
+
+        public static async Task<byte[]> Run(IServiceProvider services, int albumId, string artistText, string albumText)
+        {
+            artistText = (artistText ?? string.Empty).Trim();
+            albumText = (albumText ?? string.Empty).Trim();
+            if (artistText.Length == 0 || albumText.Length == 0)
+            {
+                throw new ArgumentException("Enter both an artist and an album to search for.");
+            }
+
+            var album = services.GetRequiredService<IAlbumService>().GetAlbum(albumId);
+            var artist = services.GetRequiredService<IArtistService>().GetArtist(album.ArtistId);
+
+            // Only the words sent change: the copy keeps the artist's id and clean name, which match the
+            // results to the album. Its metadata is copied too, since Name lives there.
+            var searched = (Artist)Clone.Invoke(artist, null);
+            var metadata = (ArtistMetadata)Clone.Invoke(artist.Metadata.Value, null);
+            metadata.Name = artistText;
+            searched.Metadata = metadata;
+
+            var criteria = new AlbumSearchCriteria
+            {
+                Artist = searched,
+                Albums = new List<Album> { album },
+                UserInvokedSearch = true,
+                InteractiveSearch = true,
+                AlbumTitle = albumText,
+                AlbumYear = album.ReleaseDate?.Year ?? 0
+            };
+
+            var logger = NLog.LogManager.GetCurrentClassLogger();
+            var indexers = services.GetRequiredService<IIndexerFactory>().InteractiveSearchEnabled()
+                .Where(i => i.Definition.Tags.Empty() || i.Definition.Tags.Intersect(artist.Tags).Any())
+                .ToList();
+            logger.Info("Searching {0} indexers for album {1} with \"{2}\" / \"{3}\"", indexers.Count, album.Id, artistText, albumText);
+
+            Func<IIndexer, Task<IList<ReleaseInfo>>> fetch = async indexer =>
+            {
+                try
+                {
+                    return await indexer.Fetch(criteria);
+                }
+                catch (Exception ex)
+                {
+                    logger.Error(ex, "Error while searching {0} for {1}", indexer.Definition.Name, criteria);
+                    return Array.Empty<ReleaseInfo>();
+                }
+            };
+            var batch = await Task.WhenAll(indexers.Select(fetch));
+            var reports = batch.SelectMany(x => x).ToList();
+
+            var decisions = services.GetRequiredService<IMakeDownloadDecision>().GetSearchDecision(reports, criteria).ToList();
+
+            // Grabs and history get the real artist, not the copy with the search words.
+            foreach (var d in decisions)
+            {
+                if (d.RemoteAlbum != null && ReferenceEquals(d.RemoteAlbum.Artist, searched))
+                {
+                    d.RemoteAlbum.Artist = artist;
+                }
+            }
+
+            // As Lidarr's search: the same result reported twice (by guid) is listed once.
+            decisions = decisions
+                .GroupBy(d => d.RemoteAlbum.Release.Guid)
+                .Select(g => g.OrderBy(d => d.Rejections.Count())
+                    .ThenBy(d => d.RemoteAlbum?.Release?.IndexerPriority ?? IndexerDefinition.DefaultPriority).First())
+                .ToList();
+            decisions = services.GetRequiredService<IPrioritizeDownloadDecision>().PrioritizeDecisions(decisions);
+
+            var profile = services.GetRequiredService<IQualityProfileService>().GetDefaultProfile(string.Empty);
+            var cache = services.GetRequiredService<ICacheManager>().GetCache<RemoteAlbum>(typeof(ReleaseController), "remoteAlbums");
+            var result = new List<ReleaseResource>();
+            foreach (var decision in decisions)
+            {
+                var release = decision.ToResource();
+                release.ReleaseWeight = result.Count;
+                release.QualityWeight = profile.GetIndex(release.Quality.Quality).Index * 100 +
+                                        release.Quality.Revision.Real * 10 + release.Quality.Revision.Version;
+                cache.Set(string.Concat(release.IndexerId, "_", release.Guid), decision.RemoteAlbum, TimeSpan.FromMinutes(30));
+                result.Add(release);
+            }
+
+            logger.Info("{0} results for album {1} with \"{2}\" / \"{3}\"", result.Count, album.Id, artistText, albumText);
+            return JsonSerializer.SerializeToUtf8Bytes(result, Json);
+        }
+    }
+}
