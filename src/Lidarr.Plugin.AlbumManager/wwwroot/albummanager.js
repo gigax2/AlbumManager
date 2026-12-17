@@ -74,13 +74,16 @@
       // Wanted → Playlist Songs: the same, for the songs of all playlists.
       plwSortKey: 'playlist', plwSortDir: 'asc', plwFilter: 'all',
       // Library → Playlists: the "This Is" section folded away.
-      plThisIsFolded: false
+      plThisIsFolded: false,
+      // Interactive Search: search by the album name alone (kept until switched off).
+      isAlbumOnly: false
     };
     try {
       var s = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}');
       for (var k in s) if (Object.prototype.hasOwnProperty.call(d, k)) d[k] = s[k];
     } catch (e) { /* ignore */ }
     d.historyTracks = d.historyTracks === true;
+    d.isAlbumOnly = d.isAlbumOnly === true;
     var perPage = Math.round(Number(d.historyPageSize));
     d.historyPageSize = perPage >= 1 && perPage <= 250 ? perPage : 20;
     // Earlier versions kept one set per page ({ artist: {...}, albums: {...}, wanted: {...} }): merged.
@@ -1246,6 +1249,9 @@
       '.av-is-term input{width:14em;min-width:8em;flex:0 1 auto;padding:2px 6px;border:1px solid var(--inputBorderColor,#555);border-radius:3px;background:var(--inputBackgroundColor,transparent);color:inherit;font-size:13px;line-height:1.6}',
       '.av-is-term button{padding:0 10px;border:1px solid var(--borderColor,#555);border-radius:3px;background:transparent;color:inherit;font-size:12px;line-height:1.9;cursor:pointer}',
       '.av-is-term button:disabled{opacity:.5;cursor:default}',
+      '.av-is-term input:disabled{opacity:.5}',
+      '.av-is-only{display:inline-flex;align-items:center;gap:4px;font-size:13px;cursor:pointer;white-space:nowrap}',
+      '.av-is-term .av-is-only input{width:auto;min-width:0;margin:0}',
       '.av-is-term .av-is-used{color:var(--warningColor,#ffa500);font-size:12px}',
       '.av-is-files{display:inline-block;margin-right:6px;padding:0 5px;border-radius:3px;font-size:11px;font-weight:bold;line-height:16px;color:#fff;white-space:nowrap;cursor:help;vertical-align:1px}',
       '.av-is-files.av-is-ok{background:var(--successColor,#27c24c)}',
@@ -5483,7 +5489,7 @@
   // ---- Interactive Search: own search words. Lidarr asks the indexers for "<artist> <album>"; the
   // words can be changed here (more of them for fewer results). The results replace Lidarr's in its
   // own list (Redux section "releases", as its fetch handler fills it) and are grabbed as usual.
-  var isTerm = null;          // { albumId, artist, album, used, busy, error }
+  var isTerm = null;          // { albumId, artist, album, albumOnly, used, busy }
   var isLidarrSearch = null;  // Lidarr's own GET /release?albumId= while it runs
   var isTermSeq = 0;
 
@@ -5491,20 +5497,24 @@
     return { artist: artistName(album), album: album.title || '' };
   }
 
-  function isTermSearch(albumId, artist, albumText) {
+  function isTermSearch(albumId, artist, albumText, albumOnly) {
     var store = getLidarrStore();
     if (!store) { toast('Search: Lidarr\'s page state was not found.', 'error'); return; }
     artist = artist.trim();
     albumText = albumText.trim();
-    if (!artist || !albumText) { toast('Enter an artist and an album to search for.', 'warn'); return; }
+    if (!albumText || (!albumOnly && !artist)) {
+      toast(albumOnly ? 'Enter an album to search for.' : 'Enter an artist and an album to search for.', 'warn');
+      return;
+    }
     if (isLidarrSearch) { try { isLidarrSearch.abort(); } catch (e) { /* ignore */ } isLidarrSearch = null; }
     var seq = ++isTermSeq;
-    isTerm = { albumId: albumId, artist: artist, album: albumText, used: true, busy: true };
+    isTerm = { albumId: albumId, artist: artist, album: albumText, albumOnly: !!albumOnly, used: true, busy: true };
     isFiles = {};
     store.dispatch({ type: 'base/set', payload: { section: 'releases', isFetching: true } });
     schedule();
     pluginApi('release-search?albumId=' + encodeURIComponent(albumId) +
-      '&artist=' + encodeURIComponent(artist) + '&album=' + encodeURIComponent(albumText))
+      '&artist=' + encodeURIComponent(artist) + '&album=' + encodeURIComponent(albumText) +
+      (albumOnly ? '&albumOnly=1' : ''))
       .then(okOrThrow)
       .then(function (r) { return r.json(); })
       .then(function (items) {
@@ -5528,9 +5538,11 @@
     var row = panel.querySelector(':scope > .av-is-term');
     if (!isTerm || isTerm.albumId !== album.id) {
       var d = isTermDefaults(album);
-      isTerm = { albumId: album.id, artist: d.artist, album: d.album, used: false, busy: false };
+      isTerm = { albumId: album.id, artist: d.artist, album: d.album, albumOnly: prefs.isAlbumOnly, used: false, busy: false };
       if (row) row.remove();
       row = null;
+      // Album only is on: Lidarr's own search (artist + album) is replaced right away.
+      if (prefs.isAlbumOnly) isTermSearch(album.id, d.artist, d.album, true);
     }
     if (!row) {
       row = document.createElement('div');
@@ -5538,13 +5550,23 @@
       row.innerHTML =
         '<input type="text" class="av-is-artist" placeholder="Artist" title="Artist words sent to the indexers">' +
         '<input type="text" class="av-is-album" placeholder="Album" title="Album words sent to the indexers (add words such as the year or FLAC for fewer results)">' +
+        '<label class="av-is-only" title="Search by the album name alone, without the artist. Stays on for the next searches until you switch it off.">' +
+          '<input type="checkbox" class="av-is-onlybox"> Album only</label>' +
         '<button type="button" class="av-is-go" title="Search the indexers with these words">Search</button>' +
-        '<button type="button" class="av-is-reset" title="Search again with Lidarr\'s words: the artist and album as in your library">Reset</button>' +
+        '<button type="button" class="av-is-reset" title="Search again with the artist and album as in your library (Album only stays as it is)">Reset</button>' +
         '<span class="av-is-used"></span>';
       var a = row.querySelector('.av-is-artist'), b = row.querySelector('.av-is-album');
+      var only = row.querySelector('.av-is-onlybox');
       a.value = isTerm.artist;
       b.value = isTerm.album;
-      var go = function () { isTermSearch(album.id, a.value, b.value); };
+      only.checked = !!isTerm.albumOnly;
+      a.disabled = only.checked;
+      only.addEventListener('change', function () {
+        a.disabled = only.checked;
+        prefs.isAlbumOnly = only.checked;
+        savePrefs();
+      });
+      var go = function () { isTermSearch(album.id, a.value, b.value, only.checked); };
       row.querySelector('.av-is-go').addEventListener('click', go);
       row.querySelector('.av-is-reset').addEventListener('click', function () {
         var d = isTermDefaults(byId(album.id) || album);
@@ -5563,7 +5585,8 @@
     var busy = !!isTerm.busy;
     row.querySelectorAll('button').forEach(function (btn) { if (btn.disabled !== busy) btn.disabled = busy; });
     var used = row.querySelector('.av-is-used');
-    var text = busy ? 'Searching…' : isTerm.used ? 'Results for: ' + isTerm.artist + ' – ' + isTerm.album : '';
+    var text = busy ? 'Searching…' : !isTerm.used ? ''
+      : 'Results for: ' + (isTerm.albumOnly ? isTerm.album + ' (album only)' : isTerm.artist + ' – ' + isTerm.album);
     if (used.textContent !== text) used.textContent = text;
   }
 

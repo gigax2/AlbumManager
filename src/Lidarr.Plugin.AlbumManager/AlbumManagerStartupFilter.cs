@@ -317,7 +317,8 @@ namespace Lidarr.Plugin.AlbumManager
                     var rsq = context.Request.Query;
                     ApplyRulesBeforeInteractiveSearch(context);
                     var found = await CustomSearch.Run(_services,
-                        int.TryParse(rsq["albumId"], out var rsAlbum) ? rsAlbum : 0, rsq["artist"], rsq["album"]);
+                        int.TryParse(rsq["albumId"], out var rsAlbum) ? rsAlbum : 0, rsq["artist"], rsq["album"],
+                        rsq["albumOnly"] == "1");
                     context.Response.Headers.CacheControl = "no-store";
                     await WriteAsync(context, found, "application/json; charset=utf-8");
                     return;

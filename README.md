@@ -66,7 +66,9 @@ all pages, saved in the browser.
   the file names match the selected release (hover for missing titles and extra files), and the
   result's folder. **Artist** and **Album** boxes hold the words the indexers are searched for: change
   them (add the year, a format, an edition) and press **Search** for other, usually fewer, results;
-  **Reset** goes back to Lidarr's words. Results found this way are grabbed as usual.
+  **Reset** goes back to Lidarr's words. **Album only** searches by the album name alone, without the
+  artist; it stays on (and replaces Lidarr's own search when the window opens) until switched off.
+  Results found this way are grabbed as usual.
 - **Wanted**: ⚠ before albums on the wrong release, and an Auto column.
 - **Activity → History**: one row per album and event (click for its tracks), 20 to 250 per page.
   **Show Tracks** switches to Lidarr's list.
