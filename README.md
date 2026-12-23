@@ -4,8 +4,9 @@ A Lidarr plugin that adds an album view to the Library, release rules that choos
 release (edition) of each album Lidarr uses, and Spotify playlists synced song by song (with
 Jellyfin playlists).
 
-This repository also holds [Hide Tagged](jellyfin/README.md), a small Jellyfin plugin that hides
-albums and artists with certain tags from Jellyfin's library pages.
+This repository also holds two small Jellyfin plugins: [Hide Tagged](jellyfin/README.md) hides albums and
+artists with certain tags from Jellyfin's library pages, and [TV Home Rows](jellyfin-tv/README.md) puts
+missed episodes first in Next Up and shows whole shows in Recently Added.
 
 ## Install
 
