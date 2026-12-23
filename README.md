@@ -4,8 +4,8 @@ A Lidarr plugin that adds an album view to the Library, release rules that choos
 release (edition) of each album Lidarr uses, and Spotify playlists synced song by song (with
 Jellyfin playlists).
 
-This repository also holds [Hide Tagged](jellyfin/README.md), a small Jellyfin plugin that hides
-albums and artists with certain tags from Jellyfin's library pages.
+It goes with [Hide Tagged](https://github.com/gigax2/jellyfin-plugins/blob/main/hide-tagged/README.md), a small
+Jellyfin plugin that hides albums and artists with certain tags from Jellyfin's library pages.
 
 ## Install
 
@@ -312,7 +312,7 @@ playlist of the songs you have, tagged `spotify-this-is`. Nothing is downloaded 
 listed apart on the Playlists page, which also keeps them out of Wanted. An artist you stop following loses
 theirs.
 
-With the [Hide Tagged](https://github.com/gigax2/AlbumManager/tree/main/jellyfin) Jellyfin plugin
+With the [Hide Tagged](https://github.com/gigax2/jellyfin-plugins/blob/main/hide-tagged/README.md) Jellyfin plugin
 (1.0.5.0 or newer), Jellyfin's artist pages then show followed artists, the Albums page saved albums, and
 music that is only in a playlist is found under Playlists. Music with none of the tags is shown
 everywhere. The plugin also adds an artist's "This Is" playlist to the artist's albums in apps like Finamp.
