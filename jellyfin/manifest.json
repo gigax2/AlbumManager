@@ -24,23 +24,5 @@
         "timestamp": "2026-12-05T15:19:41Z"
       }
     ]
-  },
-  {
-    "guid": "0cb7f2f4-6a53-4b0b-8a43-6d1f0b7c25e9",
-    "name": "TV Home Rows",
-    "description": "Next Up shows the first unwatched episode of a show instead of skipping it, and Recently Added shows whole shows instead of single episodes and seasons.",
-    "overview": "Missed episodes first in Next Up, whole shows in Recently Added.",
-    "owner": "gigax2",
-    "category": "General",
-    "versions": [
-      {
-        "version": "1.0.0.0",
-        "changelog": "https://github.com/gigax2/AlbumManager/releases/tag/jellyfin-tv-v1.0.0.0",
-        "targetAbi": "12.4.0.0",
-        "sourceUrl": "https://github.com/gigax2/AlbumManager/releases/download/jellyfin-tv-v1.0.0.0/TvHomeRows-jellyfin-1.0.0.0.zip",
-        "checksum": "d01a24fc58eafc8cd5a2d8007b5a0c3f",
-        "timestamp": "2026-12-23T15:33:44Z"
-      }
-    ]
   }
 ]
